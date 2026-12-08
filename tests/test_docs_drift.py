@@ -219,21 +219,19 @@ def _scaffold_files_rewritten_by_update(root: Path) -> list[str]:
     return sorted(path.relative_to(root).as_posix() for path in result.backups)
 
 
-@pytest.mark.parametrize(
-    ("doc", "section_start"),
-    [
-        (_DOCS / "setup.md", "### Update a consumer repo after upgrading"),
-        (_CAPTURE_REFERENCE_PATH, "run `lt update` inside a consumer repo"),
-    ],
-)
-def test_lt_update_docs_list_every_rewritten_scaffold_file(
-    tmp_path: Path, doc: Path, section_start: str
-) -> None:
+def test_setup_doc_lists_every_rewritten_scaffold_file(tmp_path: Path) -> None:
+    doc = _DOCS / "setup.md"
     rewritten = _scaffold_files_rewritten_by_update(tmp_path)
     assert ".gemini/settings.json" in rewritten
+    section_start = "### Update a consumer repo after upgrading"
     section = _read(doc).split(section_start, 1)[1].lstrip("\n").split("\n\n", 1)[0]
     missing = [name for name in rewritten if f"`{name}`" not in section]
     assert not missing, f"{doc.name} omits files `lt update` rewrites: {missing}"
+
+
+def test_capture_reference_routes_setup_to_the_setup_skill() -> None:
+    assert "`lab-tracker-setup`" in _read(_CAPTURE_REFERENCE_PATH)
+    assert (_SKILL_PATH.parent.parent / "lab-tracker-setup" / "SKILL.md").is_file()
 
 
 # `lt update` flags named in prose must exist, and the machine-wide skills
@@ -264,9 +262,13 @@ def test_documented_lt_update_flags_exist() -> None:
     assert not unknown, f"documented `lt update` flags that the parser rejects: {unknown}"
 
 
-@pytest.mark.parametrize("doc", [_DOCS / "setup.md", _CAPTURE_REFERENCE_PATH])
-def test_lt_update_docs_describe_the_skills_only_refresh(doc: Path) -> None:
-    text = " ".join(_read(doc).split())
+@pytest.mark.parametrize(
+    "text",
+    [_read(_DOCS / "setup.md"), setup_guide_markdown()],
+    ids=["setup.md", "setup-guide"],
+)
+def test_lt_update_docs_describe_the_skills_only_refresh(text: str) -> None:
+    text = " ".join(text.split())
     assert "`lt update --skills-only`" in text
     assert "machine-wide" in text
 
@@ -285,11 +287,10 @@ _RELATIVE_SKILLS_HOME_QUALIFIER = (
     [
         _read(_DOCS / "setup.md"),
         _read(_AGENT_SETUP_DOC),
-        _read(_CAPTURE_REFERENCE_PATH),
         _read(_MCP_SKILLS_DOC),
         setup_guide_markdown(),
     ],
-    ids=["setup.md", "agent-setup.md", "lab-tracker-skill", "mcp-skills.md", "setup-guide"],
+    ids=["setup.md", "agent-setup.md", "mcp-skills.md", "setup-guide"],
 )
 def test_skills_only_docs_qualify_the_current_directory_claim(text: str) -> None:
     assert _RELATIVE_SKILLS_HOME_QUALIFIER in " ".join(text.split())
@@ -317,17 +318,12 @@ def test_setup_guide_does_not_say_a_bare_lt_update_refreshes_the_skill() -> None
     guide = " ".join(setup_guide_markdown().split())
     assert "`lt update` refreshes them" not in guide
     assert "refreshes everything after upgrades" not in guide
+    assert "`lt update` refreshes the repo's files only" in guide
     assert "`lt update --install-skills` refreshes the skill" in guide
 
 
-@pytest.mark.parametrize(
-    "doc", [_DOCS / "setup.md", _CAPTURE_REFERENCE_PATH],
-    ids=["setup.md", "lab-tracker-capture-reference"]
-)
-def test_lt_update_docs_say_only_install_skills_refreshes_the_skill_with_the_repo(
-    doc: Path,
-) -> None:
-    text = " ".join(_read(doc).split())
+def test_setup_doc_says_only_install_skills_refreshes_the_skill_with_the_repo() -> None:
+    text = " ".join(_read(_DOCS / "setup.md").split())
     assert "Bare `lt update` refreshes the repo's files only" in text
     assert any(
         f"`lt update --install-skills` refreshes {skills} in addition to the repo" in text

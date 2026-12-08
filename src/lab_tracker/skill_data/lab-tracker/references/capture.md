@@ -1,46 +1,11 @@
 # Consumer integration and capture
 
-Use `lab_tracker init --target <repo>` to scaffold portable consumer integration
-files. The generated `scripts/lt.py` is a thin shim over `lab_tracker_client`,
-and the generated `.mcp.json` uses the portable `lt-mcp` command instead of a
-workstation-specific Python path.
-
-Doctor, setup status and local MCP notices share a maintenance prescription:
-`lt maintain --all --upgrade-client --revision <full-server-revision>
---refresh-skills --dry-run` previews the package, repo files and complete skills;
-the same command with `--yes` applies after review. `--repo <path>` selects a
-smaller set or an unregistered repo. `--lt-path <absolute path to lt>` selects
-the MCP host's installation. Keep the full server revision: omitting it opts
-into GitHub main. Wait for the server's operator to supply a pin if unknown.
-
-Both `lt` and `lt-mcp` come from the package. Restart the MCP host after an
-upgrade, then run `lt setup verify-mcp --expected-revision <full-server-revision>
---command <absolute path to the registered lt-mcp>` and ask the assistant to
-list one project in the app. Doctor checks its own environment's import; it
-does not verify the app registration. If the installed `lt` lacks `maintain`,
-use `python3 scripts/maintain_lab_tracker.py` with the same arguments from a
-current Lab Tracker checkout, or use the Setup page's pinned `uv tool install`
-followed by repo and skill refresh below. Analysis repos have their own pinned
-`uv add` dependency; neither maintenance nor repo refresh changes that pin.
-
-After upgrading the installed package, run `lt update` inside a consumer repo to
-refresh everything to the new version in one step: managed prompt blocks are
-re-rendered in place (consent decisions preserved; add missing conventions
-blocks with `--yes`), and scaffolded files (`.claude/settings.json` hooks,
-`.mcp.json`, `.cursor/mcp.json`, `.gemini/settings.json`, `scripts/lt.py`,
-`AGENTS.lt.md`) are rewritten to the current canonical text with any customised
-previous file kept next to it as `*.bak-lt-update`. `lt_ids.json` is never
-touched. Use `--dry-run` to preview and `lt doctor` to confirm the repo is in
-sync afterwards.
-
-To refresh both skills and their supporting references, machine-wide, run
-`lt update --skills-only`. It installs or refreshes the complete skill trees in the Claude and
-Codex skill homes and touches no repository or file in the current directory
-(`--dry-run` previews; `--yes` and `--target` are refused; a relative
-`LAB_TRACKER_SKILLS_HOME` resolves against the current directory, so keep that
-override absolute). `lt setup status` suggests it when a skill is missing or
-stale. Bare `lt update` refreshes the repo's files only;
-`lt update --install-skills` refreshes both skills in addition to the repo.
+Use `lab-tracker-setup` when the task is to scaffold a consumer repo, bind a
+project, enroll capture, or update the client or skills. The setup guide owns
+the commands, previews, and host verification. Consumer scaffolding uses the
+portable `lt-mcp` executable and a thin `scripts/lt.py` shim. A repo refresh
+preserves consent choices, backs up changed scaffold files, and keeps
+`lt_ids.json` intact.
 
 For substantive, rerunnable notes, prefer `lab_tracker_client.LabTracker` or
 the generated `scripts.lt.upsert_note(...)`. Notes are idempotent by the first
