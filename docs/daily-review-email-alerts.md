@@ -54,13 +54,16 @@ deterministic `Message-ID`.
 
 With `external`, Lab Tracker owns only the outbox. In Docker Compose, invoke
 the bridge inside the already-running **primary** app container so it inherits
-the live Postgres configuration and persisted signing secret:
+the live Postgres configuration, and explicitly point it at the persisted
+signing secret:
 
 ```bash
 docker compose \
   -p lab-tracker \
   -f /path/to/lab-tracker/docker-compose.yml \
-  exec -T app \
+  exec -T \
+  -e LAB_TRACKER_AUTH_SECRET_KEY_FILE=/app/data/runtime-env/auth-secret-key \
+  app \
   python -m lab_tracker.review_email_external_worker claim
 ```
 
@@ -68,6 +71,14 @@ A bare host invocation is safe only when it is explicitly configured with the
 same production database URL, public URL, email settings, and authentication
 signing secret. Otherwise it may open a local SQLite database or create links
 that the live app cannot verify.
+
+`docker compose exec` does not inherit variables exported by the container's
+entrypoint. The app can therefore be healthy while a bare `exec` bridge lacks
+its generated signing key. Use the file override above for **all** bridge
+commands, including `accepted` and `failed`. If your deployment changes the
+runtime-secret path, use that path instead. The bridge rejects a missing key
+before leasing an email; a later message-preparation error releases its lease
+as a sanitized failure instead of repeatedly consuming provider attempts.
 
 The JSON response contains fixed `subject` and `text_content` fields plus an
 opaque `dedupe_marker`. Before sending, the mailbox worker searches Sent Items
@@ -112,11 +123,20 @@ an application password. Under Docker, run it through the primary app:
 docker compose \
   -p lab-tracker \
   -f /path/to/lab-tracker/docker-compose.yml \
-  exec -T app \
+  exec -T \
+  -e LAB_TRACKER_AUTH_SECRET_KEY_FILE=/app/data/runtime-env/auth-secret-key \
+  app \
   python -m lab_tracker.review_email_external_worker test --to user@example.org
 ```
 
 ## Unattended external delivery
+
+Treat the inbox cue as the entry point to Daily Review. Reviewers should not
+need to visit the app to discover that work is waiting. Enabling the drafting
+scheduler and email preferences alone does **not** start an external sender.
+Before considering delivery operational, verify a real message through the
+chosen mailbox, its outbox acknowledgement, and a subsequent unattended run.
+An app health check or a successful mailbox search does not prove sending works.
 
 Do **not** schedule `claim` by itself: a claim acquires a lease and must be
 followed by a Sent Items lookup plus `accepted` or `failed`. Schedule the whole

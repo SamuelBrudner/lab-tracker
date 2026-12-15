@@ -47,6 +47,13 @@ def _api(settings: Settings) -> Iterator[LabTrackerAPI]:
 
 def claim(settings: Settings) -> dict[str, object]:
     _require_external_transport(settings)
+    # A docker exec process does not inherit secrets exported by the app's
+    # entrypoint. Reject that configuration before consuming an outbox attempt.
+    if not settings.auth_secret_key.strip():
+        raise RuntimeError(
+            "The external email worker requires the app's signing secret. "
+            "Set LAB_TRACKER_AUTH_SECRET_KEY_FILE to its persisted runtime secret."
+        )
     with _api(settings) as api:
         delivery = api.review_emails.claim_next(
             lease_seconds=settings.review_email_claim_lease_seconds
@@ -57,16 +64,27 @@ def claim(settings: Settings) -> dict[str, object]:
             raise RuntimeError("Claimed review email is missing its lease token.")
         if delivery.event_type not in {"review_ready", "test"}:
             raise RuntimeError("Claimed review email has an unsupported event type.")
-        destination_email = normalize_review_email(delivery.destination_email)
-        review_url = _review_email_url(settings, delivery)
-        rendered = render_review_email_content(
-            ReviewReadyEmail(
-                recipient_email=destination_email,
-                review_url=review_url,
-                idempotency_key=delivery.idempotency_key,
-                event_type=delivery.event_type,
+        try:
+            destination_email = normalize_review_email(delivery.destination_email)
+            review_url = _review_email_url(settings, delivery)
+            rendered = render_review_email_content(
+                ReviewReadyEmail(
+                    recipient_email=destination_email,
+                    review_url=review_url,
+                    idempotency_key=delivery.idempotency_key,
+                    event_type=delivery.event_type,
+                )
             )
-        )
+        except Exception:
+            # A row that cannot be rendered never reaches the mailbox worker,
+            # so that worker cannot acknowledge it or release its lease.
+            api.review_emails.mark_failed(
+                delivery.delivery_id,
+                claim_token=delivery.claim_token,
+                error_message="Review email message preparation failed.",
+                retryable=False,
+            )
+            raise
         return {
             "delivery": {
                 "delivery_id": str(delivery.delivery_id),

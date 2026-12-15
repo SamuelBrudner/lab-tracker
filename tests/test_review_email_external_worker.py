@@ -204,6 +204,7 @@ def test_claim_rejects_corrupt_delivery_state(
 def test_claim_revalidates_destination_before_releasing_it(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    failures: list[dict[str, object]] = []
     review_emails = SimpleNamespace(
         claim_next=lambda *, lease_seconds: SimpleNamespace(
             delivery_id=uuid4(),
@@ -213,12 +214,70 @@ def test_claim_revalidates_destination_before_releasing_it(
             recipient_user_id=None,
             destination_email="reviewer@example.test\nBcc: observer@example.test",
             idempotency_key="test-idempotency-key",
-        )
+        ),
+        mark_failed=lambda delivery_id, **kwargs: failures.append(
+            {"delivery_id": delivery_id, **kwargs}
+        ),
     )
     _patch_api(monkeypatch, review_emails)
 
     with pytest.raises(Exception, match="one valid email address"):
         worker.claim(_settings())
+    assert len(failures) == 1
+    assert failures[0]["retryable"] is False
+    assert failures[0]["error_message"] == "Review email message preparation failed."
+    assert "observer" not in str(failures)
+
+
+@pytest.mark.parametrize("secret", ["", "   "])
+def test_claim_missing_signing_secret_does_not_lease_or_consume_an_attempt(
+    monkeypatch: pytest.MonkeyPatch,
+    secret: str,
+) -> None:
+    _patch_api(
+        monkeypatch,
+        SimpleNamespace(claim_next=lambda **_kwargs: pytest.fail("must not lease")),
+    )
+
+    with pytest.raises(RuntimeError, match="LAB_TRACKER_AUTH_SECRET_KEY_FILE"):
+        worker.claim(_settings(auth_secret_key=secret))
+
+
+def test_claim_render_failure_releases_lease_with_sanitized_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    delivery_id, claim_token = uuid4(), uuid4()
+    failures: list[tuple[object, dict[str, object]]] = []
+    _patch_api(
+        monkeypatch,
+        SimpleNamespace(
+            claim_next=lambda **_kwargs: SimpleNamespace(
+                delivery_id=delivery_id,
+                claim_token=claim_token,
+                event_type="review_ready",
+                destination_email="reviewer@example.test",
+            ),
+            mark_failed=lambda delivery_id, **kwargs: failures.append((delivery_id, kwargs)),
+        ),
+    )
+
+    def broken_url(*_args: object) -> str:
+        raise ValueError("private-rendering-detail")
+
+    monkeypatch.setattr(worker, "_review_email_url", broken_url)
+    with pytest.raises(ValueError, match="private-rendering-detail"):
+        worker.claim(_settings())
+
+    assert failures == [
+        (
+            delivery_id,
+            {
+                "claim_token": claim_token,
+                "error_message": "Review email message preparation failed.",
+                "retryable": False,
+            },
+        )
+    ]
 
 
 @pytest.mark.parametrize(
