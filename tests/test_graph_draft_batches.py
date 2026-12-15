@@ -1203,8 +1203,7 @@ def test_concurrent_inline_run_now_calls_share_one_provider_run(
         ) -> dict[str, Any]:
             self.calls.append({"batch_context": batch_context, "user_hint": user_hint})
             entered_provider.set()
-            if not release_provider.wait(timeout=5):
-                raise AssertionError("Timed out waiting to release the provider call.")
+            release_provider.wait()
             return self.patch
 
     fake_client = BlockingBatchDraftClient(_batch_patch(project_id))
@@ -1219,20 +1218,20 @@ def test_concurrent_inline_run_now_calls_share_one_provider_run(
 
     with ThreadPoolExecutor(max_workers=2) as executor:
         first_future = executor.submit(run_now)
-        assert entered_provider.wait(timeout=5)
-        second_future = executor.submit(run_now)
         try:
-            # The live claim is visible before provider I/O, so an idempotent
-            # replay can immediately rejoin the RUNNING row instead of waiting
-            # for the first provider call to finish.
-            second = second_future.result(timeout=1)
+            assert entered_provider.wait(timeout=30), "First request did not reach the provider."
+            second_future = executor.submit(run_now)
+            # The replay must return the RUNNING row while the provider is
+            # still held. The timeout bounds a deadlock on a slow CI runner.
+            second = second_future.result(timeout=30)
+            assert second.status_code == 201
             assert second.json()["data"]["status"] == "running"
         finally:
             release_provider.set()
-        first = first_future.result(timeout=5)
+        first = first_future.result(timeout=30)
 
     assert first.status_code == 201
-    assert second.status_code == 201
+    assert first.json()["data"]["status"] == "ready"
     assert second.json()["data"]["run_id"] == first.json()["data"]["run_id"]
     assert second.json()["data"]["batch_key"] == first.json()["data"]["batch_key"]
     assert len(fake_client.calls) == 1
