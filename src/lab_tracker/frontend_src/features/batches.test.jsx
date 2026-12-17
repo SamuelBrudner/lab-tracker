@@ -1,4 +1,5 @@
 import * as React from "react";
+import { noSuggestions, noCaptureSources, noDrafts, noDelegation, emptyQueues } from "../test/background.js";
 
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { vi } from "vitest";
@@ -99,6 +100,12 @@ describe("BatchReviewPage", () => {
   function installGatedProjectQueues(extraRoutes = []) {
     const resolvers = { "project-a": [], "project-b": [] };
     installFetchMock([
+      noCaptureSources("project-a"),
+      noSuggestions("project-a"),
+      ...noDrafts("project-a"),
+      noCaptureSources("project-b"),
+      noSuggestions("project-b"),
+      ...noDrafts("project-b"),
       ...extraRoutes,
       {
         match: /^\/batches(\/runs)?\?project_id=project-(a|b)&/,
@@ -181,6 +188,34 @@ describe("BatchReviewPage", () => {
 
     expect(screen.getByText("Ready in project-b")).toBeInTheDocument();
     expect(screen.queryByText("Ready in project-a")).not.toBeInTheDocument();
+  });
+
+  it("removes the previous project's review actions when the next queue fails to load", async () => {
+    installFetchMock([
+      {
+        match: "/batches?project_id=project-a&mine=true&limit=100",
+        response: apiResponse([{
+          change_set_id: "batch-a", summary: "Ready in A", status: "ready",
+          created_at: "2026-07-16T12:00:00Z", source_note_count: 1, operation_count: 2,
+        }]),
+      },
+      {
+        match: "/batches?project_id=project-b&mine=true&limit=100",
+        response: errorResponse("Queue unavailable", 503),
+      },
+      ...emptyQueues("project-a"),
+      ...emptyQueues("project-b"),
+      noCaptureSources("project-a"),
+      noCaptureSources("project-b"),
+    ]);
+    const page = renderPage("project-a");
+    expect(await screen.findByText("Ready in A")).toBeVisible();
+    expect(screen.getByRole("button", { name: "Review batch" })).toBeEnabled();
+    page.select("project-b");
+    await waitFor(() => expect(screen.queryByText("Loading...")).toBeNull());
+    expect(screen.getByLabelText("Project")).toHaveValue("project-b");
+    expect(screen.queryByText("Ready in A")).toBeNull();
+    expect(screen.queryByRole("button", { name: "Review batch" })).toBeNull();
   });
 
   it("keeps the current project's loading state when a stale load settles", async () => {
@@ -266,6 +301,10 @@ describe("BatchReviewPage", () => {
 
   it("shows distinct personal, waiting, and owner-commit queues", async () => {
     installFetchMock([
+      noSuggestions("project-1"),
+      noCaptureSources("project-1"),
+      noDelegation("project-1"),
+      ...noDrafts("project-1"),
       {
         match: "/batches?project_id=project-1&mine=true&limit=100",
         response: apiResponse([
@@ -376,6 +415,7 @@ describe("BatchReviewPage", () => {
 
   it("shows the owner what AI may apply on its own, loaded from the project default", async () => {
     installFetchMock([
+      noSuggestions("project-1"),
       {
         match: /^\/batches(\/runs)?\?project_id=project-1&/,
         response: apiResponse([]),
@@ -409,19 +449,17 @@ describe("BatchReviewPage", () => {
       },
     ]);
 
-    const { rerender } = render(
-      <BatchReviewPage
-        token="token-1"
-        projects={[{ name: "Project One", project_id: "project-1" }]}
-        selectedProjectId="project-1"
-        onSelectedProjectChange={vi.fn()}
-        navigate={vi.fn()}
-        canManageGraph={true}
-        canManageProject={true}
-        setBusy={vi.fn()}
-        setFlash={vi.fn()}
-      />
-    );
+    const props = {
+      token: "token-1",
+      projects: [{ name: "Project One", project_id: "project-1" }],
+      selectedProjectId: "project-1",
+      onSelectedProjectChange: vi.fn(),
+      navigate: vi.fn(),
+      canManageGraph: true,
+      setBusy: vi.fn(),
+      setFlash: vi.fn(),
+    };
+    const { rerender } = render(<BatchReviewPage {...props} canManageProject />);
 
     expect(
       await screen.findByRole("heading", { name: "What AI may apply on its own" })
@@ -431,19 +469,10 @@ describe("BatchReviewPage", () => {
     );
     expect(screen.getByText(/^Granted /)).toBeInTheDocument();
 
-    rerender(
-      <BatchReviewPage
-        token="token-1"
-        projects={[{ name: "Project One", project_id: "project-1" }]}
-        selectedProjectId="project-1"
-        onSelectedProjectChange={vi.fn()}
-        navigate={vi.fn()}
-        canManageGraph={true}
-        canManageProject={false}
-        setBusy={vi.fn()}
-        setFlash={vi.fn()}
-      />
-    );
+    await act(async () => {
+      rerender(<BatchReviewPage {...props} canManageProject={false} />);
+    });
+    expect(screen.getByRole("heading", { name: "Your cadence" })).toBeVisible();
     expect(
       screen.queryByRole("heading", { name: "What AI may apply on its own" })
     ).not.toBeInTheDocument();
@@ -452,6 +481,10 @@ describe("BatchReviewPage", () => {
   it("saves cadence as the reviewer's personal run-due settings", async () => {
     let settingsBody = null;
     const fetchMock = installFetchMock([
+      noSuggestions("project-1"),
+      noCaptureSources("project-1"),
+      noDelegation("project-1"),
+      ...noDrafts("project-1"),
       {
         match: "/batches?project_id=project-1&mine=true&limit=100",
         response: apiResponse([], 200, { limit: 100, offset: 0, total: 0 }),
@@ -553,35 +586,43 @@ describe("BatchReviewPage", () => {
 });
 
 describe("BatchReviewPage drafts from captures", () => {
-  it("lists single-capture drafts beside the batch queues and opens them with a way back", async () => {
+  it("opens a capture draft behind a full page of batch drafts with a way back", async () => {
     const navigate = vi.fn();
+    const ready = [
+      ...Array.from({ length: 50 }, (_, index) => ({
+        change_set_id: `batch-${index}`,
+        created_at: "2026-07-16T13:00:00Z",
+        draft_mode: "graph_batch",
+        status: "ready",
+        summary: "A batch that belongs in the queues above",
+      })),
+      {
+        change_set_id: "note-draft-1",
+        created_at: "2026-07-16T12:00:00Z",
+        draft_mode: "graph_context",
+        status: "ready",
+        summary: "Whiteboard photo suggests a control question",
+      },
+    ];
     installFetchMock([
+      noSuggestions("project-1"),
+      noCaptureSources("project-1"),
       { match: /^\/batches/, response: apiResponse([]) },
       {
         match: /graph-draft-batch-settings$/,
         response: apiResponse({ cadence_minutes: 1440, enabled: true }),
       },
       {
-        match: "/graph-drafts?project_id=project-1&status=ready&limit=50",
-        response: apiResponse([
-          {
-            change_set_id: "note-draft-1",
-            created_at: "2026-07-16T12:00:00Z",
-            draft_mode: "graph_context",
-            status: "ready",
-            summary: "Whiteboard photo suggests a control question",
-          },
-          {
-            change_set_id: "batch-1",
-            created_at: "2026-07-16T13:00:00Z",
-            draft_mode: "graph_batch",
-            status: "ready",
-            summary: "A batch that belongs in the queues above",
-          },
-        ]),
+        match: /^\/graph-drafts\?.*status=ready/,
+        response: ({ url }) => {
+          const params = new URL(url, location.href).searchParams;
+          const offset = Number(params.get("offset"));
+          const limit = Number(params.get("limit")) || 50;
+          return apiResponse(ready.slice(offset, offset + limit), 200, { offset, limit, total: ready.length });
+        },
       },
       {
-        match: "/graph-drafts?project_id=project-1&status=changes_requested&limit=50",
+        match: /^\/graph-drafts\?.*status=changes_requested/,
         response: apiResponse([
           {
             change_set_id: "onboarding-1",
@@ -747,6 +788,7 @@ describe("BatchReviewPage stale capture machines", () => {
 
   it("names each machine whose client is behind the server", async () => {
     installFetchMock([
+      ...emptyQueues("project-a"),
       coverageRoute([
         source("install-a", "rig-7", staleNotice),
         source("install-b", "laptop", null),
@@ -763,6 +805,7 @@ describe("BatchReviewPage stale capture machines", () => {
 
   it("lists every stale environment on one machine with its own notice", async () => {
     installFetchMock([
+      ...emptyQueues("project-a"),
       coverageRoute([
         source("install-a", "rig-7", figureNotice, "lab-tracker-client-figure"),
         source("install-a", "rig-7", staleNotice, "lt-watch"),
@@ -779,7 +822,10 @@ describe("BatchReviewPage stale capture machines", () => {
 
   it("stays silent when every machine is current", async () => {
     const observed = observedCoverage("project-a", [source("install-b", "laptop", null)]);
-    installFetchMock([{ match: "/projects/project-a/coverage", response: observed.response }]);
+    installFetchMock([
+      ...emptyQueues("project-a"),
+      { match: "/projects/project-a/coverage", response: observed.response },
+    ]);
     renderReview("project-a");
 
     // Inside act, the state update that follows the read is flushed before
@@ -793,7 +839,7 @@ describe("BatchReviewPage stale capture machines", () => {
   });
 
   it("does not ask about machines without a selected project", async () => {
-    const fetchMock = installFetchMock([]);
+    const fetchMock = installFetchMock(emptyQueues());
     renderReview("");
     await act(async () => {
       await nextMacrotask();
@@ -806,27 +852,21 @@ describe("BatchReviewPage stale capture machines", () => {
 
   it("drops a project's stale machines when the selected project changes", async () => {
     const lateProjectA = deferred();
-    const projectAResponses = [
-      lateProjectA.promise,
-      coverage("project-a", [source("install-a", "rig-7", staleNotice)]),
-    ];
-    const projectBResponses = [
-      coverage("project-b", [source("install-b", "laptop", laptopNotice)]),
-      new Promise(() => {}),
-    ];
-    const fetchMock = installFetchMock([
-      { match: "/projects/project-a/coverage", response: () => projectAResponses.shift() },
-      { match: "/projects/project-b/coverage", response: () => projectBResponses.shift() },
+    const nextProjectB = deferred();
+    const staleA = coverage("project-a", [source("install-a", "rig-7", staleNotice)]);
+    const staleB = coverage("project-b", [source("install-b", "laptop", laptopNotice)]);
+    installFetchMock([
+      ...emptyQueues("project-a"),
+      ...emptyQueues("project-b"),
+      { match: "/projects/project-a/coverage", response: [lateProjectA.promise, staleA] },
+      { match: "/projects/project-b/coverage", response: [staleB, nextProjectB.promise] },
     ]);
     const view = renderReview("project-a");
 
     // Project A's check is still in flight when project B is selected.
     view.rerender(reviewPage("project-b"));
     expect(await screen.findByText(laptopNotice)).toBeInTheDocument();
-    await act(async () => {
-      lateProjectA.resolve(coverage("project-a", [source("install-a", "rig-7", staleNotice)]));
-      await nextMacrotask();
-    });
+    await act(async () => lateProjectA.resolve(staleA));
     expect(screen.queryByText(staleNotice)).not.toBeInTheDocument();
     expect(screen.getByText(laptopNotice)).toBeInTheDocument();
 
@@ -834,16 +874,18 @@ describe("BatchReviewPage stale capture machines", () => {
     // selected, before B's own check answers.
     view.rerender(reviewPage("project-a"));
     expect(await screen.findByText(staleNotice)).toBeInTheDocument();
-    view.rerender(reviewPage("project-b"));
+    await act(async () => view.rerender(reviewPage("project-b")));
     expect(screen.queryByText(staleNotice)).not.toBeInTheDocument();
     expect(screen.queryByText(laptopNotice)).not.toBeInTheDocument();
-    expect(
-      fetchMock.mock.calls.filter(([url]) => url === "/projects/project-b/coverage")
-    ).toHaveLength(2);
+
+    await act(async () => nextProjectB.resolve(staleB));
+    expect(await screen.findByText(laptopNotice)).toBeVisible();
+    expect(screen.queryByText(staleNotice)).not.toBeInTheDocument();
   });
 
   it("reports a failed check without hiding the queues", async () => {
     installFetchMock([
+      ...emptyQueues("project-a"),
       {
         match: "/projects/project-a/coverage",
         response: errorResponse("boom", 500),

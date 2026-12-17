@@ -14,7 +14,6 @@ from lab_tracker.models import (
     EntityType,
     Goal,
     GoalLink,
-    GoalLinkStatus,
     GoalStatus,
     GoalType,
     UsageEventResourceType,
@@ -187,7 +186,7 @@ def build_goals_router(api: LabTrackerAPI) -> APIRouter:
             goal_id,
             target=EntityRef(entity_type=payload.entity_type, entity_id=payload.entity_id),
             relation=payload.relation,
-            link_status=payload.link_status or GoalLinkStatus.CANDIDATE,
+            link_status=payload.link_status,
             slot=payload.slot,
             actor=actor,
         )

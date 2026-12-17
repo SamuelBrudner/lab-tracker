@@ -1,6 +1,6 @@
 import * as React from "react";
 
-import { apiListRequest, apiRequest, buildApiPath } from "../shared/api.js";
+import { apiListRequest, apiRequest, buildApiPath, fetchAllPages } from "../shared/api.js";
 import { formatDate } from "../shared/formatters.js";
 import { DailyReviewScheduleForm } from "./daily-review-schedule.jsx";
 import { DelegatedCurationForm } from "./delegated-curation.jsx";
@@ -239,7 +239,13 @@ function BatchCards({ batches, emptyMessage, navigate }) {
   ));
 }
 
-function BatchReviewPage({
+// Queue cards, actions and filters all belong to the selected project.
+// Clear them immediately even if the next project never loads.
+function BatchReviewPage(props) {
+  return <ProjectReviews key={props.selectedProjectId || "all"} {...props} />;
+}
+
+function ProjectReviews({
   token,
   projects,
   selectedProjectId,
@@ -368,9 +374,9 @@ function BatchReviewPage({
     setCaptureDraftsError("");
     Promise.all(
       ["ready", "changes_requested"].map((status) =>
-        apiListRequest(
-          buildApiPath("/graph-drafts", { project_id: selectedProjectId, status, limit: 50 }),
-          { token }
+        fetchAllPages(
+          buildApiPath("/graph-drafts", { project_id: selectedProjectId, status }),
+          { token, limit: 50 }
         )
       )
     )
@@ -379,7 +385,7 @@ function BatchReviewPage({
           return;
         }
         const drafts = pages
-          .flatMap((page) => page.data || [])
+          .flat()
           .filter(isCaptureDraft)
           .sort((a, b) => (Date.parse(b.created_at || "") || 0) - (Date.parse(a.created_at || "") || 0));
         setCaptureDrafts(drafts);
@@ -470,7 +476,7 @@ function BatchReviewPage({
             />
             <h3>Ready for you</h3>
             {batches.length > 1 ? <button type="button" className="btn-primary" onClick={() => setCatchUp(true)}>Triage across pending reviews</button> : null}
-            {catchUp ? <CatchUpReview key={selectedProjectId || "all"} token={token} projectId={selectedProjectId} user={user} canWrite={canWrite} canManageGraph={canManageGraph} navigate={navigate} setBusy={setBusy} setFlash={setFlash} onClose={() => { setCatchUp(false); loadBatches(); }} /> : null}
+            {catchUp ? <CatchUpReview token={token} projectId={selectedProjectId} user={user} canWrite={canWrite} canManageGraph={canManageGraph} navigate={navigate} setBusy={setBusy} setFlash={setFlash} onClose={() => { setCatchUp(false); loadBatches(); }} /> : null}
             <BatchCards
               batches={batches}
               emptyMessage="No daily reviews need your response."

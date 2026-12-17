@@ -7,6 +7,7 @@ import { hasTranscript, isAudioCapture, missingBundleTranscript } from "./captur
 // notes for the project, with per-note transcribe/review affordances.
 function PendingReviewList({
   pendingError,
+  pendingNotesLoading,
   pendingDrafts,
   pendingNotes,
   pendingActionById,
@@ -19,6 +20,7 @@ function PendingReviewList({
     <section className="capture-pending">
       <h3>Pending review</h3>
       {pendingError ? <p className="flash error">{pendingError}</p> : null}
+      {pendingNotesLoading ? <p className="subtle">Loading recent captures…</p> : null}
       <div className="stack">
         {pendingDrafts.map((draft) => (
           <button
@@ -90,7 +92,7 @@ function PendingReviewList({
             </article>
           );
         })}
-        {pendingDrafts.length === 0 && pendingNotes.length === 0 ? (
+        {!pendingError && !pendingNotesLoading && pendingDrafts.length === 0 && pendingNotes.length === 0 ? (
           <p className="subtle">No recent captures for this project.</p>
         ) : null}
       </div>

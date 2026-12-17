@@ -102,7 +102,8 @@ Each declared folder is snapshotted (size and mtime of every regular file)
 right before the command starts and again right after it exits. A file that is
 new is `created`; one whose size or mtime changed is `modified`; the number of
 files that disappeared is reported. VCS folders (`.git`, `.hg`, `.svn`) and
-`.lab-tracker/` are skipped and symlinked folders are not followed. Each
+`.lab-tracker/` are skipped. The scan skips links to folders, including
+when the declared output folder itself is a link. Each
 changed file becomes an artifact pointer -- `file://` URI, size, mtime, and a
 `sha256:` content hash -- never a copy of its bytes:
 

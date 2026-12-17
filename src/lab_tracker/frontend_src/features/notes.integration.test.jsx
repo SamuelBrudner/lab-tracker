@@ -1,4 +1,5 @@
 import * as React from "react";
+import { dashboardPanels } from "../test/background.js";
 
 import {
   fireEvent,
@@ -11,7 +12,7 @@ import { App } from "../app-shell.jsx";
 
 import { TOKEN_STORAGE_KEY } from "../shared/constants.js";
 
-import { installFetchMock } from "../test/utils.js";
+import { installAppFetchMock } from "../test/utils.js";
 
 import {
   activeSessionsPath,
@@ -36,7 +37,8 @@ describe("App", () => {
   it("uploads a note file from the home route and refreshes recent notes", async () => {
     localStorage.setItem(TOKEN_STORAGE_KEY, "token-note-upload");
 
-    const fetchMock = installFetchMock([
+    const fetchMock = installAppFetchMock([
+      ...dashboardPanels("project-1"),
       {
         match: "/auth/me",
         response: apiResponse({ role: "admin", username: "sam" }),

@@ -27,6 +27,10 @@ with a paired-device credential are stamped server-side with
 
 ## Kiosk Scan Station
 
+If you open a kiosk or NFC link for a session, wait for the session to
+load before capturing. If it is unavailable, check the destination before
+continuing. A project link keeps its project fixed.
+
 For a shared bench PC with a USB barcode scanner (scanners type the code and
 then Enter).
 
@@ -44,14 +48,17 @@ then Enter).
   still confirming the signed-in person's project access (or re-confirming it
   after a token refresh). Scans made meanwhile are listed as *Waiting for
   access* and sent once write access is confirmed; without write access they
-  stay on screen, unsent.
+  stay on screen, unsent. The station keeps all waiting scans until access
+  is confirmed, even past the 20 most recent. Keep the page open while waiting.
 - **Offline:** scans go through the same offline queue as phone captures. The
   running list of the last 20 scans shows each one's time and state (Sending,
   Saved, Queued offline, Synced, Failed with Retry). Queued scans are sent when
   the browser reports it is back online and also as soon as any later scan
   reaches the server (a server restart fires no `online` event). A queued scan
-  is shown as Synced only when a drain reports it uploaded, and as Failed when a
-  drain drops it. A retry reuses the scan's `client_capture_id`, so it never
+  shows Synced only after the server returns a note ID. An online scan
+  also needs a note ID to show Saved. A network login page
+  leaves it queued for the next retry. If the server rejects the scan
+  permanently, it shows Failed. A retry reuses the scan's `client_capture_id`, so it never
   duplicates a note.
 - **What it is not:** a log of who scanned what, when, and where, not an
   inventory. Codes are not looked up or resolved.
@@ -116,6 +123,8 @@ file per upload, so each photo becomes its own staged note sharing one
 `capture_import_total`, `captured_at` = the photo's own file time), followed by
 one short summary text note (`capture_import_summary=true`, at most 20 file
 names listed). All of them target the session and go through the offline queue.
+The summary distinguishes saved, queued and failed files at import time.
+Check each file's current state after retrying.
 A progress bar and per-file state are shown; **Retry** (per file, or **Retry
 failed**) reuses each file's `client_capture_id`.
 
@@ -127,6 +136,8 @@ any time. Three prompts (what happened, what surprised you, what would you
 change) and one record button: the memo uploads as a staged voice note
 targeting the session with `capture_purpose=session_debrief`,
 `capture_channel=debrief`, and a capture hint used as the transcription prompt.
+Closing another session starts a fresh debrief even if the first upload
+receipt is still open.
 **Skip** is one tap, even mid-recording (the recording is discarded), and
 nothing here can block or undo the close. Browsers without in-page recording
 fall back to the phone's recorder app. A recording's capture id and metadata
@@ -159,11 +170,17 @@ body and everything else as query parameters:
 | `Authorization` header | `Bearer <shortcut credential>` |
 | `Content-Type` header | any `audio/*` type (e.g. `audio/mp4` for `.m4a`), or `application/octet-stream` with `filename=` ending in an audio extension |
 | `project_id` (required) | the project UUID |
-| `session_id` | a session UUID, or `latest`: your most recently started active session in the project (none active: no session) |
+| `session_id` | a session UUID, or `latest` to pick your most recently started active session in this project. If you have none, the note has no session. |
 | `hint` | optional, up to 500 characters, used as the transcription prompt |
 | `captured_at` | optional ISO 8601 time from the phone |
 | `filename` | optional display name |
-| `client_capture_id` | optional idempotency key; an exact replay returns the same note |
+| `client_capture_id` | optional key for retrying a recording |
+
+If the phone loses its connection, resend the same audio and parameters
+with the same `client_capture_id`. You get the original note back.
+With `session_id=latest`, the first upload determines the session, even
+if that session closes or a new one starts before the retry. A note that
+had no session stays unlinked. Use a new key for a different recording.
 
 The note is staged with `capture_channel=shortcut`, the phone-capture voice
 metadata, and `capture_session_resolution` (`explicit`, `latest_active`, or
@@ -221,7 +238,8 @@ person checks it and presses send, and nothing is saved before that.
 
 When the server has email capture configured, **Devices → Email capture**
 shows your private capture address for the project selected there, with a
-copy button and the sender addresses it accepts. Forward instrument reports,
+copy button and the sender addresses it accepts. After switching projects,
+copy the new address before forwarding anything. Forward instrument reports,
 results, or notes to it and they arrive as staged notes in that project. The
 address works like a password, so it is shown only to you, and only mail from
 your registered address is accepted. When email capture is off, or no sender

@@ -15,6 +15,7 @@ from lab_tracker.store_health import StoreProbe
 
 from .catalog_queries import CatalogAccess, CatalogQueries, CatalogRepository
 from .context_queries import ContextAccess, ContextQueries, ContextRepository
+from .create_receipts import CreateReceipts
 from .file_commands import (
     DatasetFileCommands,
     DatasetFileRepository,
@@ -57,6 +58,7 @@ class RequestHandlers:
     """One request's typed commands and queries over one transaction identity."""
 
     catalogs: CatalogQueries
+    creates: CreateReceipts
     context: ContextQueries
     store_health: StoreHealthQueries
     dataset_files: DatasetFileCommands
@@ -82,6 +84,9 @@ class RequestHandlers:
 
         return cls(
             catalogs=CatalogQueries(api=api, repository=repository),
+            creates=CreateReceipts(
+                api=api, session=session, lock_project=repository.lock_project_references
+            ),
             context=ContextQueries(
                 api=api,
                 repository=repository,

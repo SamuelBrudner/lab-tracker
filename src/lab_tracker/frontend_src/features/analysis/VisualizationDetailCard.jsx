@@ -10,7 +10,7 @@ import {
 
 function VisualizationDetailCard({ token, vizId, navigate }) {
   const { data: viz, error, loading } = useApiResource(
-    token && vizId ? `/visualizations/${vizId}` : "",
+    vizId ? `/visualizations/${vizId}` : "",
     token,
     "Failed to load visualization."
   );

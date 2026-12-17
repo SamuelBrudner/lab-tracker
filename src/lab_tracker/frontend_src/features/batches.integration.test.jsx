@@ -1,4 +1,7 @@
 import * as React from "react";
+import {
+  noSuggestions, noCaptureSources, draftReviewPanels, noDrafts, noDelegation,
+} from "../test/background.js";
 
 import {
   fireEvent,
@@ -13,7 +16,7 @@ import { buildApiPath } from "../shared/api.js";
 
 import { TOKEN_STORAGE_KEY } from "../shared/constants.js";
 
-import { installFetchMock } from "../test/utils.js";
+import { installAppFetchMock } from "../test/utils.js";
 
 import {
   activeSessionsPath,
@@ -75,7 +78,15 @@ describe("App", () => {
       operations: undefined,
     };
 
-    installFetchMock([
+    installAppFetchMock([
+      noSuggestions("project-1"),
+      noCaptureSources("project-1"),
+      noDelegation("project-1"),
+      ...noDrafts("project-1"),
+      ...draftReviewPanels("project-1"),
+      ...noDrafts(),
+      { match: questionCountPath("project-1"), response: paged([]) },
+      { match: datasetCountPath("project-1"), response: paged([]) },
       {
         match: "/auth/me",
         response: apiResponse({ role: "admin", username: "sam" }),
@@ -237,7 +248,7 @@ describe("App", () => {
     localStorage.setItem("lab-tracker:last-used-project-id", "project-1");
     window.history.replaceState({}, "", "/app/review");
 
-    const fetchMock = installFetchMock([
+    const fetchMock = installAppFetchMock([
       {
         match: "/auth/me",
         response: apiResponse({ role: "admin", user_id: "admin-1", username: "sam" }),

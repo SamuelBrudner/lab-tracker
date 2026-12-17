@@ -314,6 +314,7 @@ class LabTrackerAPI(
         )
         self.review_emails: ReviewEmailService = ReviewEmailService(
             context,
+            authorization=self.project_authorization,
             max_attempts=self._settings.review_email_max_attempts,
             delivery_enabled=self._settings.review_email_enabled,
         )

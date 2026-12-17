@@ -305,9 +305,17 @@ a cross-project portfolio with triage flags (stale projects, unanswered question
 pipeline gaps), plus person-scoped, windowed briefings ("a trainee's advances
 since last week's meeting" — the caller supplies the window; Lab Tracker stores no
 schedule). PI oversight is _visibility_, not an approval gate on every commit.
-Offboarding is guarded: a departing member's attributed records must be exported or
-reassigned before their access is revoked. The people layer is a set of semantic
-access edges — deliberately not an org chart, HR system, or identity provider.
+Before someone loses their last way to read a project, export their latest
+work or transfer it to another member. This applies when removing memberships,
+changing group roles or read access, and moving projects between groups.
+A direct grant, another inherited grant, or an admin role can preserve access.
+The handoff includes experiments, decisions, links the member added or received
+between claims, and file details for staged datasets. Export again after a
+transfer, an upload, or a file deletion. For older transfers, the audit recorded
+only link counts. Members who received links before the upgrade may need a new
+export for other links they already held at the time.
+These roles describe project access. They do not define reporting lines
+or manage HR records.
 
 ## Deployment philosophy
 

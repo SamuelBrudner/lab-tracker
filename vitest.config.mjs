@@ -3,11 +3,8 @@ import { defineConfig } from "vitest/config";
 const frontendTestDefaults = {
   environment: "jsdom",
   globals: true,
-  // App.test.jsx drives full-App journeys (several mocked request/render
-  // cycles) under the "unit" project. Vitest's default 5s per-test budget is
-  // ample locally but intermittently too tight on a loaded two-core CI runner,
-  // producing spurious timeouts / "expected null" assertions. Give every
-  // frontend test real headroom; genuinely broken UI still fails, just later.
+  // Journeys with several request and render cycles can exceed Vitest's
+  // default five seconds on a busy two-core CI runner.
   testTimeout: 15_000,
 };
 

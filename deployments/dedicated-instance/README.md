@@ -72,7 +72,8 @@ before validating both artifacts and printing their SHA-256 digests. The pair
 therefore describes one maintenance-window checkpoint. Work is written to a
 `.partial` directory; only after archive validation and creation of
 `MANIFEST.sha256` is that directory atomically renamed as a completed backup.
-Restore smoke refuses partial directories and verifies the manifest first.
+Restore smoke refuses partial directories. It requires one matching SHA-256
+digest for each of `postgres.dump` and `app-data.tar.gz` before restoring.
 
 The restore smoke uses uniquely named disposable Docker resources. It waits
 until the scratch Postgres accepts TCP connections on the scratch network (the
@@ -81,7 +82,8 @@ gate), retries `pg_restore` a bounded number of times only on connection
 failures, restores
 the dump with ownership and grants omitted, checks the migration and user
 tables, restores the app-data archive, verifies that it is non-empty, and
-removes every scratch resource.
+removes every scratch resource. If cleanup fails, the command exits with an
+error and prints commands to remove the remaining resources.
 
 Backups contain plaintext research and authentication data. The scripts create
 directories with mode `0700` and artifacts with mode `0600`; operators must
@@ -107,8 +109,10 @@ The release:
    files, placeholder/unsafe database values, a dirty worktree, and an unpushed
    revision.
 2. Creates a paused-app checkpoint and proves it with a disposable restore.
-3. Builds from `git archive` of that exact commit and checks the immutable
-   revision label.
+3. Finishes `git archive` of that exact commit in the private release lock
+   directory before building. If Git cannot check the worktree or finish the
+   archive, the current image stays in service. The build must have the
+   expected revision label.
 4. Captures the previous running image ID and persisted auth-secret digest.
 5. Starts the revision-specific image and waits for container health.
 6. Runs the in-container deployment probe for app/revision identity, migration

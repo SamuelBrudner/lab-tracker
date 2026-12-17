@@ -8,7 +8,7 @@ const FULL_GIT_REVISION = /^[0-9a-f]{40}$/i;
 // One list drives the Setup and Agents pages, so they cannot drift apart. The
 // per-client steps, prerequisites, and verification live in
 // docs/agent-setup.md ("Choose your client"); keep the exact commands here in
-// step with it (tests/test_docs_drift.py checks that they are documented).
+// step with it (tests/architecture/test_docs_drift.py checks that they are documented).
 const MCP_CLIENTS_INTRO =
   "Each assistant registers Lab Tracker in its own settings, so follow only " +
   "the one you use. Claude Code reads the .mcp.json that lt setup init writes " +

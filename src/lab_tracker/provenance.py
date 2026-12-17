@@ -6,10 +6,13 @@ import logging
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime
+from functools import cached_property
+from itertools import chain
 from typing import Any
 from urllib.parse import quote
 from uuid import UUID
 
+from lab_tracker.artifact_identity import ArtifactIds
 from lab_tracker.claim_effective_status import ClaimInterpretation, interpret_claims
 from lab_tracker.db_types import ensure_uuid
 from lab_tracker.models import (
@@ -60,11 +63,6 @@ def _resource_iri(base_url: str, resource: str, entity_id: object) -> str:
 def _synthetic_child_iri(parent_iri: str, *segments: object) -> str:
     encoded = [quote(str(segment), safe="") for segment in segments]
     return f"{parent_iri}/{'/'.join(encoded)}"
-
-
-def _terms_iri(base_url: str) -> str:
-    normalized = _normalize_base_url(base_url)
-    return f"{normalized}/terms#"
 
 
 def _context(base_url: str) -> dict[str, object]:
@@ -660,9 +658,28 @@ def _manifest_external_artifacts(
         return []
 
 
-def _external_artifact_node(artifact: ExternalArtifactReference) -> dict[str, object]:
+def _artifact_ids(
+    claims: Iterable[Claim], analyses: Iterable[Analysis], datasets: Iterable[Dataset] = ()
+) -> ArtifactIds:
+    """Resolve IDs once across all records that will share a document or its layers."""
+    return ArtifactIds(
+        chain(
+            (citation for claim in claims for citation in claim.external_citations),
+            (artifact for analysis in analyses for artifact in analysis.external_artifacts),
+            (
+                artifact
+                for dataset in datasets
+                for artifact in _manifest_external_artifacts(dataset.commit_manifest)
+            ),
+        )
+    )
+
+
+def _external_artifact_node(
+    artifact: ExternalArtifactReference, ids: ArtifactIds
+) -> dict[str, object]:
     node: dict[str, object] = {
-        "@id": artifact.uri,
+        "@id": ids(artifact),
         "@type": "prov:Entity" if artifact.kind == ExternalArtifactKind.ENTITY else "prov:Activity",
         "externalSourceSystem": artifact.source_system,
         "externalUri": artifact.uri,
@@ -671,6 +688,16 @@ def _external_artifact_node(artifact: ExternalArtifactReference) -> dict[str, ob
     if artifact.metadata:
         node["externalMetadata"] = artifact.metadata
     return node
+
+
+def _merge_artifacts(
+    merged: dict[str, dict[str, Any]],
+    artifacts: Iterable[ExternalArtifactReference],
+    ids: ArtifactIds,
+) -> None:
+    for artifact in artifacts:
+        node = _external_artifact_node(artifact, ids)
+        merged.setdefault(str(node["@id"]), node)
 
 
 def _dataset_question_link_node(base_url: str, dataset: Dataset, link) -> dict[str, object]:
@@ -699,6 +726,7 @@ def build_dataset_provenance_document(
     goals: list[Goal] | None = None,
     goal_links: list[GoalLink] | None = None,
     curation: CurationIndex | None = None,
+    artifact_ids: ArtifactIds | None = None,
 ) -> dict[str, object]:
     """Dataset sidecar.
 
@@ -715,6 +743,7 @@ def build_dataset_provenance_document(
     question_links = _sorted_question_links(dataset.commit_manifest.question_links)
     notes = sorted(dataset.commit_manifest.note_ids, key=str)
     external_artifacts = _manifest_external_artifacts(dataset.commit_manifest)
+    artifact_ids = artifact_ids or ArtifactIds(external_artifacts)
     people: dict[str, dict[str, object]] = {}
     supervision_edges = supervision_edges or []
     graph: list[dict[str, object]] = []
@@ -749,7 +778,7 @@ def build_dataset_provenance_document(
 
     used_files = [{"@id": _file_entity_id(base_url, dataset, file)} for file in files]
     used_external_entities = [
-        {"@id": artifact.uri}
+        {"@id": artifact_ids(artifact)}
         for artifact in external_artifacts
         if artifact.kind == ExternalArtifactKind.ENTITY
     ]
@@ -758,7 +787,7 @@ def build_dataset_provenance_document(
         commit_node["used"] = used_entities
 
     informed_by = [
-        {"@id": artifact.uri}
+        {"@id": artifact_ids(artifact)}
         for artifact in external_artifacts
         if artifact.kind == ExternalArtifactKind.ACTIVITY
     ]
@@ -794,7 +823,7 @@ def build_dataset_provenance_document(
     graph.append(commit_node)
     graph.extend(_origin_provenance_nodes(base_url, dataset))
     graph.extend(_dataset_file_node(base_url, dataset, file) for file in files)
-    graph.extend(_external_artifact_node(artifact) for artifact in external_artifacts)
+    graph.extend(_external_artifact_node(item, artifact_ids) for item in external_artifacts)
     graph.extend(_dataset_question_link_node(base_url, dataset, link) for link in question_links)
     _extend_with_context_records(
         base_url,
@@ -834,6 +863,7 @@ def _analysis_summary_node(
     analysis: Analysis,
     *,
     datasets: list[Dataset],
+    artifact_ids: ArtifactIds,
 ) -> dict[str, object]:
     node: dict[str, object] = {
         "@id": _resource_iri(base_url, "analyses", analysis.analysis_id),
@@ -853,12 +883,18 @@ def _analysis_summary_node(
         node["used"] = [
             {"@id": _resource_iri(base_url, "datasets", dataset.dataset_id)} for dataset in datasets
         ]
+    _link_analysis_artifacts(node, analysis, artifact_ids)
+    return node
+
+
+def _link_analysis_artifacts(
+    node: dict[str, object], analysis: Analysis, artifact_ids: ArtifactIds
+) -> None:
     for artifact in analysis.external_artifacts:
         if artifact.kind == ExternalArtifactKind.ENTITY:
-            _append_id_ref_list(node, "used", {"@id": artifact.uri})
+            _append_id_ref_list(node, "used", {"@id": artifact_ids(artifact)})
         else:
-            _append_id_ref_list(node, "wasInformedBy", {"@id": artifact.uri})
-    return node
+            _append_id_ref_list(node, "wasInformedBy", {"@id": artifact_ids(artifact)})
 
 
 def build_claim_provenance_document(
@@ -894,6 +930,7 @@ def build_claim_provenance_document(
     supervision_edges = supervision_edges or []
     claim_edges = claim_edges or []
     exploration_nodes = exploration_nodes or []
+    artifact_ids = _artifact_ids([claim], analyses, datasets)
     interpretation = interpret_claims(
         [claim],
         claims_by_id={
@@ -931,6 +968,7 @@ def build_claim_provenance_document(
         document = build_dataset_provenance_document(
             base_url,
             dataset,
+            artifact_ids=artifact_ids,
             supervision_edges=supervision_edges,
         )
         graph = document.get("@graph", [])
@@ -955,6 +993,7 @@ def build_claim_provenance_document(
         document = build_analysis_provenance_document(
             base_url,
             analysis,
+            artifact_ids=artifact_ids,
             datasets=analysis_datasets,
             claims=[claim] if analysis.analysis_id in claim.supported_by_analysis_ids else [],
             visualizations=[
@@ -991,16 +1030,14 @@ def build_claim_provenance_document(
     claim_node = _claim_node(
         base_url,
         claim,
+        artifact_ids=artifact_ids,
         attributed_user_ids=attributed_user_ids,
         claim_edges=claim_edges,
         interpretation=interpretation,
     )
     merged[str(claim_node["@id"])] = claim_node
     _merge_graph_nodes(merged, _origin_provenance_nodes(base_url, claim))
-    _merge_graph_nodes(
-        merged,
-        [_external_artifact_node(citation) for citation in claim.external_citations],
-    )
+    _merge_artifacts(merged, claim.external_citations, artifact_ids)
     _merge_graph_nodes(
         merged,
         [
@@ -1045,6 +1082,7 @@ def _claim_node(
     claim: Claim,
     *,
     attributed_user_ids: list[str],
+    artifact_ids: ArtifactIds,
     claim_edges: list[ClaimEdge] | None = None,
     interpretation: ClaimInterpretation | None = None,
 ) -> dict[str, object]:
@@ -1093,7 +1131,7 @@ def _claim_node(
             {"@id": _claim_relation_iri(base_url, edge)} for edge in outgoing_edges
         ]
     if claim.external_citations:
-        node["cites"] = [{"@id": citation.uri} for citation in claim.external_citations]
+        node["cites"] = [{"@id": artifact_ids(item)} for item in claim.external_citations]
     return node
 
 
@@ -1290,6 +1328,7 @@ def build_analysis_provenance_document(
     goals: list[Goal] | None = None,
     goal_links: list[GoalLink] | None = None,
     curation: CurationIndex | None = None,
+    artifact_ids: ArtifactIds | None = None,
 ) -> dict[str, object]:
     """Analysis sidecar.
 
@@ -1306,6 +1345,7 @@ def build_analysis_provenance_document(
     supervision_edges = supervision_edges or []
     claim_edges = claim_edges or []
     claim_interpretations = claim_interpretations or {}
+    artifact_ids = artifact_ids or _artifact_ids(claims, [analysis])
     people: dict[str, dict[str, object]] = {}
     analysis_actor_user_id = _creator_user_id(
         analysis.executed_by_user_id,
@@ -1335,11 +1375,7 @@ def build_analysis_provenance_document(
         analysis_node["used"] = [
             {"@id": _resource_iri(base_url, "datasets", dataset.dataset_id)} for dataset in datasets
         ]
-    for artifact in analysis.external_artifacts:
-        if artifact.kind == ExternalArtifactKind.ENTITY:
-            _append_id_ref_list(analysis_node, "used", {"@id": artifact.uri})
-        else:
-            _append_id_ref_list(analysis_node, "wasInformedBy", {"@id": artifact.uri})
+    _link_analysis_artifacts(analysis_node, analysis, artifact_ids)
     if analysis_actor_user_id is not None:
         _add_person_with_supervision(
             people,
@@ -1353,7 +1389,8 @@ def build_analysis_provenance_document(
         }
     graph.append(analysis_node)
     graph.extend(_origin_provenance_nodes(base_url, analysis))
-    graph.extend(_external_artifact_node(artifact) for artifact in analysis.external_artifacts)
+    artifacts: dict[str, dict[str, Any]] = {}
+    _merge_artifacts(artifacts, analysis.external_artifacts, artifact_ids)
 
     for dataset in datasets:
         dataset_node: dict[str, object] = {
@@ -1406,13 +1443,15 @@ def build_analysis_provenance_document(
             _claim_node(
                 base_url,
                 claim,
+                artifact_ids=artifact_ids,
                 attributed_user_ids=attributed_user_ids,
                 claim_edges=claim_edges,
                 interpretation=claim_interpretations.get(claim.claim_id),
             )
         )
         graph.extend(_origin_provenance_nodes(base_url, claim))
-        graph.extend(_external_artifact_node(citation) for citation in claim.external_citations)
+        _merge_artifacts(artifacts, claim.external_citations, artifact_ids)
+    graph.extend(artifacts.values())
     claim_ids = {claim.claim_id for claim in claims}
     graph.extend(
         _claim_relation_node(base_url, edge) for edge in claim_edges if edge.claim_id in claim_ids
@@ -1521,7 +1560,7 @@ def _question_node(
 
 
 def _accepted_note_derivation_map(
-    base_url: str, links: list[ProvenanceLink]
+    base_url: str, links: list[ProvenanceLink], notes: list[Note]
 ) -> dict[UUID, list[str]]:
     """Map each derived note id to antecedent note IRIs for accepted derivations.
 
@@ -1529,6 +1568,7 @@ def _accepted_note_derivation_map(
     proposed and rejected links stay curation-only and are invisible here.
     """
 
+    note_ids = {note.note_id for note in notes}
     mapping: dict[UUID, list[str]] = {}
     for link in links:
         if link.status != ProvenanceLinkStatus.ACCEPTED:
@@ -1538,6 +1578,8 @@ def _accepted_note_derivation_map(
         if (
             link.source.entity_type != EntityType.NOTE
             or link.target.entity_type != EntityType.NOTE
+            or link.source.entity_id not in note_ids
+            or link.target.entity_id not in note_ids
         ):
             continue
         mapping.setdefault(link.source.entity_id, []).append(
@@ -1713,10 +1755,15 @@ class AraArtifactRecords:
     notes: list[Note]
     visualizations: list[Visualization]
     entity_versions: list[EntityVersion]
+    sessions: list[Session] = field(default_factory=list)
     exploration_nodes: list[ExplorationNode] = field(default_factory=list)
     provenance_links: list[ProvenanceLink] = field(default_factory=list)
     goal: Goal | None = None
     goal_links: list[GoalLink] | None = None
+
+    @cached_property
+    def artifact_ids(self) -> ArtifactIds:
+        return _artifact_ids(self.claims, self.analyses, self.datasets)
 
 
 def build_ara_artifact_document(
@@ -1868,16 +1915,14 @@ def _ara_logic_graph(
         node = _claim_node(
             base_url,
             claim,
+            artifact_ids=records.artifact_ids,
             attributed_user_ids=attributed_user_ids,
             claim_edges=records.claim_edges,
             interpretation=interpretations[claim.claim_id],
         )
         merged[str(node["@id"])] = node
         _merge_graph_nodes(merged, _origin_provenance_nodes(base_url, claim))
-        _merge_graph_nodes(
-            merged,
-            [_external_artifact_node(citation) for citation in claim.external_citations],
-        )
+        _merge_artifacts(merged, claim.external_citations, records.artifact_ids)
     _merge_graph_nodes(
         merged,
         [_claim_relation_node(base_url, edge) for edge in records.claim_edges],
@@ -1927,13 +1972,12 @@ def _ara_src_graph(
             for dataset_id in analysis.dataset_ids
             if dataset_id in datasets_by_id
         ]
-        node = _analysis_summary_node(base_url, analysis, datasets=analysis_datasets)
+        node = _analysis_summary_node(
+            base_url, analysis, datasets=analysis_datasets, artifact_ids=records.artifact_ids
+        )
         merged[str(node["@id"])] = node
         _merge_graph_nodes(merged, _origin_provenance_nodes(base_url, analysis))
-        _merge_graph_nodes(
-            merged,
-            [_external_artifact_node(artifact) for artifact in analysis.external_artifacts],
-        )
+        _merge_artifacts(merged, analysis.external_artifacts, records.artifact_ids)
     return list(merged.values())
 
 
@@ -1968,6 +2012,7 @@ def _ara_trace_graph(
         node = _analysis_summary_node(
             base_url,
             analysis,
+            artifact_ids=records.artifact_ids,
             datasets=[
                 datasets_by_id[dataset_id]
                 for dataset_id in analysis.dataset_ids
@@ -1976,17 +2021,20 @@ def _ara_trace_graph(
         )
         merged[str(node["@id"])] = node
         _merge_graph_nodes(merged, _origin_provenance_nodes(base_url, analysis))
+        _merge_artifacts(merged, analysis.external_artifacts, records.artifact_ids)
     interpretations = _ara_claim_interpretations(records)
     for claim in records.claims:
         node = _claim_node(
             base_url,
             claim,
+            artifact_ids=records.artifact_ids,
             attributed_user_ids=[],
             claim_edges=records.claim_edges,
             interpretation=interpretations[claim.claim_id],
         )
         merged[str(node["@id"])] = node
         _merge_graph_nodes(merged, _origin_provenance_nodes(base_url, claim))
+        _merge_artifacts(merged, claim.external_citations, records.artifact_ids)
     for visualization in records.visualizations:
         node = _visualization_node(base_url, visualization, attributed_user_ids=[])
         merged[str(node["@id"])] = node
@@ -2015,10 +2063,17 @@ def _ara_evidence_graph(
 ) -> list[dict[str, object]]:
     people: dict[str, dict[str, object]] = {}
     merged: dict[str, dict[str, Any]] = {}
+    for session in records.sessions:
+        node = _session_node(
+            base_url, session, people=people, supervision_edges=supervision_edges
+        )
+        merged[str(node["@id"])] = node
+        _merge_graph_nodes(merged, _origin_provenance_nodes(base_url, session))
     for dataset in records.datasets:
         document = build_dataset_provenance_document(
             base_url,
             dataset,
+            artifact_ids=records.artifact_ids,
             supervision_edges=supervision_edges,
         )
         graph = document.get("@graph", [])
@@ -2045,7 +2100,9 @@ def _ara_evidence_graph(
         )
         merged[str(node["@id"])] = node
         _merge_graph_nodes(merged, _origin_provenance_nodes(base_url, visualization))
-    note_derivations = _accepted_note_derivation_map(base_url, records.provenance_links)
+    note_derivations = _accepted_note_derivation_map(
+        base_url, records.provenance_links, records.notes
+    )
     for note in records.notes:
         node = _note_node(
             base_url,
@@ -2172,7 +2229,10 @@ def _claim_cross_layer_bindings(
                 exploration_node.target.entity_id,
                 [],
             ).append(exploration_node)
-        if exploration_node.invalidates_claim_id is not None:
+        if exploration_node.invalidates_claim_id is not None and (
+            exploration_node.target.entity_type != EntityType.CLAIM
+            or exploration_node.invalidates_claim_id != exploration_node.target.entity_id
+        ):
             exploration_by_claim.setdefault(
                 exploration_node.invalidates_claim_id,
                 [],
@@ -2279,12 +2339,14 @@ def build_record_export_provenance_document(
     base_url: str,
     records: RecordExportRecords,
     *,
+    provenance_links: list[ProvenanceLink] | None = None,
     supervision_edges: list[SupervisionEdge] | None = None,
 ) -> dict[str, object]:
     supervision_edges = supervision_edges or []
     people: dict[str, dict[str, object]] = {}
     merged: dict[str, dict[str, Any]] = {}
     datasets_by_id = {dataset.dataset_id: dataset for dataset in records.datasets}
+    artifact_ids = _artifact_ids(records.claims, records.analyses, records.datasets)
     interpretations = _interpretations_within_records(
         claims=records.claims,
         claim_edges=records.claim_edges,
@@ -2303,12 +2365,16 @@ def build_record_export_provenance_document(
         merged.setdefault(str(node["@id"]), node)
         _merge_graph_nodes(merged, _origin_provenance_nodes(base_url, question))
 
+    note_derivations = _accepted_note_derivation_map(
+        base_url, provenance_links or [], records.notes
+    )
     for note in records.notes:
         node = _note_node(
             base_url,
             note,
             people=people,
             supervision_edges=supervision_edges,
+            derived_from_iris=note_derivations.get(note.note_id),
         )
         merged.setdefault(str(node["@id"]), node)
         _merge_graph_nodes(merged, _origin_provenance_nodes(base_url, note))
@@ -2327,6 +2393,7 @@ def build_record_export_provenance_document(
         document = build_dataset_provenance_document(
             base_url,
             dataset,
+            artifact_ids=artifact_ids,
             supervision_edges=supervision_edges,
         )
         graph = document.get("@graph", [])
@@ -2351,6 +2418,7 @@ def build_record_export_provenance_document(
         document = build_analysis_provenance_document(
             base_url,
             analysis,
+            artifact_ids=artifact_ids,
             datasets=analysis_datasets,
             claims=analysis_claims,
             visualizations=[],
@@ -2431,24 +2499,19 @@ def build_record_export_provenance_document(
         node = _claim_node(
             base_url,
             claim,
+            artifact_ids=artifact_ids,
             attributed_user_ids=attributed_user_ids,
             claim_edges=records.claim_edges,
             interpretation=interpretations[claim.claim_id],
         )
         merged.setdefault(str(node["@id"]), node)
         _merge_graph_nodes(merged, _origin_provenance_nodes(base_url, claim))
-        _merge_graph_nodes(
-            merged,
-            [_external_artifact_node(citation) for citation in claim.external_citations],
-        )
-        _merge_graph_nodes(
-            merged,
-            [
-                _claim_relation_node(base_url, edge)
-                for edge in records.claim_edges
-                if edge.claim_id == claim.claim_id
-            ],
-        )
+        _merge_artifacts(merged, claim.external_citations, artifact_ids)
+    # People can author a link between two claims by other authors.
+    _merge_graph_nodes(
+        merged,
+        [_claim_relation_node(base_url, edge) for edge in records.claim_edges],
+    )
 
     for exploration_node in records.exploration_nodes:
         node = _exploration_node_node(

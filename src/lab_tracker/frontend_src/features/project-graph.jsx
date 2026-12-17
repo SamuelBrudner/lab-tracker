@@ -512,9 +512,8 @@ function ProjectGraphExplorer({
     setSelectedNodeId(null);
     setHoveredEdgeId(null);
     if (!selectedProjectId) {
-      return () => {
-        canceled = true;
-      };
+      setLoading(false);
+      return;
     }
     setLoading(true);
     apiRequest(buildApiPath(`/projects/${selectedProjectId}/graph`, { view }), { token })

@@ -44,6 +44,7 @@ List/search endpoints use `limit` between 1 and 200 and `offset` of 0 or greater
 
 #### Sessions: `SessionCreate`
 - Required: `project_id`, `session_type`
+- `client_capture_id` (optional): string | null
 - `primary_question_id` (optional): string(uuid) | null
 - `project_id` (required): string(uuid)
 - `session_type` (required): SessionType enum: scientific, operational
@@ -52,6 +53,7 @@ List/search endpoints use `limit` between 1 and 200 and `offset` of 0 or greater
 #### Datasets: `DatasetCreate`
 - Required: `project_id`, `primary_question_id`
 - `origin` accepts only `user` (default) or `ai_executed`; `ai_suggested` and `user_revised` are reserved for the graph-draft review path and rejected.
+- `client_capture_id` (optional): string | null
 - `commit_hash` (optional): string | null
 - `commit_manifest` (optional): object | null
 - `origin` (optional): EntityOrigin enum: user, ai_suggested, ai_executed, user_revised
@@ -80,6 +82,7 @@ List/search endpoints use `limit` between 1 and 200 and `offset` of 0 or greater
 #### Analyses: `AnalysisCreate`
 - Required: `project_id`, `dataset_ids`, `method_hash`, `code_version`
 - `origin` accepts only `user` (default) or `ai_executed`; `ai_suggested` and `user_revised` are reserved for the graph-draft review path and rejected.
+- `client_capture_id` (optional): string | null
 - `code_version` (required): string; min length 1, max length 255
 - `dataset_ids` (required): list[string(uuid)]
 - `environment_hash` (optional): string; max length 255 | null
@@ -192,6 +195,8 @@ List/search endpoints use `limit` between 1 and 200 and `offset` of 0 or greater
 - `created_by` (optional): string(uuid) | null
 - `since` (optional): string(date-time) | null
 - `until` (optional): string(date-time) | null
+- `recent_first` (optional): boolean; default False
+- `capture_source` (optional): string | null
 - `evidence_content_hash` (optional): string | null
 - `target_entity_type` (optional): EntityType enum: project, question, dataset, note, session, analysis, claim, visualization, goal, exploration_node | null
 - `target_entity_id` (optional): string(uuid) | null
@@ -202,6 +207,9 @@ List/search endpoints use `limit` between 1 and 200 and `offset` of 0 or greater
 - `project_id` (optional): string(uuid) | null
 - `status` (optional): SessionStatus enum: active, closed | null
 - `session_type` (optional): SessionType enum: scientific, operational | null
+- `created_by` (optional): string(uuid) | null
+- `since` (optional): string(date-time) | null
+- `until` (optional): string(date-time) | null
 - `limit` (optional): integer; default 50; maximum 200 from shared route validation
 - `offset` (optional): integer; default 0; minimum 0 from shared route validation
 

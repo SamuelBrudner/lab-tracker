@@ -386,12 +386,11 @@ class SQLAlchemyNoteRepository(EntityRepository[Note]):
         ):
             if key in checkpoint.metadata:
                 merged_metadata[key] = checkpoint.metadata[key]
-        prior_updated_at = row.updated_at
         result = self._session.execute(
             update(NoteModel)
             .where(
                 NoteModel.note_id == str(checkpoint.note_id),
-                NoteModel.updated_at == prior_updated_at,
+                NoteModel.updated_at == expected_updated_at,
             )
             .values(
                 note_metadata=merged_metadata,
@@ -552,6 +551,7 @@ class SQLAlchemyNoteRepository(EntityRepository[Note]):
         until: datetime | None = None,
         client_capture_id: str | None = None,
         capture_bundle_id: str | None = None,
+        capture_source: str | None = None,
         evidence_content_hash: str | None = None,
         target_entity_type: str | None = None,
         target_entity_id: UUID | None = None,
@@ -598,6 +598,10 @@ class SQLAlchemyNoteRepository(EntityRepository[Note]):
             )
             stmt = stmt.where(bundle_clause)
             count_stmt = count_stmt.where(bundle_clause)
+        if capture_source is not None:
+            source_clause = NoteModel.note_metadata["capture_source"].as_string() == capture_source
+            stmt = stmt.where(source_clause)
+            count_stmt = count_stmt.where(source_clause)
         if evidence_content_hash is not None:
             # Exact, case-sensitive lookup key served by
             # ix_notes_project_evidence_content_hash (not a search).

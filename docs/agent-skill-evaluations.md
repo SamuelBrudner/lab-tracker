@@ -88,7 +88,7 @@ failures. Exit code 2 means API access failed, so the run is not a complete
 baseline. Inspect the grades and failures, not just the process exit code.
 Incomplete, cancelled and bounded-out trials fail their behavioral grades.
 
-Normal CI discovers `tests/test_agent_skill_evals.py` in the existing full Python
+Normal CI discovers `tests/integrations/test_agent_skill_evals.py` in the existing full Python
 suites. These checks are offline: they verify isolation, source-schema validation,
 negative safety grading, record links, bundle boundaries, consent and the Responses
 continuation protocol, and replay every archived baseline trace. The evaluator

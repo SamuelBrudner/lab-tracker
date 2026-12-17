@@ -1,18 +1,11 @@
 import { expect, test } from "@playwright/test";
 
-import {
-  authEnabledBaseURL,
-  bootstrapToken,
-} from "../playwright.config.mjs";
+import { authEnabledBaseURL } from "../playwright.config.mjs";
+import { OWNER as OWNER_A, registerOrLogin, responseData, responsePath, signIn } from "./auth.mjs";
 
 const DRAFT_A_ID = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
 const DRAFT_B_ID = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
 const OPERATION_B_ID = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbb01";
-const OWNER_A = {
-  password: "E2e-owner-a-password-2026!",
-  role: "admin",
-  username: "e2e-offline-owner-a",
-};
 const OWNER_B = {
   password: "E2e-owner-b-password-2026!",
   role: "viewer",
@@ -36,37 +29,6 @@ function deferred() {
   return { promise, resolve };
 }
 
-function responsePath(response) {
-  return new URL(response.url()).pathname;
-}
-
-async function responseData(response) {
-  return (await response.json()).data;
-}
-
-async function registerOrLogin(apiRequest, account) {
-  const login = await apiRequest.post(`${authEnabledBaseURL}/auth/login`, {
-    data: {
-      password: account.password,
-      username: account.username,
-    },
-  });
-  if (login.ok()) {
-    return responseData(login);
-  }
-
-  const registration = await apiRequest.post(`${authEnabledBaseURL}/auth/register`, {
-    data: {
-      bootstrap_token: account.role === "admin" ? bootstrapToken : undefined,
-      password: account.password,
-      role: account.role,
-      username: account.username,
-    },
-  });
-  expect(registration.status()).toBe(201);
-  return responseData(registration);
-}
-
 async function createOwnerProject(apiRequest, owner) {
   const response = await apiRequest.post(`${authEnabledBaseURL}/projects`, {
     data: {
@@ -80,23 +42,6 @@ async function createOwnerProject(apiRequest, owner) {
   });
   expect([200, 201]).toContain(response.status());
   return responseData(response);
-}
-
-async function signIn(page, account) {
-  await expect(page.getByRole("heading", { name: "Sign In" })).toBeVisible();
-  await page.getByLabel("Username").fill(account.username);
-  await page.getByLabel("Password").fill(account.password);
-  const loginResponse = page.waitForResponse(
-    (response) =>
-      responsePath(response) === "/auth/login" &&
-      response.request().method() === "POST"
-  );
-  await page.getByRole("button", { name: "Sign in" }).click();
-  const response = await loginResponse;
-  expect(response.status()).toBe(200);
-  const login = await responseData(response);
-  await expect(page.getByText(account.username, { exact: true })).toBeVisible();
-  return login;
 }
 
 async function signOut(page) {
@@ -211,8 +156,9 @@ test("an offline capture can only drain under its owner's live session", async (
     .locator(".capture-context-fields select")
     .first()
     .selectOption(project.project_id);
+  const capture = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=", "base64");
   await page.getByLabel("Photo file").setInputFiles({
-    buffer: Buffer.from("identity-bound-e2e-capture"),
+    buffer: capture,
     mimeType: "image/png",
     name: "owned-capture.png",
   });
@@ -246,7 +192,8 @@ test("an offline capture can only drain under its owner's live session", async (
   await signIn(page, OWNER_B);
   uploadTransportOffline = false;
   await page.evaluate(() => window.dispatchEvent(new Event("online")));
-  await page.waitForTimeout(400);
+  await page.reload();
+  await expect(page.getByText(OWNER_B.username, { exact: true })).toBeVisible();
 
   expect(uploadRequests).toHaveLength(0);
   await expect(
@@ -279,7 +226,14 @@ test("an offline capture can only drain under its owner's live session", async (
   ).toHaveCount(0);
   expect(await pendingUploads(page)).toEqual([]);
   await page.evaluate(() => window.dispatchEvent(new Event("online")));
-  await page.waitForTimeout(400);
+  const raw = await apiRequest.get(`${authEnabledBaseURL}/notes/${uploadedNote.note_id}/raw`, {
+    headers: {
+      Accept: "application/octet-stream",
+      Authorization: `Bearer ${returningOwnerA.access_token}`,
+    },
+  });
+  expect(raw.status()).toBe(200);
+  expect(await raw.body()).toEqual(capture);
   expect(uploadRequests).toHaveLength(1);
 });
 

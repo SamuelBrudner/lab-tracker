@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+from datetime import datetime
 from uuid import UUID
 
-from fastapi import APIRouter
+from fastapi import APIRouter, Response
 from starlette import status as http_status
 from starlette.requests import Request
 
@@ -14,6 +15,7 @@ from lab_tracker.models import (
     AcquisitionOutput,
     Dataset,
     DatasetStatus,
+    EntityType,
     Session,
     SessionStatus,
     SessionType,
@@ -34,8 +36,10 @@ from lab_tracker.schemas import (
 from lab_tracker.services.session_suggestions import SessionSuggestionReport
 
 from .shared import (
+    CreatedByFilter,
     actor_from_request,
     api_from_request,
+    created_by_filter_value,
     ensure_project_read,
     handlers_from_request,
     list_response,
@@ -51,17 +55,31 @@ def build_sessions_router(api: LabTrackerAPI) -> APIRouter:
         "/sessions",
         response_model=Envelope[Session],
         status_code=http_status.HTTP_201_CREATED,
+        responses={
+            200: {"model": Envelope[Session], "description": "Previously saved record."},
+            409: {"description": "The same client_capture_id was used with different data."},
+        },
     )
-    def create_session(payload: SessionCreate, request: Request):
+    def create_session(payload: SessionCreate, request: Request, response: Response):
         actor = actor_from_request(request)
-        session = api_from_request(request, api).create_session(
-            project_id=payload.project_id,
-            session_type=payload.session_type,
-            primary_question_id=payload.primary_question_id,
-            started_at=payload.started_at,
+        request_api = api_from_request(request, api)
+        result = handlers_from_request(request).creates.create_once(
+            payload,
             actor=actor,
+            kind=EntityType.SESSION,
+            create=lambda: request_api.create_session(
+                project_id=payload.project_id,
+                session_type=payload.session_type,
+                primary_question_id=payload.primary_question_id,
+                started_at=payload.started_at,
+                actor=actor,
+            ),
+            load=request_api.get_session,
+            entity_id=lambda record: record.session_id,
         )
-        return Envelope(data=session)
+        if result.reused:
+            response.status_code = http_status.HTTP_200_OK
+        return Envelope(data=result.entity)
 
     @router.get("/sessions", response_model=ListEnvelope[Session])
     def list_sessions(
@@ -69,6 +87,9 @@ def build_sessions_router(api: LabTrackerAPI) -> APIRouter:
         project_id: UUID | None = None,
         status: SessionStatus | None = None,
         session_type: SessionType | None = None,
+        created_by: CreatedByFilter = None,
+        since: datetime | None = None,
+        until: datetime | None = None,
         limit: int = 50,
         offset: int = 0,
     ):
@@ -78,6 +99,9 @@ def build_sessions_router(api: LabTrackerAPI) -> APIRouter:
             project_id=project_id,
             status=status.value if status is not None else None,
             session_type=session_type.value if session_type is not None else None,
+            created_by=created_by_filter_value(created_by),
+            since=since,
+            until=until,
             limit=limit,
             offset=offset,
         )

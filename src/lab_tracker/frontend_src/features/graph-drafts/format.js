@@ -327,14 +327,6 @@ function contextCountLabel(key) {
   return key.replaceAll("_", " ");
 }
 
-function canContributeWithRole(user, role) {
-  return user?.role === "admin" || role === "contributor" || role === "owner";
-}
-
-function canManageWithRole(user, role) {
-  return user?.role === "admin" || role === "owner";
-}
-
 function semanticLinkTargetType(operation) {
   if (operation.semantic_type === "link_note_to_question") {
     return "question";
@@ -397,8 +389,6 @@ function parsedPayloadFromText(raw) {
 
 export {
   audioExtensionForMime,
-  canContributeWithRole,
-  canManageWithRole,
   canRecordAudio,
   canSpeakReview,
   contextCountLabel,

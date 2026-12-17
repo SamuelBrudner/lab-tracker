@@ -43,7 +43,9 @@ from __future__ import annotations
 
 import os
 import re
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping, Sequence
+from pathlib import Path
+from typing import Any
 from urllib.parse import quote, quote_plus
 
 from lab_tracker.provider_error_redaction import REDACTED
@@ -174,10 +176,12 @@ _HEADER = re.compile(
     re.IGNORECASE,
 )
 _BEARER = re.compile(rf"\b(?P<scheme>Bearer)\s+{_NOT_REDACTED}[A-Za-z0-9._~+/=-]{{8,}}", re.I)
-# ``curl -u user:pw`` / ``--user=user:pw``: the user stays.
+# Shell arguments can include quotes around all or part of a password.
+# Stay on one line so a malformed command cannot hide the following log.
+_SHELL_WORD = r"""(?:"(?:\\[^\n]|[^"\\\n])*"|'[^'\n]*'|\\[^\n]|[^\s"'\\])+"""
 _USER_PASSWORD = re.compile(
     r"(?<![\w-])(?P<flag>-u|--user)(?P<sep>[ \t]+|=)"
-    rf"(?P<user>[^\s:'\"]+):{_NOT_REDACTED}(?P<value>[^\s'\"]+)"
+    rf"(?P<value>{_SHELL_WORD})"
 )
 _QUOTED_OR_BARE = r"(?:\"[^\"\n]*\"|'[^'\n]*'|[^\s\"']+)"
 # ``--name=value`` or ``--name value`` (a value never starts with ``-``).
@@ -195,12 +199,12 @@ _ASSIGNMENT = re.compile(
 # Password flags that are only unambiguous for these commands.
 _MYSQL_ATTACHED = re.compile(
     r"(?P<head>\b(?:mysql|mysqladmin|mysqldump|mariadb)\b[^\n;|&]*?[ \t]-p)"
-    rf"{_NOT_REDACTED}(?P<value>[^\s'\"]+)"
+    rf"{_NOT_REDACTED}{_SHELL_WORD}"
 )
-_SSHPASS = re.compile(rf"(?P<head>\bsshpass[ \t]+-p[ \t]*){_NOT_REDACTED}(?P<value>[^\s'\"]+)")
+_SSHPASS = re.compile(rf"(?P<head>\bsshpass[ \t]+-p[ \t]*){_NOT_REDACTED}{_SHELL_WORD}")
 _DOCKER_LOGIN = re.compile(
     r"(?P<head>\bdocker[ \t]+login\b[^\n;|&]*?[ \t]-p[ \t]*)"
-    rf"{_NOT_REDACTED}(?P<value>[^\s'\"]+)"
+    rf"{_NOT_REDACTED}{_SHELL_WORD}"
 )
 _TOKEN_SHAPES = re.compile(
     r"\b(?:gh[pousr]_[A-Za-z0-9]{20,}"
@@ -231,7 +235,7 @@ def redact_capture_text(text: str, *, secrets: tuple[str, ...] = ()) -> str:
     cleaned = _URL.sub(_redact_url, cleaned)
     cleaned = _HEADER.sub(lambda m: f"{m['name']}{m['sep']}{REDACTED}", cleaned)
     cleaned = _BEARER.sub(lambda m: f"{m['scheme']} {REDACTED}", cleaned)
-    cleaned = _USER_PASSWORD.sub(lambda m: f"{m['flag']}{m['sep']}{m['user']}:{REDACTED}", cleaned)
+    cleaned = _USER_PASSWORD.sub(_redact_user_password, cleaned)
     for pattern in (_MYSQL_ATTACHED, _SSHPASS, _DOCKER_LOGIN):
         cleaned = pattern.sub(lambda m: f"{m['head']}{REDACTED}", cleaned)
     # Query pairs before assignments, so ``?api_key=x&page=2`` keeps ``&page=2``.
@@ -239,6 +243,14 @@ def redact_capture_text(text: str, *, secrets: tuple[str, ...] = ()) -> str:
     cleaned = _FLAG.sub(_redact_flag, cleaned)
     cleaned = _ASSIGNMENT.sub(_redact_assignment, cleaned)
     return _TOKEN_SHAPES.sub(REDACTED, cleaned)
+
+
+def _redact_user_password(match: re.Match[str]) -> str:
+    login, colon, _ = match["value"].partition(":")
+    if not colon:
+        return match.group(0)
+    login = login.strip("'\"")
+    return f"{match['flag']}{match['sep']}{login}:{REDACTED}"
 
 
 def _known_secrets(extra: Iterable[str]) -> list[str]:
@@ -306,4 +318,107 @@ def _redact_assignment(match: re.Match[str]) -> str:
     return f"{match['q1']}{match['name']}{match['q2']}{match['sep']}{REDACTED}"
 
 
-__all__ = ["REDACTED", "SECRET_ENV_VARS", "looks_secret_name", "redact_capture_text"]
+def redact_artifact(value: Mapping[str, Any]) -> dict[str, Any]:
+    """Remove URL credentials from a pointer, including titles saved by older clients."""
+
+    from lab_tracker_client.gitinfo import sanitize_remote_url
+
+    artifact = dict(value)
+    uri = artifact.get("uri")
+    if isinstance(uri, str) and "://" in uri:
+        cleaned = sanitize_remote_url(uri)
+        artifact["uri"] = cleaned
+        for key in ("title", "summary"):
+            text = artifact.get(key)
+            if isinstance(text, str):
+                # A legacy title may be the original URL's last segment.
+                if key == "title" and text == Path(uri).name:
+                    text = Path(cleaned).name or cleaned
+                artifact[key] = redact_capture_text(text.replace(uri, cleaned))
+    return artifact
+
+
+# Programs whose ``-p`` carries a password, and how: mysql-family clients take
+# it attached (``-pSECRET``; a bare ``-p`` prompts), sshpass and ``docker
+# login`` take it attached or as the next argument.
+_ATTACHED_PASSWORD_PROGRAMS = frozenset({"mysql", "mysqladmin", "mysqldump", "mariadb"})
+_SEPARATE_PASSWORD_PROGRAMS = frozenset({"sshpass"})
+_USER_FLAGS = frozenset({"-u", "--user"})
+
+
+def redact_argv(argv: Sequence[str]) -> list[str]:
+    """``argv`` with obvious secret values replaced by :data:`REDACTED`.
+
+    Every element goes through the shared redactor
+    (:func:`lab_tracker_client.redaction.redact_capture_text`: headers, URL
+    credentials and query secrets, ``name=value`` pairs, token shapes, ...).
+    On top of that, what only the argv boundaries reveal:
+
+    * a secret-named flag given alone (``--token VALUE``, ``-password VALUE``)
+      redacts the next argument unless it is itself a ``--`` option;
+    * ``-u``/``--user USER:PW`` keeps the user and drops the password;
+    * ``-p<pw>`` for mysql/mysqladmin/mysqldump/mariadb, and ``-p <pw>`` or
+      ``-p<pw>`` for sshpass and ``docker login``; any other ``-p`` is left.
+
+    Names that only point at a secret (``--password-file``, ``--token-name``)
+    and negations (``--no-password``) are kept. This is a best-effort filter
+    for the obvious cases, not a guarantee.
+    """
+
+    redacted: list[str] = []
+    program = Path(str(argv[0])).name.lower() if argv else ""
+    program = program[:-4] if program.endswith(".exe") else program
+    docker_login = program == "docker" and "login" in [str(item) for item in argv[1:3]]
+    short_password = program in _SEPARATE_PASSWORD_PROGRAMS or docker_login
+    password_program = short_password or program in _ATTACHED_PASSWORD_PROGRAMS
+    pending: str | None = None
+    for index, raw in enumerate(argv):
+        text = str(raw)
+        if pending is not None:
+            kind, pending = pending, None
+            if kind == "user" and ":" in text:
+                user = text.split(":", 1)[0]
+                redacted.append(f"{user}:{REDACTED}")
+                continue
+            if kind == "value" and not text.startswith("--"):
+                redacted.append(REDACTED)
+                continue
+        if index > 0 and text in _USER_FLAGS:
+            pending = "user"
+        elif index > 0 and text.startswith(("--user=", "-u=")) and ":" in text:
+            # The shell has already removed quotes. The password may contain spaces.
+            text = f"{text.partition(':')[0]}:{REDACTED}"
+        elif password_program and index > 0 and text.startswith("-p") and text[2:3] != "-":
+            if len(text) > 2:
+                text = f"-p{REDACTED}"
+            elif short_password:
+                pending = "value"
+        else:
+            option = _option_name(text)
+            if option is not None and not option[1] and looks_secret_name(option[0]):
+                pending = "value"
+        redacted.append(redact_capture_text(text))
+    return redacted
+
+
+def _option_name(text: str) -> tuple[str, bool] | None:
+    """``(name, has_inline_value)`` for ``--name[=v]`` / ``-name[=v]``, else ``None``."""
+
+    if text.startswith("--") and len(text) > 2:
+        body = text[2:]
+    elif text.startswith("-") and len(text) > 2 and not text[1].isdigit() and text[1] != "-":
+        body = text[1:]
+    else:
+        return None
+    name, equals, _value = body.partition("=")
+    return name, bool(equals)
+
+
+__all__ = [
+    "REDACTED",
+    "SECRET_ENV_VARS",
+    "looks_secret_name",
+    "redact_argv",
+    "redact_artifact",
+    "redact_capture_text",
+]

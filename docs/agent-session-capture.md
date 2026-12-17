@@ -48,13 +48,17 @@ lt setup agent-hooks --uninstall --yes
   team decision, never a setup default. (Earlier drafts of this command had a
   `--local` flag; the personal file is now the default and `--local` is not
   accepted.)
-- `--uninstall` removes the entries from the file its scope names (the personal
+- Previews show only managed hooks. A shared refresh preserves the current
+  selection, including a file hook on its own.
+- `--uninstall` also recognises quoted paths to `lt`. It removes the entries
+  from the file its scope names (the personal
   file, or the shared file with `--shared`) and reports when the other file
   still has them.
-- The managed entries are recognised by their command (`lt agent session-end
-  ...`, `lt watch touch ...`). Everything else in the file, including the
-  scaffolded hooks and any hook you added, is preserved; installing twice
-  changes nothing, and `--uninstall` removes only the managed entries.
+- Setup recognises standalone `lt agent session-end` and `lt watch touch`
+  commands, with or without `--fail-silent`. Custom scripts and commands
+  chained to other actions do not count as consent during a refresh.
+  Setup preserves any other hooks you added. Installing twice changes
+  nothing, and `--uninstall` removes only the managed entries.
 - `lt update` (and `lt setup init --force`) never touch the personal file. They
   rewrite `.claude/settings.json` to the current scaffold but carry agent-hooks
   entries installed there with `--shared` forward, so a refresh never silently
@@ -93,7 +97,8 @@ transcript once. It skips, silently and without queuing:
 - hook events other than `SessionEnd`, a missing transcript, and directories
   outside a git checkout.
 
-Otherwise it writes **one** staged-note event to the checkout's watch outbox
+Otherwise it writes **one** staged-note event per selected project to the
+checkout's watch outbox
 (`.lab-tracker/outbox/watch`) with `payload.request_draft` set, then, when a
 server is configured, drains that outbox best-effort. The note body is
 markdown under the heading
@@ -109,7 +114,9 @@ markdown under the heading
   command, or the redacted first line of the command when it gave none;
 - **Tests and linters** — recognised test and lint runs (pytest, npm/vitest/
   jest, go/cargo test, ruff, mypy, eslint, tsc, …) with passed/failed/
-  interrupted and the tool's own summary line;
+  interrupted and the tool's own summary line. A command such as
+  `.venv/bin/pytest -q` counts as a test run. Printing `pytest` with
+  `echo` does not count.
 - **Final agent message** — `last_assistant_message` from the hook, else the
   last assistant text in the transcript.
 
@@ -124,7 +131,7 @@ Note metadata (all scalars): `agent_name`, `agent_session_id`,
 
 **The transcript itself is never uploaded** — only its SHA-256 and a local
 `file://` pointer. The body is deterministic for a given transcript, so
-running the hook twice for the same session queues nothing new.
+running the hook twice for the same session and project queues nothing new.
 
 `lt agent session-end --dry-run` prints the packet it would queue, body
 included, and writes nothing — the way to see exactly what a session would
@@ -141,7 +148,10 @@ would capture that file — same root, include/exclude globs, hidden-file and
 manifest rules; relative roots are anchored at the checkout — it queues
 exactly the event `lt watch scan` would queue for it (same identity, so the
 scheduled scan dedupes against it) and, when a server is configured, drains
-the outbox best-effort.
+the outbox best-effort. A pattern such as `**/*.csv` also matches files
+directly under the watch root. Once queued, a file keeps its project even
+if you bind the checkout to another project before sync. A saved exclusion
+such as `*.txt,*.bak` skips both types of file on agent writes and scans.
 
 Anything else returns at once: no network call, no folder scan, no hashing.
 Only write tools trigger it; a `Read` is never captured. Each agent write of a

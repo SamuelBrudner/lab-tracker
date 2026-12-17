@@ -59,6 +59,8 @@ test = [
   # 3.10-3.12+ on Linux, macOS, and Windows).
   "zxing-cpp>=2.3",
   "pillow",
+  # Render the SVG returned by each QR route before decoding it.
+  "resvg-py>=0.5",
   # Exercise `lt watch` NWB sniffing (h5py is otherwise optional) against
   # real HDF5 files, including the crafted ones its security tests build.
   "h5py",
@@ -117,15 +119,19 @@ pythonpath = ["."]
 # force serial (e.g. for pdb/debugging a single test).
 addopts = ["--cov=lab_tracker", "-n", "auto"]
 markers = [
+  "windows: requires native Windows APIs or path semantics",
+  "docker: requires the Docker Compose CLI",
+  "rscript: runs the R capture client with Rscript",
+  "matlab: exercises the MATLAB client in MATLAB or GNU Octave",
+  "octave: specifically requires GNU Octave",
+  "slow: runs costly CLI workflows, plotting sessions, external runtimes, wheel builds, or deployment rehearsals",
   "postgres: requires LAB_TRACKER_POSTGRES_TEST_DATABASE_URL and a reachable Postgres server",
 ]
 filterwarnings = [
-  # Fail on an unclosed database connection: SQLite emits a ResourceWarning when
-  # a connection is finalized without being closed, so a test that leaks an
-  # engine/session (the class of leak the test fixtures were fixed for) turns
-  # into an error instead of quiet warning noise. pytest surfaces it through its
-  # unraisable-exception hook at the owning test's teardown.
+  # Python 3.13+ warns if SQLite has to close a connection during garbage
+  # collection. Exceptions from finalizers reach pytest as a second warning.
   "error::ResourceWarning",
+  'error:(?s).*unclosed database in <sqlite3\.Connection:pytest.PytestUnraisableExceptionWarning',
   # FastAPI's TestClient re-exports starlette.testclient, which warns that using
   # httpx (rather than httpx2) is deprecated — a third-party transition Lab
   # Tracker does not drive. Scoped to this exact message only.
@@ -169,6 +175,9 @@ files = [
   "src/lab_tracker_client/cli_capture.py",
   "src/lab_tracker_client/r_autotrack.py",
   "src/lab_tracker_client/run_capture.py",
+  "src/lab_tracker_client/run_outbox.py",
+  "src/lab_tracker_client/hpc.py",
+  "src/lab_tracker_client/repo.py",
   "src/lab_tracker_client/cli_run.py",
   "src/lab_tracker_client/format_sniffers.py",
   "src/lab_tracker/gs1.py",
@@ -250,13 +259,8 @@ files = [
   "src/lab_tracker/services/graph_draft_scheduling_ports.py",
   "src/lab_tracker/services/note_observed_at.py",
   "src/lab_tracker/services/graph_draft_service.py",
-  "src/lab_tracker/api_parts/graph_drafts.py",
-  "src/lab_tracker/api_parts/projects.py",
-  "src/lab_tracker/api_parts/questions.py",
-  "src/lab_tracker/api_parts/datasets.py",
-  "src/lab_tracker/api_parts/sessions.py",
-  "src/lab_tracker/api_parts/analyses.py",
-  "src/lab_tracker/api_parts/goals.py",
+  "src/lab_tracker/delegation.py",
+  "src/lab_tracker/api_parts",
   "src/lab_tracker/api.py",
   "src/lab_tracker/app_parts/runtime.py",
   "src/lab_tracker/routes/graph_draft_clients.py",

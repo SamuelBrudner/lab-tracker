@@ -1,7 +1,7 @@
 """Golden-day fixture: one realistic lab day, its expected batch draft, and a scorer.
 
 One package-resident definition is shared by the pipeline test
-(``tests/test_golden_day_pipeline.py``), the opt-in evaluation runner
+(``tests/graph_drafts/test_golden_day_pipeline.py``), the opt-in evaluation runner
 (``scripts/eval-drafts.py``) and ``lab-tracker seed-demo --with-review`` so
 all three agree on what a good batch draft looks like for this day.
 
@@ -37,6 +37,7 @@ from lab_tracker.models import (
     GraphChangeSet,
     GraphDraftSemanticType,
     Note,
+    NoteMetadataScalar,
     QuestionStatus,
     QuestionType,
     SessionStatus,
@@ -398,7 +399,7 @@ def stage_golden_day_captures(
                 actor=actor,
             )
             sessions[IMAGING_SESSION] = imaging_session.session_id
-        metadata = dict(capture.metadata)
+        metadata: dict[str, NoteMetadataScalar] = dict(capture.metadata)
         if capture.declared_question_slug is not None:
             metadata["declared_question_id"] = str(
                 graph.question_id(capture.declared_question_slug)

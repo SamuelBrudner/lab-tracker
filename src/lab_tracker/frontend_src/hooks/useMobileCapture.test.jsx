@@ -4,8 +4,8 @@ import { indexedDB as fakeIndexedDB } from "fake-indexeddb";
 import { buildApiPath } from "../shared/api.js";
 import { getUploadQueue, resetUploadQueueForTests } from "../shared/register-sw.js";
 import { TEXT_NOTE_PATH } from "../shared/upload-queue.js";
-import { apiResponse, note, paged } from "../test/fixtures.js";
-import { errorResponse, installFetchMock } from "../test/utils.js";
+import { apiResponse, note, paged, pendingNotesPath } from "../test/fixtures.js";
+import { errorResponse, installFetchMock, offlinePost } from "../test/utils.js";
 
 import { useMobileCapture } from "./useMobileCapture.js";
 
@@ -26,7 +26,7 @@ function installCaptureRoutes(createNote) {
       response: paged([]),
     },
     {
-      match: buildApiPath("/notes", { project_id: PROJECT_ID, limit: 10 }),
+      match: pendingNotesPath(PROJECT_ID),
       response: paged([]),
     },
     {
@@ -52,7 +52,6 @@ function renderCaptureHook() {
     setBusy: vi.fn(),
     setFlash: vi.fn(),
     refreshProjectCounts: vi.fn(async () => undefined),
-    refreshRecentNotes: vi.fn(async () => undefined),
   };
   return { props, ...renderHook(() => useMobileCapture(props)) };
 }
@@ -160,13 +159,13 @@ describe("useMobileCapture", () => {
     vi.stubGlobal("indexedDB", fakeIndexedDB);
     resetUploadQueueForTests();
     try {
-      // No POST /notes route: fetch itself throws, which is the offline case.
       installFetchMock([
+        offlinePost("/notes"),
         {
           match: buildApiPath("/graph-drafts", { project_id: PROJECT_ID, limit: 10 }),
           response: paged([]),
         },
-        { match: buildApiPath("/notes", { project_id: PROJECT_ID, limit: 10 }), response: paged([]) },
+        { match: pendingNotesPath(PROJECT_ID), response: paged([]) },
         { match: buildApiPath("/analyses", { project_id: PROJECT_ID, limit: 50 }), response: paged([]) },
         { match: buildApiPath("/claims", { project_id: PROJECT_ID, limit: 50 }), response: paged([]) },
       ]);
@@ -193,7 +192,7 @@ describe("useMobileCapture", () => {
         "Capture queued — will upload when you're back online."
       );
       expect(result.current.composerTextValue()).toBe("");
-      expect(props.refreshRecentNotes).not.toHaveBeenCalled();
+      expect(result.current.pendingNotes).toEqual([]);
     } finally {
       resetUploadQueueForTests();
     }

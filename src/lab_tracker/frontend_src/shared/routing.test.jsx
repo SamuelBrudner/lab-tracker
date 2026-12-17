@@ -117,8 +117,20 @@ describe("AppLink", () => {
     );
     const link = screen.getByRole("link", { name: "Docs" });
     expect(link.getAttribute("href")).toBe("https://example.com/docs");
-    fireEvent.click(link, { preventDefault: () => {} });
-    expect(navigate).not.toHaveBeenCalled();
+    // Observe the click after React handles it, before jsdom tries to leave the page.
+    let nativeNavigation;
+    function intercept(event) {
+      nativeNavigation = !event.defaultPrevented;
+      event.preventDefault();
+    }
+    document.addEventListener("click", intercept);
+    try {
+      fireEvent.click(link);
+      expect(nativeNavigation).toBe(true);
+      expect(navigate).not.toHaveBeenCalled();
+    } finally {
+      document.removeEventListener("click", intercept);
+    }
   });
 });
 

@@ -7,6 +7,7 @@ from uuid import UUID
 
 from lab_tracker.auth import AuthContext
 from lab_tracker.errors import ValidationError
+from lab_tracker.graph_draft_triage import draft_note_targets
 from lab_tracker.models import (
     AnalysisStatus,
     ClaimStatus,
@@ -122,6 +123,8 @@ class GraphPatchApplier:
             )
         if operation.target_entity_id is None:
             raise ValidationError("Update operations require target_entity_id.")
+        if not payload:
+            raise ValidationError("Update operation payload must include at least one field.")
         if operation.semantic_type == GraphDraftSemanticType.MERGE_QUESTIONS:
             return self._merge_questions(
                 operation.target_entity_id,
@@ -141,6 +144,24 @@ class GraphPatchApplier:
                 operation.target_entity_id,
                 payload,
                 actor=actor,
+            )
+        if operation.entity_type == EntityType.NOTE:
+            data = validate_payload(NoteUpdate, payload)
+            expected = (
+                draft_note_targets(change_set).get(str(operation.target_entity_id))
+                if "targets" in payload
+                else None
+            )
+            return self.notes.update_note(
+                operation.target_entity_id,
+                actor=actor,
+                expected_targets=(
+                    [EntityRef.model_validate(target) for target in expected]
+                    if expected is not None
+                    else None
+                ),
+                **origin_kwargs,
+                **provided_fields(data),
             )
         return self._update_graph_entity(
             operation.entity_type,
@@ -258,6 +279,8 @@ class GraphPatchApplier:
                 data.name,
                 description=data.description or "",
                 status=data.status or ProjectStatus.ACTIVE,
+                group_id=data.group_id,
+                client_capture_id=data.client_capture_id,
                 actor=actor,
             )
         if entity_type == EntityType.QUESTION:
@@ -270,6 +293,7 @@ class GraphPatchApplier:
                 status=data.status or QuestionStatus.STAGED,
                 terminal_reason=data.terminal_reason,
                 parent_question_ids=data.parent_question_ids,
+                client_capture_id=data.client_capture_id,
                 actor=actor,
                 **origin_kwargs,
             )
@@ -282,6 +306,7 @@ class GraphPatchApplier:
                 targets=data.targets,
                 metadata=data.metadata,
                 status=data.status or NoteStatus.STAGED,
+                client_capture_id=data.client_capture_id,
                 actor=actor,
                 **origin_kwargs,
             )
@@ -392,8 +417,6 @@ class GraphPatchApplier:
         origin_kwargs: dict[str, Any],
         dataset_locks_held: bool,
     ) -> EntityResult:
-        if not payload:
-            raise ValidationError("Update operation payload must include at least one field.")
         if entity_type == EntityType.EXPLORATION_NODE:
             if self.exploration is None:
                 raise ValidationError("Exploration service is not configured.")
@@ -414,14 +437,6 @@ class GraphPatchApplier:
         if entity_type == EntityType.QUESTION:
             data = validate_payload(QuestionUpdate, payload)
             return self.questions.update_question(
-                entity_id,
-                actor=actor,
-                **origin_kwargs,
-                **provided_fields(data),
-            )
-        if entity_type == EntityType.NOTE:
-            data = validate_payload(NoteUpdate, payload)
-            return self.notes.update_note(
                 entity_id,
                 actor=actor,
                 **origin_kwargs,

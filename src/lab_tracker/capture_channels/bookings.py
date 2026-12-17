@@ -4,7 +4,7 @@ Each configured feed ``{project_id, url, instrument}`` is fetched over HTTPS
 through the outbound HTTP egress policy (every redirect re-authorized, no TLS
 downgrade), bounded in size and time, parsed with the RFC 5545 subset parser,
 and every booking starting in ``[now - 1 day, now + 7 days]`` is upserted as one
-staged note per (UID, instance start). The server fetched these records itself,
+staged note per UID and recurrence ID. The server fetched these records itself,
 so the notes are authored by the ``SYSTEM`` principal -- never by the booking's
 organizer or any other person -- and carry ``capture_channel=ics``.
 """
@@ -14,7 +14,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from typing import Any, Final, Protocol
+from typing import TYPE_CHECKING, Any, Final, Protocol
 from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 
@@ -44,6 +44,9 @@ from lab_tracker.outbound_http import (
     OutboundHttpTransportError,
     resolve_direct_http_redirect,
 )
+
+if TYPE_CHECKING:
+    from lab_tracker.services.note_service import NoteService
 
 ICS_CHANNEL: Final = "ics"
 ICS_ADAPTER: Final = "lab-tracker-ics-poller"
@@ -116,6 +119,8 @@ def _bounded_body(chunks: Any, *, max_bytes: int) -> bytes:
 class BookingApi(Protocol):
     """The slice of ``LabTrackerAPI`` the booking poller uses."""
 
+    notes: NoteService
+
     def find_note_by_client_capture_id(self, *args: Any, **kwargs: Any) -> Any: ...
 
     def create_note_result(self, *args: Any, **kwargs: Any) -> Any: ...
@@ -154,8 +159,46 @@ def sync_calendar(
     window_start, window_end = now - BOOKING_WINDOW_PAST, now + BOOKING_WINDOW_FUTURE
     in_window = [event for event in parsed.events if window_start <= event.start <= window_end]
     result.in_window = len(in_window)
-    for event in in_window[:MAX_BOOKINGS_PER_FEED]:
-        _upsert_booking(event, calendar=calendar, api=api, actor=actor, now=now, result=result)
+    events = in_window[:MAX_BOOKINGS_PER_FEED]
+    # An override of the first occurrence replaces the master in the parsed
+    # feed. Match either representation to the note for the original slot.
+    uids = list({event.uid for event in events})
+    masters: dict[str, str] = {}
+    slots: dict[tuple[str, str], str] = {}
+    for note in api.notes.find_booking_notes(calendar.project_id, uids, actor=actor):
+        uid = str(note.metadata["booking_uid"])
+        recurrence = note.metadata.get("booking_recurrence_id")
+        original = (
+            recurrence
+            or note.metadata.get("booking_original_start")
+            or note.metadata.get("booking_start")
+        )
+        if (
+            not original
+            or note.origin_provider != ICS_CHANNEL
+            or note.metadata.get("booking_instrument") != calendar.instrument
+        ):
+            continue
+        master = stable_key("ics", calendar.instrument, uid)
+        # Older releases included the original start in every capture ID.
+        slot = stable_key("ics", calendar.instrument, uid, str(original))
+        key = note.client_capture_id
+        if key not in (master, slot):
+            continue
+        slots[uid, str(original)] = key
+        if key == master or not recurrence:
+            masters[uid] = key
+    for event in events:
+        stamp = _iso_utc(event.instance_start)
+        key = slots.get((event.uid, stamp))
+        if not key:
+            if event.recurrence_id is not None:
+                key = stable_key("ics", calendar.instrument, event.uid, stamp)
+            else:
+                key = masters.get(event.uid) or stable_key("ics", calendar.instrument, event.uid)
+        _upsert_booking(
+            event, key=key, calendar=calendar, api=api, actor=actor, now=now, result=result
+        )
     return result
 
 
@@ -185,13 +228,13 @@ def booking_metadata(
 def _upsert_booking(
     event: IcsEvent,
     *,
+    key: str,
     calendar: BookingCalendar,
     api: BookingApi,
     actor: AuthContext,
     now: datetime,
     result: BookingSyncResult,
 ) -> None:
-    key = stable_key("ics", calendar.instrument, event.uid, _iso_utc(event.instance_start))
     existing = api.find_note_by_client_capture_id(calendar.project_id, key, actor=actor)
     booking = booking_metadata(event, calendar=calendar)
     if existing is None:
@@ -230,6 +273,16 @@ def _upsert_booking(
         for key_, value in existing.metadata.items()
         if key_.startswith(BOOKING_METADATA_PREFIX) and key_ != "booking_updated_at"
     }
+    if "booking_original_start" in current:
+        booking["booking_original_start"] = current["booking_original_start"]
+    elif (
+        event.recurrence_id is None
+        and "booking_start" in current
+        and current["booking_start"] != booking["booking_start"]
+    ):
+        booking["booking_original_start"] = (
+            current.get("booking_recurrence_id") or current["booking_start"]
+        )
     normalized = {key_: str(value) for key_, value in booking.items()}
     if current == normalized:
         result.unchanged += 1

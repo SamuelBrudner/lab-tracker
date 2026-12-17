@@ -21,11 +21,11 @@ from typing import TYPE_CHECKING, Any
 if TYPE_CHECKING:
     from lab_tracker_client.client import LabTracker, LTRecord
 
-# Entity kinds exported, as (singular tag, plural route segment).
+# Entity kinds exported, as (singular tag, plural route segment, required status).
 _EXPORTED_KINDS = (
-    ("dataset", "datasets"),
-    ("analysis", "analyses"),
-    ("claim", "claims"),
+    ("dataset", "datasets", "committed"),
+    ("analysis", "analyses", "committed"),
+    ("claim", "claims", "supported"),
 )
 # Ara artifact scopes exported with --ara, as (singular tag, plural route segment).
 # Only root questions (no parent) get an artifact: a child question's story is
@@ -124,36 +124,31 @@ def export_project_provenance(
     out.mkdir(parents=True, exist_ok=True)
     result = ExportResult(out_dir=str(out))
 
-    records: dict[str, list[LTRecord]] = {
-        "dataset": client.list_datasets(project_id=project_id, status="committed"),
-        "analysis": client.list_analyses(
-            project_id=project_id,
-            status="committed",
-            since=since,
-            until=until,
-        ),
-        "claim": client.list_claims(project_id=project_id, status="supported"),
-    }
-
     root = Path(data_root).expanduser() if data_root else None
-    for kind, route in _EXPORTED_KINDS:
-        items = records.get(kind, [])
-        result.counts[kind] = len(items)
-        for record in items:
-            entity_id = str(record.id)
+    for kind, route, status in _EXPORTED_KINDS:
+        params: dict[str, Any] = {"project_id": project_id, "status": status}
+        if kind == "analysis":
+            params.update(since=since, until=until)
+        result.counts[kind] = 0
+        for record in client._iter_all(f"/{route}", params=params):
+            entity_id = str(record[f"{kind}_id"])
             document = client.provenance(route, entity_id)
             if result.identifier_root is None:
                 result.identifier_root = _identifier_root(document, route, entity_id)
             sidecar = out / _sidecar_name(kind, entity_id)
             _write_jsonld(sidecar, document)
             result.files.append(str(sidecar))
+            result.counts[kind] += 1
             if kind == "dataset" and root is not None:
+                written = {sidecar.resolve()}
                 for logical_path in _dataset_file_paths(record):
                     data_file = root / logical_path
                     co_located = data_file.parent / _sidecar_name(kind, entity_id)
-                    if data_file.parent.is_dir():
+                    destination = co_located.resolve()
+                    if destination not in written and data_file.parent.is_dir():
                         _write_jsonld(co_located, document)
                         result.files.append(str(co_located))
+                        written.add(destination)
     if include_ara:
         _export_ara_artifacts(client, project_id=project_id, out=out, result=result)
     if result.identifier_root is not None and result.identifier_root == client.base_url:
@@ -175,19 +170,23 @@ def _export_ara_artifacts(
 ) -> None:
     """Write one full (all-layer) Ara artifact per goal and per root question."""
 
-    scoped: dict[str, list[LTRecord]] = {
-        "goal": client.list_goals(project_id=project_id),
-        "question": [
-            question
-            for question in client.list_questions(project_id=project_id)
-            if _is_root_question(question)
-        ],
-    }
     for kind, route in _ARA_SCOPES:
-        items = scoped[kind]
-        result.counts[f"ara_{kind}"] = len(items)
+        if kind == "goal":
+            items = client._iter_all(f"/projects/{project_id}/goals")
+        else:
+            items = client._iter_all("/questions", params={"project_id": project_id})
+        result.counts[f"ara_{kind}"] = 0
         for record in items:
-            entity_id = str(record.id)
+            if kind == "question" and not _is_root_question(record):
+                continue
+            entity_id = str(record[f"{kind}_id"])
             artifact = out / _ara_name(kind, entity_id)
-            _write_jsonld(artifact, client.ara_artifact(route, entity_id))
+            document = client.ara_artifact(route, entity_id)
+            if result.identifier_root is None:
+                iri = document.get("@id")
+                suffix = f"/{route}/{entity_id}/ara-artifact"
+                if isinstance(iri, str) and iri.endswith(suffix):
+                    result.identifier_root = iri.removesuffix(suffix)
+            _write_jsonld(artifact, document)
             result.files.append(str(artifact))
+            result.counts[f"ara_{kind}"] += 1

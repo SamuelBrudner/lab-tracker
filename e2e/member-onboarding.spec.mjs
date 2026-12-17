@@ -1,61 +1,13 @@
 import { expect, test } from "@playwright/test";
 
-import {
-  authEnabledBaseURL,
-  bootstrapToken,
-} from "../playwright.config.mjs";
-
-const OWNER = {
-  password: "E2e-owner-a-password-2026!",
-  role: "admin",
-  username: "e2e-offline-owner-a",
-};
+import { authEnabledBaseURL } from "../playwright.config.mjs";
+import { OWNER, registerOrLogin, responseData, signIn } from "./auth.mjs";
 
 // All attempts share one long-lived server, and project creation replays by
 // client_capture_id, so every retry/repeat needs its own ids or it would get
 // back the previous attempt's already-onboarded project.
 function attemptId(testInfo) {
   return `${testInfo.repeatEachIndex}-${testInfo.retry}`;
-}
-
-async function responseData(response) {
-  return (await response.json()).data;
-}
-
-async function registerOrLogin(apiRequest, account) {
-  const login = await apiRequest.post(`${authEnabledBaseURL}/auth/login`, {
-    data: {
-      password: account.password,
-      username: account.username,
-    },
-  });
-  if (login.ok()) {
-    return responseData(login);
-  }
-  const registration = await apiRequest.post(`${authEnabledBaseURL}/auth/register`, {
-    data: {
-      bootstrap_token: account.role === "admin" ? bootstrapToken : undefined,
-      password: account.password,
-      role: account.role,
-      username: account.username,
-    },
-  });
-  expect(registration.status()).toBe(201);
-  return responseData(registration);
-}
-
-async function signIn(page, account) {
-  await expect(page.getByRole("heading", { name: "Sign In" })).toBeVisible();
-  await page.getByLabel("Username").fill(account.username);
-  await page.getByLabel("Password").fill(account.password);
-  const loginResponse = page.waitForResponse(
-    (response) =>
-      new URL(response.url()).pathname === "/auth/login" &&
-      response.request().method() === "POST"
-  );
-  await page.getByRole("button", { name: "Sign in" }).click();
-  expect((await loginResponse).status()).toBe(200);
-  await expect(page.getByText(account.username, { exact: true })).toBeVisible();
 }
 
 test("an ongoing-project member checkpoints, aligns manually, and completes a forward capture", async ({
@@ -144,7 +96,7 @@ test("an ongoing-project member checkpoints, aligns manually, and completes a fo
   await expect(page.getByRole("button", { name: "Finish in workspace" })).toBeEnabled();
 });
 
-test("an authenticated contributor reviews AI alignment before an owner commits it", async ({
+test("a contributor receives the owner's feedback and resubmits an alignment for commit", async ({
   browser,
   page,
   request: apiRequest,
@@ -244,6 +196,23 @@ test("an authenticated contributor reviews AI alignment before an owner commits 
     await expect(
       ownerPage.locator(".review-proposal-actions").getByText("accepted", { exact: true })
     ).toBeVisible();
+    const feedback = "Please specify which control group was blinded.";
+    await ownerPage.getByLabel("Review note", { exact: true }).fill(feedback);
+    await ownerPage.getByRole("button", { name: "Request changes" }).click();
+    await expect(ownerPage.getByText("Changes requested.", { exact: true })).toBeVisible();
+
+    await page.reload();
+    await expect(page.getByText("Project owner feedback", { exact: true })).toBeVisible();
+    await expect(page.getByText(feedback, { exact: true })).toBeVisible();
+    const revision = "Does the blinded assay reproduce the pilot effect in matched controls?";
+    await proposal.getByLabel("Proposed staged question").fill(revision);
+    await proposal.getByRole("button", { name: "Accept" }).click();
+    await expect(page.getByText("Proposal accepted.", { exact: true })).toBeVisible();
+    await page.getByRole("button", { name: "Resubmit each decision" }).click();
+    await expect(page.getByText("Awaiting project owner", { exact: true })).toBeVisible();
+
+    await ownerPage.reload();
+    await expect(ownerPage.getByRole("paragraph").filter({ hasText: revision })).toBeVisible();
     await ownerPage
       .getByLabel("Commit message")
       .fill("Commit the contributor's reviewed onboarding map");

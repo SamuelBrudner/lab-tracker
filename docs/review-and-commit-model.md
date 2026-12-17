@@ -26,6 +26,12 @@ The record's honesty comes from the enforced graph invariants — the Birth
 Requirement, content-addressed commit hashes, evidence-backed `supported` claims
 — not from a second person signing off.
 
+A repeat commit with no changes returns the committed analysis. Sending
+claims or visualizations with a repeat commit returns HTTP 422. Check the
+existing records and add any new claims or visualizations separately.
+Changing a prediction's text resets the date used to decide whether it
+was made before the evidence arrived.
+
 **AI graph-draft review.** An AI draft is proposed, never committed. The gate is
 the person assigned to turn proposals into graph edges:
 
@@ -86,6 +92,11 @@ forced review:
 - Each accepted AI operation records **how** it was accepted (`human_selected`
   vs `bulk_accepted`), so a rubber-stamped batch is never mistaken for
   per-operation scrutiny. See [curation-states.md](curation-states.md).
+  Adding a comment keeps the original approval time and method. A later
+  manual correction gets its own revision without the draft's commit date.
+- Each draft reference must name a single record. **Accept all** and
+  commit block conflicting sets of note links. If the note gained another
+  link after review, check the current links before approving a replacement.
 - Every applied entity carries an `origin` (`user` / `ai_suggested` /
   `user_revised`) plus the change set, provider, model, and prompt version, so
   AI contribution and human curation remain distinguishable in PROV-O export.

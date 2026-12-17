@@ -6,34 +6,32 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
 import uuid
 from collections.abc import Mapping, Sequence
 from contextlib import suppress
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 from lab_tracker.models import NoteMetadataScalar
 from lab_tracker_client import outbox as _outbox
+from lab_tracker_client import run_outbox
 from lab_tracker_client.client import (
     CAPTURE_HOST_METADATA_KEYS,
     DECLARED_TARGET_SOURCE_KEY,
-    EvidenceNoteIndex,
     LabTracker,
-    LTRecord,
     LTValidationError,
     build_evidence_metadata,
     capture_host_metadata,
     declared_target_source_for,
-    declared_targets,
     resolve_declared_question,
     validate_declared_target_source,
 )
-from lab_tracker_client.evidence_index import outbox_note_index
 from lab_tracker_client.gitinfo import (
     dirty_label,
     dirty_metadata,
@@ -44,7 +42,14 @@ from lab_tracker_client.gitinfo import (
     head_commit_fields,
     worktree_tree_id,
 )
-from lab_tracker_client.redaction import redact_capture_text
+from lab_tracker_client.redaction import redact_argv, redact_capture_text
+from lab_tracker_client.run_outbox import (
+    artifact_payload,
+    json_mapping,
+    non_empty,
+    optional_str,
+    string_list,
+)
 
 CONFIG_VERSION = 1
 EVENT_VERSION = 1
@@ -54,7 +59,6 @@ DEFAULT_MANIFEST_PATTERN = "lab-tracker-hpc-run.json"
 HPC_EVIDENCE_PROVIDER = "hpc-outbox"
 HPC_EVIDENCE_ADAPTER = "lt-hpc"
 ALLOWED_EVENT_TYPES = {"submit", "begin", "finish"}
-TERMINAL_SYNC_STATES = {"synced"}
 _UTF8_MAX_BYTES_PER_CHAR = 4
 # ``lt hpc submit`` records each accepted job's run in the submit directory
 # (``<submit dir>/.lab-tracker/hpc-runs/job-<id>.json``) so a job started with
@@ -70,7 +74,12 @@ _OFF_VALUES = frozenset({"0", "false", "no", "off"})
 _MAX_JOB_LOGS = 1_000
 
 
-JsonObject = dict[str, Any]
+# Preserve the adapter's public names for existing callers.
+JsonObject = _outbox.JsonObject
+HpcSyncResult = run_outbox.RunSyncResult
+TERMINAL_SYNC_STATES = run_outbox.TERMINAL_SYNC_STATES
+event_path = run_outbox.event_path
+utc_now = run_outbox.utc_now
 
 
 @dataclass
@@ -121,39 +130,8 @@ class SbatchJob:
     cluster: str | None = None
 
 
-@dataclass(frozen=True)
-class HpcSyncResult:
-    """Result for one outbox event processed by sync."""
-
-    action: str
-    path: str
-    run_id: str
-    event_type: str
-    note_id: str | None = None
-    change_set_id: str | None = None
-    reason: str = ""
-    error: str = ""
-
-    def to_dict(self) -> JsonObject:
-        payload: JsonObject = {
-            "action": self.action,
-            "path": self.path,
-            "run_id": self.run_id,
-            "event_type": self.event_type,
-        }
-        if self.note_id:
-            payload["note_id"] = self.note_id
-        if self.change_set_id:
-            payload["change_set_id"] = self.change_set_id
-        if self.reason:
-            payload["reason"] = self.reason
-        if self.error:
-            payload["error"] = self.error
-        return payload
-
-
 def default_config_path(start: str | Path | None = None) -> Path:
-    return (Path(start or Path.cwd()).expanduser().resolve() / DEFAULT_CONFIG_RELATIVE_PATH)
+    return Path(start or Path.cwd()).expanduser().resolve() / DEFAULT_CONFIG_RELATIVE_PATH
 
 
 def find_config_path(start: str | Path | None = None) -> Path | None:
@@ -172,7 +150,7 @@ def find_config_path(start: str | Path | None = None) -> Path | None:
         # whose working directory is outside the checkout: the submit
         # manifest names the config the job was submitted with.
         manifest = find_submit_manifest()
-        configured = _optional_str(manifest.get("config")) if manifest else None
+        configured = optional_str(manifest.get("config")) if manifest else None
         if configured and Path(configured).expanduser().exists():
             return Path(configured).expanduser().resolve()
     return None
@@ -192,15 +170,15 @@ def init_config(
     if path.exists() and not force:
         raise LTValidationError(f"HPC config already exists: {path}")
     config = HpcConfig(
-        project_id=_non_empty(project_id, "project_id"),
-        cluster=_non_empty(cluster, "cluster"),
-        scheduler=_non_empty(scheduler, "scheduler"),
-        outbox=_non_empty(outbox, "outbox"),
+        project_id=non_empty(project_id, "project_id"),
+        cluster=non_empty(cluster, "cluster"),
+        scheduler=non_empty(scheduler, "scheduler"),
+        outbox=non_empty(outbox, "outbox"),
         default_question_id=default_question_id,
         config_path=path,
     )
     path.parent.mkdir(parents=True, exist_ok=True)
-    _write_json_atomic(path, config.to_dict())
+    _outbox.write_json_atomic(path, config.to_dict())
     config.outbox_path().mkdir(parents=True, exist_ok=True)
     return config
 
@@ -223,11 +201,11 @@ def load_config(
         raise LTValidationError("HPC config must be a JSON object.")
     config = HpcConfig(
         version=int(payload.get("version") or CONFIG_VERSION),
-        project_id=_non_empty(str(payload.get("project_id") or ""), "project_id"),
-        cluster=_non_empty(str(payload.get("cluster") or ""), "cluster"),
-        scheduler=_non_empty(str(payload.get("scheduler") or "slurm"), "scheduler"),
-        outbox=_non_empty(str(payload.get("outbox") or DEFAULT_OUTBOX), "outbox"),
-        default_question_id=_optional_str(payload.get("default_question_id")),
+        project_id=non_empty(str(payload.get("project_id") or ""), "project_id"),
+        cluster=non_empty(str(payload.get("cluster") or ""), "cluster"),
+        scheduler=non_empty(str(payload.get("scheduler") or "slurm"), "scheduler"),
+        outbox=non_empty(str(payload.get("outbox") or DEFAULT_OUTBOX), "outbox"),
+        default_question_id=optional_str(payload.get("default_question_id")),
         config_path=path,
     )
     if config.version != CONFIG_VERSION:
@@ -289,11 +267,14 @@ def make_event(
 ) -> JsonObject:
     resolved_event_type = _event_type(event_type)
     resolved_cwd = str(Path(cwd or Path.cwd()).expanduser().resolve())
-    resolved_run_id = _non_empty(run_id or os.getenv("LAB_TRACKER_HPC_RUN_ID") or new_run_id())
+    resolved_run_id = non_empty(run_id or os.getenv("LAB_TRACKER_HPC_RUN_ID") or new_run_id())
     resolved_summary = summary or _default_summary(resolved_event_type, resolved_run_id)
-    resolved_project_id = _non_empty(project_id or config.project_id, "project_id")
+    resolved_project_id = non_empty(project_id or config.project_id, "project_id")
     resolved_question_id, question_id_source = resolve_declared_question(
-        _optional_str(question_id), _optional_str(config.default_question_id)
+        optional_str(question_id),
+        optional_str(config.default_question_id)
+        if resolved_project_id == config.project_id
+        else None,
     )
     resolved_dataset_ids = [str(item) for item in dataset_ids or [] if str(item).strip()]
     resolved_tags = [str(item) for item in tags or [] if str(item).strip()]
@@ -319,8 +300,8 @@ def make_event(
             "cluster": config.cluster,
             **dict(scheduler or {}),
         },
-        "artifacts": [_artifact_payload(item) for item in artifacts or []],
-        "metrics": _json_mapping(metrics or {}),
+        "artifacts": [artifact_payload(item) for item in artifacts or []],
+        "metrics": json_mapping(metrics or {}),
         "log_excerpt": log_excerpt or "",
         "summary": resolved_summary,
         "capture_id": resolved_run_id,
@@ -338,20 +319,14 @@ def make_event(
             "summary": resolved_summary,
             "status": "staged",
         },
-        "host": _json_mapping(capture_host_metadata()),
+        "host": json_mapping(capture_host_metadata()),
         "sync": {"status": "pending", "attempts": 0},
     }
     return validate_event(payload)
 
 
 def write_event(event: Mapping[str, Any], outbox: str | Path) -> Path:
-    payload = validate_event(dict(event))
-    path = event_path(payload, outbox)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    if path.exists():
-        return path
-    _write_json_atomic(path, payload)
-    return path
+    return run_outbox.write_event(validate_event(dict(event)), outbox)
 
 
 def read_event(path: str | Path) -> JsonObject:
@@ -373,45 +348,30 @@ def validate_event(payload: Mapping[str, Any]) -> JsonObject:
             f"Unsupported HPC event version {version}; expected {EVENT_VERSION}."
         )
     event["version"] = version
-    event["run_id"] = _non_empty(str(event.get("run_id") or ""), "run_id")
-    event["event_id"] = _non_empty(str(event.get("event_id") or ""), "event_id")
+    event["run_id"] = non_empty(str(event.get("run_id") or ""), "run_id")
+    event["event_id"] = non_empty(str(event.get("event_id") or ""), "event_id")
     event["event_type"] = _event_type(str(event.get("event_type") or ""))
-    event["observed_at"] = _non_empty(str(event.get("observed_at") or ""), "observed_at")
-    event["project_id"] = _non_empty(str(event.get("project_id") or ""), "project_id")
-    event["question_id"] = _optional_str(event.get("question_id"))
+    event["observed_at"] = non_empty(str(event.get("observed_at") or ""), "observed_at")
+    event["project_id"] = non_empty(str(event.get("project_id") or ""), "project_id")
+    event["question_id"] = optional_str(event.get("question_id"))
     # Legacy events recorded no source: None means "not recorded", not a guess.
-    event["question_id_source"] = validate_declared_target_source(
-        event.get("question_id_source")
-    )
-    event["dataset_ids"] = _string_list(event.get("dataset_ids"))
-    event["tags"] = _string_list(event.get("tags"))
-    event["command"] = _string_list(event.get("command"))
+    event["question_id_source"] = validate_declared_target_source(event.get("question_id_source"))
+    event["dataset_ids"] = string_list(event.get("dataset_ids"))
+    event["tags"] = string_list(event.get("tags"))
+    # Also scrub events written before command redaction was introduced.
+    command = event.get("command")
+    event["command"] = redact_argv(command if isinstance(command, list) else string_list(command))
     event["cwd"] = str(event.get("cwd") or "")
-    event["source"] = _json_mapping(event.get("source") or {})
-    event["scheduler"] = _json_mapping(event.get("scheduler") or {})
-    event["artifacts"] = [_artifact_payload(item) for item in event.get("artifacts") or []]
-    event["metrics"] = _json_mapping(event.get("metrics") or {})
-    event["log_excerpt"] = str(event.get("log_excerpt") or "")
+    event["source"] = json_mapping(event.get("source") or {})
+    event["scheduler"] = json_mapping(event.get("scheduler") or {})
+    event["artifacts"] = [artifact_payload(item) for item in event.get("artifacts") or []]
+    event["metrics"] = json_mapping(event.get("metrics") or {})
+    # Scrub scheduler output and manifest logs, including previously queued events.
+    event["log_excerpt"] = redact_capture_text(str(event.get("log_excerpt") or ""))
     event["summary"] = str(event.get("summary") or "")
-    event["host"] = _json_mapping(event.get("host") or {})
-    sync = event.get("sync") if isinstance(event.get("sync"), Mapping) else {}
-    event["sync"] = {
-        "status": str(sync.get("status") or "pending"),
-        "attempts": int(sync.get("attempts") or 0),
-        **{
-            str(key): value
-            for key, value in sync.items()
-            if key not in {"status", "attempts"} and value is not None
-        },
-    }
+    event["host"] = json_mapping(event.get("host") or {})
+    event["sync"] = run_outbox.sync_state(event.get("sync"))
     return event
-
-
-def event_path(event: Mapping[str, Any], outbox: str | Path) -> Path:
-    run_id = _safe_path_part(str(event["run_id"]))
-    event_type = _safe_path_part(str(event["event_type"]))
-    event_id = _safe_path_part(str(event["event_id"]))
-    return Path(outbox).expanduser().resolve() / f"{run_id}.{event_type}.{event_id}.json"
 
 
 def list_event_files(outbox: str | Path) -> list[Path]:
@@ -419,55 +379,19 @@ def list_event_files(outbox: str | Path) -> list[Path]:
 
 
 def outbox_status(outbox: str | Path) -> JsonObject:
-    events: list[JsonObject] = []
-    counts: dict[str, int] = {}
-    unreadable = 0
-    for path in list_event_files(outbox):
-        try:
-            event = read_event(path)
-        except Exception as exc:  # noqa: BLE001 - surface, don't abort status.
-            unreadable += 1
-            events.append(
-                {"path": str(path), "sync_status": "unreadable", "last_error": str(exc)}
-            )
-            continue
-        status = str(event.get("sync", {}).get("status") or "pending")
-        counts[status] = counts.get(status, 0) + 1
-        events.append(
-            {
-                "path": str(path),
-                "run_id": event["run_id"],
-                "event_type": event["event_type"],
-                "event_id": event["event_id"],
-                "project_id": event["project_id"],
-                "sync_status": status,
-                "note_id": event.get("sync", {}).get("note_id"),
-                "change_set_id": event.get("sync", {}).get("change_set_id"),
-                "last_error": event.get("sync", {}).get("last_error"),
-            }
-        )
-    return {
-        "outbox": str(Path(outbox).expanduser().resolve()),
-        "total": len(events),
-        "pending": counts.get("pending", 0),
-        "failed": counts.get("failed", 0),
-        "synced": counts.get("synced", 0),
-        "quarantined": _outbox.count_quarantined(outbox),
-        "unreadable": unreadable,
-        "skipped_commits": _outbox.count_skipped_commits(outbox),
-        "events": events,
-    }
+    return run_outbox.outbox_status(outbox, read_event)
 
 
 def parse_sbatch_job(output: str, *, fallback_cluster: str | None = None) -> SbatchJob | None:
-    cleaned_lines = [line.strip() for line in output.splitlines() if line.strip()]
-    for line in cleaned_lines:
-        submitted = re.search(r"Submitted batch job\s+([A-Za-z0-9_.-]+)", line)
-        if submitted:
-            return _job_from_token(submitted.group(1), fallback_cluster=fallback_cluster)
-        token = line.split()[0]
-        if re.match(r"^[A-Za-z0-9_.-]+(?:;[A-Za-z0-9_.-]+)?$", token):
-            return _job_from_token(token, fallback_cluster=fallback_cluster)
+    # A submission wrapper can print a banner before sbatch answers. Prefer
+    # the confirmation anywhere in the output over a bare --parsable line.
+    job = r"[0-9]+(?:_[0-9]+)?(?:;[A-Za-z0-9_.-]+)?"
+    submitted = re.search(rf"Submitted batch job[ \t]+({job})(?=\s|$)", output)
+    if submitted:
+        return _job_from_token(submitted.group(1), fallback_cluster=fallback_cluster)
+    for line in output.splitlines():
+        if re.fullmatch(job, line.strip()):
+            return _job_from_token(line.strip(), fallback_cluster=fallback_cluster)
     return None
 
 
@@ -482,8 +406,8 @@ def run_submit_command(
     summary: str | None = None,
     cwd: str | Path | None = None,
 ) -> JsonObject:
-    resolved_command = [str(part) for part in command if str(part)]
-    if not resolved_command:
+    resolved_command = [str(part) for part in command]
+    if not resolved_command or not resolved_command[0].strip():
         raise LTValidationError("lt hpc submit requires a command after '--'.")
     # Fail on a bad LAB_TRACKER_GIT_TIMEOUT_SECONDS before submitting: raising
     # after the scheduler accepted the job would lose the job's record.
@@ -506,6 +430,8 @@ def run_submit_command(
         check=False,
         capture_output=True,
         text=True,
+        # The scheduler may have accepted the job before an undecodable warning.
+        errors="replace",
         cwd=str(Path(cwd).expanduser().resolve()) if cwd else None,
         env=env,
     )
@@ -584,8 +510,8 @@ def run_submit_command(
 def submit_manifest_path(submit_dir: str | Path, job_id: str, cluster: str | None = None) -> Path:
     """Where ``lt hpc submit`` records job ``job_id``'s run under ``submit_dir``."""
 
-    suffix = f".{_safe_path_part(cluster)}" if cluster else ""
-    name = f"job-{_safe_path_part(job_id)}{suffix}.json"
+    suffix = f".{run_outbox.safe_path_part(cluster)}" if cluster else ""
+    name = f"job-{run_outbox.safe_path_part(job_id)}{suffix}.json"
     return Path(submit_dir).expanduser() / SUBMIT_MANIFEST_DIR / name
 
 
@@ -606,9 +532,9 @@ def write_submit_manifest(
 ) -> Path:
     """Record a submitted job's run in its submit directory; return the file.
 
-    Only explicit ``--project``/``--question``/``--dataset``/``--tag`` values are
-    recorded: config defaults are re-resolved from the config when the run
-    finishes, so their provenance label stays ``config_default``. ``worktree``
+    Keep the submission's configured project and question separate from
+    explicit choices. A later config change cannot move a job or turn a
+    default into an explicit choice. ``worktree``
     (``git_worktree_tree`` or its ``_error``) is the tree taken before sbatch,
     which the job's begin/finish events reuse.
     """
@@ -625,23 +551,25 @@ def write_submit_manifest(
         "submit_dir": str(Path(submit_dir).resolve()),
         "submitted_at": utc_now(),
         "submit_event_id": submit_event_id,
+        "configured_project_id": config.project_id,
+        "default_question_id": config.default_question_id,
         "dataset_ids": [str(item) for item in dataset_ids or [] if str(item).strip()],
         "tags": [str(item) for item in tags or [] if str(item).strip()],
     }
     optional = {
         "config": str(config.config_path) if config.config_path else None,
         "sbatch_cluster": sbatch_cluster,
-        "project_id": _optional_str(project_id),
-        "question_id": _optional_str(question_id),
+        "project_id": optional_str(project_id),
+        "question_id": optional_str(question_id),
         "lt_command": _lt_command_path(),
         **{
-            key: _optional_str((worktree or {}).get(key))
+            key: optional_str((worktree or {}).get(key))
             for key in ("git_worktree_tree", "git_worktree_tree_error")
         },
     }
     manifest.update({key: value for key, value in optional.items() if value})
     path.parent.mkdir(parents=True, exist_ok=True)
-    _write_json_atomic(path, manifest)
+    _outbox.write_json_atomic(path, manifest)
     return path
 
 
@@ -682,7 +610,7 @@ def _read_submit_manifest(path: Path) -> JsonObject | None:
         return None
     if not isinstance(payload, dict) or payload.get("kind") != SUBMIT_MANIFEST_KIND:
         return None
-    if not _optional_str(payload.get("run_id")):
+    if not optional_str(payload.get("run_id")):
         return None
     return payload
 
@@ -712,44 +640,81 @@ def event_from_manifest(
     tags: Sequence[str] | None = None,
 ) -> JsonObject:
     path = Path(manifest_path).expanduser().resolve()
+    fields = _manifest_fields(config, path, project_id=project_id)
+    fields.update(
+        run_id=fields["run_id"] or path.parent.name,
+        project_id=project_id or fields["project_id"],
+        question_id=question_id or fields["question_id"],
+        dataset_ids=dataset_ids or fields["dataset_ids"],
+        tags=tags or fields["tags"],
+    )
+    return make_event(config, **fields)
+
+
+def _manifest_fields(config: HpcConfig, path: Path, *, project_id: str | None) -> JsonObject:
+    """Read the manifest before applying project or question defaults."""
+
     try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
+        raw = path.read_bytes()
+        payload = json.loads(raw.decode("utf-8"))
     except json.JSONDecodeError as exc:
         raise LTValidationError(f"HPC manifest is not valid JSON: {path}") from exc
     if not isinstance(payload, dict):
         raise LTValidationError(f"HPC manifest must be a JSON object: {path}")
-    content_hash = _path_sha256(path)
-    observed = _optional_str(payload.get("observed_at")) or datetime.fromtimestamp(
-        path.stat().st_mtime,
-        timezone.utc,
-    ).isoformat()
-    event_id = _optional_str(payload.get("event_id")) or f"watch-{content_hash[:16]}"
-    source = _json_mapping(payload.get("source") or {})
+    content_hash = hashlib.sha256(raw).hexdigest()
+    observed = (
+        optional_str(payload.get("observed_at"))
+        or datetime.fromtimestamp(
+            path.stat().st_mtime,
+            timezone.utc,
+        ).isoformat()
+    )
+    event_id = optional_str(payload.get("event_id")) or f"watch-{content_hash[:16]}"
+    if not optional_str(payload.get("run_id")) and not optional_str(payload.get("event_id")):
+        # Keep the folder name as the displayed run ID. Scope its event to the
+        # full source path, except when resuming this same pre-upgrade capture.
+        legacy = event_path(
+            {
+                "project_id": project_id
+                or optional_str(payload.get("project_id"))
+                or config.project_id,
+                "run_id": path.parent.name,
+                "event_type": str(payload.get("event_type") or "finish"),
+                "event_id": event_id,
+            },
+            config.outbox_path(),
+        )
+        same_source = False
+        if legacy.is_file():
+            with suppress(OSError, ValueError, TypeError, LTValidationError):
+                same_source = read_event(legacy)["source"].get("manifest_uri") == path.as_uri()
+        if not same_source:
+            event_id += "-" + hashlib.sha256(path.as_uri().encode("utf-8")).hexdigest()[:16]
+    source = json_mapping(payload.get("source") or {})
     source.update(
         {
             "manifest_uri": path.as_uri(),
             "manifest_content_hash": content_hash,
         }
     )
-    return make_event(
-        config,
-        event_type=str(payload.get("event_type") or "finish"),
-        run_id=_optional_str(payload.get("run_id")) or path.parent.name,
-        event_id=event_id,
-        observed_at=observed,
-        project_id=project_id or _optional_str(payload.get("project_id")),
-        question_id=question_id or _optional_str(payload.get("question_id")),
-        dataset_ids=dataset_ids or _string_list(payload.get("dataset_ids")),
-        tags=tags or _string_list(payload.get("tags")),
-        command=_string_list(payload.get("command")),
-        cwd=_optional_str(payload.get("cwd")) or path.parent,
-        scheduler=_json_mapping(payload.get("scheduler") or {}),
-        source=source,
-        artifacts=payload.get("artifacts") or [],
-        metrics=_json_mapping(payload.get("metrics") or {}),
-        log_excerpt=_optional_str(payload.get("log_excerpt")),
-        summary=_optional_str(payload.get("summary")),
-    )
+    return {
+        "event_type": str(payload.get("event_type") or "finish"),
+        "run_id": optional_str(payload.get("run_id")),
+        "event_id": event_id,
+        "observed_at": observed,
+        "project_id": optional_str(payload.get("project_id")),
+        "question_id": optional_str(payload.get("question_id")),
+        "dataset_ids": string_list(payload.get("dataset_ids")),
+        "tags": string_list(payload.get("tags")),
+        "command": string_list(payload.get("command")),
+        "cwd": optional_str(payload.get("cwd")) or str(path.parent),
+        "scheduler": json_mapping(payload.get("scheduler") or {}),
+        "source": source,
+        "artifacts": payload.get("artifacts") or [],
+        "metrics": json_mapping(payload.get("metrics") or {}),
+        "log_excerpt": optional_str(payload.get("log_excerpt")),
+        "summary": optional_str(payload.get("summary")),
+    }
 
 
 def watch_manifests(
@@ -768,11 +733,11 @@ def watch_manifests(
     if not resolved_root.is_dir():
         raise LTValidationError(f"watch root is not an existing directory: {resolved_root}")
     manifests = sorted(path for path in resolved_root.rglob(pattern) if path.is_file())
-    if limit is not None:
-        manifests = manifests[: max(0, limit)]
     discovered: list[JsonObject] = []
     errors: list[JsonObject] = []
     for manifest in manifests:
+        if limit is not None and len(discovered) >= limit:
+            break
         try:
             event = event_from_manifest(
                 config,
@@ -784,6 +749,8 @@ def watch_manifests(
             )
             target_path = event_path(event, config.outbox_path())
             already_present = target_path.exists()
+            if already_present and limit is not None:
+                continue
             if not dry_run:
                 target_path = write_event(event, config.outbox_path())
             discovered.append(
@@ -835,58 +802,13 @@ def sync_outbox_path(
 ) -> JsonObject:
     """Drain the HPC outbox at ``outbox`` (no config needed; see ``lt outbox``)."""
 
-    outbox = Path(outbox).expanduser()
-    note_indexes: dict[str, EvidenceNoteIndex] = {}
-
-    def _is_actionable(event: JsonObject) -> bool:
-        sync = event.get("sync", {})
-        already_synced = str(sync.get("status") or "") in TERMINAL_SYNC_STATES
-        needs_draft = request_draft and sync.get("note_id") and not sync.get("change_set_id")
-        return (not already_synced) or bool(needs_draft)
-
-    def _process(path: Path, event: JsonObject) -> JsonObject:
-        return _sync_event(
-            client,
-            path=path,
-            event=event,
-            note_indexes=note_indexes,
-            dry_run=dry_run,
-            request_draft=request_draft,
-        ).to_dict()
-
-    def _skipped(path: Path, event: JsonObject) -> JsonObject:
-        sync = event.get("sync", {})
-        return HpcSyncResult(
-            action="skipped",
-            path=str(path),
-            run_id=str(event["run_id"]),
-            event_type=str(event["event_type"]),
-            note_id=_optional_str(sync.get("note_id")),
-            change_set_id=_optional_str(sync.get("change_set_id")),
-            reason="already_synced",
-        ).to_dict()
-
-    def _failed(path: Path, event: JsonObject, exc: Exception) -> JsonObject:
-        event = _record_sync_failure(path, event, str(exc), dry_run=dry_run)
-        return HpcSyncResult(
-            action="failed",
-            path=str(path),
-            run_id=str(event["run_id"]),
-            event_type=str(event["event_type"]),
-            error=str(exc),
-        ).to_dict()
-
-    return _outbox.drain_outbox(
-        outbox=outbox,
+    sync = run_outbox.RunSync(client, dry_run=dry_run, request_draft=request_draft)
+    return sync.drain(
+        outbox,
         command="hpc-sync",
-        dry_run=dry_run,
-        request_draft=request_draft,
-        limit=limit,
         read_event=read_event,
-        is_actionable=_is_actionable,
-        process=_process,
-        on_skipped=_skipped,
-        on_failure=_failed,
+        limit=limit,
+        process=lambda path, event: _sync_event(sync, path, event),
     )
 
 
@@ -901,6 +823,7 @@ def begin_event(
     summary: str | None = None,
 ) -> tuple[JsonObject, Path]:
     run_id, job_manifest = _job_run(run_id)
+    config, submitted = _submission_context(config, job_manifest, project_id)
     outbox = _event_outbox(config, job_manifest)
     worktree = _job_worktree_source(
         run_id or os.getenv("LAB_TRACKER_HPC_RUN_ID"),
@@ -912,10 +835,10 @@ def begin_event(
         config,
         event_type="begin",
         run_id=run_id,
-        project_id=project_id,
-        question_id=question_id,
-        dataset_ids=dataset_ids,
-        tags=tags,
+        project_id=project_id or optional_str(submitted.get("project_id")),
+        question_id=question_id or optional_str(submitted.get("question_id")),
+        dataset_ids=dataset_ids or string_list(submitted.get("dataset_ids")),
+        tags=tags or string_list(submitted.get("tags")),
         summary=summary,
         scheduler={
             "job_id": os.getenv("SLURM_JOB_ID"),
@@ -956,26 +879,36 @@ def finish_event(
     still finishes the run it was submitted as.
     """
 
-    manifest_payload: JsonObject = {}
-    if manifest is not None:
-        manifest_path = Path(manifest).expanduser().resolve()
-        manifest_payload = event_from_manifest(config, manifest_path)
-    run_id, job_manifest = _job_run(run_id or _optional_str(manifest_payload.get("run_id")))
-    scheduler = _json_mapping(manifest_payload.get("scheduler") or {})
+    manifest_path = Path(manifest).expanduser().resolve() if manifest is not None else None
+    manifest_payload = (
+        _manifest_fields(config, manifest_path, project_id=project_id) if manifest_path else {}
+    )
+    run_id, job_manifest = _job_run(
+        run_id
+        or os.getenv("LAB_TRACKER_HPC_RUN_ID")
+        or optional_str(manifest_payload.get("run_id"))
+    )
+    if not run_id and manifest_path is not None:
+        run_id = manifest_path.parent.name
+    project_id = project_id or optional_str(manifest_payload.get("project_id"))
+    config, submitted = _submission_context(config, job_manifest, project_id)
+    scheduler = json_mapping(manifest_payload.get("scheduler") or {})
+    if exit_code is None:
+        exit_code = scheduler.get("exit_code")
     scheduler.update(
         {
             "job_id": os.getenv("SLURM_JOB_ID") or scheduler.get("job_id"),
             "array_task_id": os.getenv("SLURM_ARRAY_TASK_ID") or scheduler.get("array_task_id"),
             "state": state or scheduler.get("state") or _state_from_exit_code(exit_code),
-            "exit_code": exit_code if exit_code is not None else scheduler.get("exit_code"),
+            "exit_code": exit_code,
         }
     )
     scheduler.update({str(key): value for key, value in (scheduler_extra or {}).items() if value})
     merged_artifacts = list(manifest_payload.get("artifacts") or [])
     merged_artifacts.extend(_artifact_from_uri(uri) for uri in artifacts or [])
-    cwd = cwd or _optional_str(manifest_payload.get("cwd")) or Path.cwd()
+    cwd = cwd or optional_str(manifest_payload.get("cwd")) or Path.cwd()
     target_outbox = outbox or _event_outbox(config, job_manifest)
-    manifest_source = _json_mapping(manifest_payload.get("source") or {})
+    manifest_source = json_mapping(manifest_payload.get("source") or {})
     worktree: JsonObject = {}
     if not manifest_source.get("git_worktree_tree"):
         worktree = _job_worktree_source(
@@ -989,25 +922,30 @@ def finish_event(
         config,
         event_type="finish",
         run_id=run_id,
-        event_id=event_id or _optional_str(manifest_payload.get("event_id")),
-        observed_at=_optional_str(manifest_payload.get("observed_at")),
-        project_id=project_id or _optional_str(manifest_payload.get("project_id")),
-        question_id=question_id or _optional_str(manifest_payload.get("question_id")),
-        dataset_ids=dataset_ids or _string_list(manifest_payload.get("dataset_ids")),
-        tags=tags or _string_list(manifest_payload.get("tags")),
-        command=_string_list(manifest_payload.get("command")),
+        event_id=event_id or optional_str(manifest_payload.get("event_id")),
+        observed_at=optional_str(manifest_payload.get("observed_at")),
+        project_id=project_id or optional_str(submitted.get("project_id")),
+        question_id=(
+            question_id
+            or optional_str(manifest_payload.get("question_id"))
+            or optional_str(submitted.get("question_id"))
+        ),
+        dataset_ids=dataset_ids
+        or string_list(manifest_payload.get("dataset_ids") or submitted.get("dataset_ids")),
+        tags=tags or string_list(manifest_payload.get("tags") or submitted.get("tags")),
+        command=string_list(manifest_payload.get("command")),
         cwd=cwd,
         scheduler=scheduler,
         # A manifest that recorded its own worktree tree keeps it; otherwise
         # the tree submitted with the job, else one without the job's output.
         source={**worktree, **manifest_source},
         artifacts=merged_artifacts,
-        metrics={**_json_mapping(manifest_payload.get("metrics") or {}), **_metrics(metrics)},
+        metrics={**json_mapping(manifest_payload.get("metrics") or {}), **_metrics(metrics)},
         log_excerpt=_join_log_excerpt(
-            _optional_str(manifest_payload.get("log_excerpt")) or "",
+            optional_str(manifest_payload.get("log_excerpt")) or "",
             _read_log_excerpt(logs or []),
         ),
-        summary=summary or _optional_str(manifest_payload.get("summary")),
+        summary=summary or optional_str(manifest_payload.get("summary")),
     )
     path = write_event(event, target_outbox)
     return event, path
@@ -1034,15 +972,15 @@ def epilog_finish(
     base: JsonObject = {"command": "hpc-epilog"}
     if os.getenv(EPILOG_ENABLED_ENV, "").strip().lower() in _OFF_VALUES:
         return {**base, "action": "disabled"}
-    job_id = _optional_str(os.getenv("SLURM_JOB_ID"))
+    job_id = optional_str(os.getenv("SLURM_JOB_ID"))
     if job_id is None:
         return {**base, "action": "not_in_job"}
     job_manifest = find_submit_manifest()
     if job_manifest is None:
         return {**base, "action": "no_run", "job_id": job_id}
-    config = load_config(config_path=config_path or _optional_str(job_manifest.get("config")))
+    config = load_config(config_path=config_path or optional_str(job_manifest.get("config")))
     run_id = str(job_manifest["run_id"])
-    array_task_id = _optional_str(os.getenv("SLURM_ARRAY_TASK_ID"))
+    array_task_id = optional_str(os.getenv("SLURM_ARRAY_TASK_ID"))
     outbox = _event_outbox(config, job_manifest)
     result: JsonObject = {**base, "run_id": run_id, "job_id": job_id, "outbox": str(outbox)}
     if array_task_id:
@@ -1058,17 +996,17 @@ def epilog_finish(
         exit_code=resolved_exit,
         state=None if resolved_exit is not None else "ended",
         logs=list(logs or []) or _default_job_logs(submit_dir, job_id, array_task_id),
-        project_id=_optional_str(job_manifest.get("project_id")),
-        question_id=_optional_str(job_manifest.get("question_id")),
-        dataset_ids=_string_list(job_manifest.get("dataset_ids")),
-        tags=_string_list(job_manifest.get("tags")),
+        project_id=optional_str(job_manifest.get("project_id")),
+        question_id=optional_str(job_manifest.get("question_id")),
+        dataset_ids=string_list(job_manifest.get("dataset_ids")),
+        tags=string_list(job_manifest.get("tags")),
         summary=_epilog_summary(job_id, array_task_id, resolved_exit),
         event_id="epilog-" + _epilog_digest(run_id, job_id, array_task_id),
         cwd=submit_dir,
         outbox=outbox,
         scheduler_extra={
             "finish_source": "epilog",
-            "epilog_context": _optional_str(os.getenv("SLURM_SCRIPT_CONTEXT")),
+            "epilog_context": optional_str(os.getenv("SLURM_SCRIPT_CONTEXT")),
         },
     )
     return {
@@ -1083,7 +1021,7 @@ def epilog_finish(
 def find_finish_event(outbox: str | Path, *, run_id: str, array_task_id: str | None) -> Path | None:
     """An existing ``finish`` event for ``run_id`` (and array task), or ``None``."""
 
-    prefix = f"{_safe_path_part(run_id)}.finish."
+    prefix = f"{run_outbox.safe_path_part(run_id)}.finish."
     for path in sorted(Path(outbox).expanduser().glob(f"{prefix}*.json")):
         try:
             event = read_event(path)
@@ -1129,12 +1067,40 @@ def slurm_exit_code(environ: Mapping[str, str]) -> int | None:
 def _job_run(run_id: str | None) -> tuple[str | None, JsonObject | None]:
     """``run_id`` as given or from the environment, else the job's submit manifest."""
 
-    if run_id or os.getenv("LAB_TRACKER_HPC_RUN_ID"):
-        return run_id, None
+    # An explicit run still needs its submit context when the IDs match.
+    run_id = run_id or optional_str(os.getenv("LAB_TRACKER_HPC_RUN_ID"))
     job_manifest = find_submit_manifest()
-    if job_manifest is None:
-        return None, None
+    if job_manifest is None or (run_id and run_id != job_manifest["run_id"]):
+        return run_id, None
     return str(job_manifest["run_id"]), job_manifest
+
+
+def _submission_context(
+    config: HpcConfig, job: JsonObject | None, project_id: str | None
+) -> tuple[HpcConfig, JsonObject]:
+    """Use the job's original defaults and targets unless directed to a different project."""
+
+    if not job:
+        return config, {}
+    # Older manifests only recorded explicit project and question flags.
+    configured = optional_str(job.get("configured_project_id"))
+    submitted_project = optional_str(job.get("project_id")) or configured or config.project_id
+    if project_id and project_id != submitted_project:
+        return config, {}
+    config = replace(
+        config,
+        cluster=optional_str(job.get("sbatch_cluster"))
+        or optional_str(job.get("cluster"))
+        or config.cluster,
+        scheduler=optional_str(job.get("scheduler")) or config.scheduler,
+        project_id=configured or config.project_id,
+        default_question_id=(
+            optional_str(job.get("default_question_id"))
+            if configured
+            else config.default_question_id
+        ),
+    )
+    return config, job
 
 
 def _event_outbox(config: HpcConfig, job_manifest: Mapping[str, Any] | None) -> Path:
@@ -1144,10 +1110,10 @@ def _event_outbox(config: HpcConfig, job_manifest: Mapping[str, Any] | None) -> 
     ``LAB_TRACKER_HPC_OUTBOX``, which a ``--export=NONE`` job does not see.
     """
 
-    recorded = _optional_str(job_manifest.get("outbox")) if job_manifest else None
+    recorded = optional_str(job_manifest.get("outbox")) if job_manifest else None
     if recorded is None or os.getenv("LAB_TRACKER_HPC_OUTBOX"):
         return config.outbox_path()
-    manifest_config = _optional_str(job_manifest.get("config")) if job_manifest else None
+    manifest_config = optional_str(job_manifest.get("config")) if job_manifest else None
     if (
         manifest_config
         and config.config_path is not None
@@ -1160,7 +1126,7 @@ def _event_outbox(config: HpcConfig, job_manifest: Mapping[str, Any] | None) -> 
 def _default_job_logs(submit_dir: Path, job_id: str, array_task_id: str | None) -> list[Path]:
     """Slurm's default output file for the job, when it exists in the submit directory."""
 
-    array_job_id = _optional_str(os.getenv("SLURM_ARRAY_JOB_ID"))
+    array_job_id = optional_str(os.getenv("SLURM_ARRAY_JOB_ID"))
     name = (
         f"slurm-{array_job_id}_{array_task_id}.out"
         if array_job_id and array_task_id
@@ -1238,16 +1204,16 @@ def submitted_worktree_source(
         return {}
     manifest = job_manifest if job_manifest is not None else find_submit_manifest()
     if manifest and str(manifest.get("run_id") or "") == run_id:
-        tree = _optional_str(manifest.get("git_worktree_tree"))
+        tree = optional_str(manifest.get("git_worktree_tree"))
         if tree:
             return {"git_worktree_tree": tree}
     with suppress(OSError):
-        for path in sorted(Path(outbox).glob(f"{_safe_path_part(run_id)}.submit.*.json")):
+        for path in sorted(Path(outbox).glob(f"{run_outbox.safe_path_part(run_id)}.submit.*.json")):
             try:
                 event = read_event(path)
             except Exception:  # noqa: BLE001 - an unreadable event names no tree.
                 continue
-            tree = _optional_str(event["source"].get("git_worktree_tree"))
+            tree = optional_str(event["source"].get("git_worktree_tree"))
             if event["run_id"] == run_id and tree:
                 return {"git_worktree_tree": tree}
     return {}
@@ -1267,109 +1233,21 @@ def _job_worktree_source(
     if submitted:
         return submitted
     directories = [cwd]
-    submit_dir = _optional_str(os.getenv("SLURM_SUBMIT_DIR"))
+    submit_dir = optional_str(os.getenv("SLURM_SUBMIT_DIR"))
     if submit_dir:
         directories.append(submit_dir)
     return worktree_source(cwd, exclude=job_output_files(*directories, logs=logs))
 
 
-def utc_now() -> str:
-    return datetime.now(timezone.utc).isoformat()
-
-
-def _sync_event(
-    client: LabTracker,
-    *,
-    path: Path,
-    event: JsonObject,
-    note_indexes: dict[str, EvidenceNoteIndex],
-    dry_run: bool,
-    request_draft: bool,
-) -> HpcSyncResult:
-    evidence = render_event_note(event)
-    evidence_bytes = evidence.encode("utf-8")
-    content_hash = hashlib.sha256(evidence_bytes).hexdigest()
-    source_external_id = event_source_external_id(event)
-    metadata = event_metadata(
+def _sync_event(sync: run_outbox.RunSync, path: Path, event: JsonObject) -> HpcSyncResult:
+    identity = event_source_external_id(event)
+    return sync.sync_note(
+        path,
         event,
-        source_uri=path.as_uri(),
-        source_external_id=source_external_id,
-        content_hash=content_hash,
-    )
-    note_id = _optional_str(event.get("sync", {}).get("note_id"))
-    note: LTRecord | None = None
-    project_id = str(event["project_id"])
-    if not note_id:
-        index = outbox_note_index(
-            client,
-            note_indexes,
-            project_id=project_id,
-            outbox=path.parent,
-            dry_run=dry_run,
-        )
-        evidence_key = (
-            str(metadata["evidence_source_provider"]),
-            str(metadata["evidence_source_external_id"]),
-            str(metadata["evidence_content_hash"]),
-        )
-        note = index.get(evidence_key)
-        if dry_run:
-            return HpcSyncResult(
-                action="skipped",
-                path=str(path),
-                run_id=str(event["run_id"]),
-                event_type=str(event["event_type"]),
-                reason="dry_run",
-            )
-        if note is None:
-            note = client._upload_note_file_payload(
-                project_id=project_id,
-                path=path.with_suffix(".md"),
-                payload=evidence_bytes,
-                metadata=metadata,
-                status="staged",
-                content_type="text/markdown",
-                client_capture_id=_client_capture_id(source_external_id),
-                targets=declared_targets(
-                    question_id=_optional_str(event.get("question_id")),
-                    dataset_ids=event["dataset_ids"],
-                ),
-            )
-            index[evidence_key] = note
-            action = "imported"
-            reason = ""
-        else:
-            action = "skipped"
-            reason = "duplicate"
-        note_id = str(note.id)
-    else:
-        action = "synced"
-        reason = ""
-    change_set_id = _optional_str(event.get("sync", {}).get("change_set_id"))
-    draft_error = ""
-    if request_draft and note_id and not change_set_id and not dry_run:
-        try:
-            draft = client.create_analysis_graph_draft(note_id)
-            change_set_id = str(draft.id)
-        except Exception as exc:  # noqa: BLE001 - evidence sync succeeded; draft can retry later.
-            draft_error = str(exc)
-    if not dry_run:
-        _record_sync_success(
-            path,
-            event,
-            note_id=note_id,
-            change_set_id=change_set_id,
-            draft_error=draft_error,
-        )
-    return HpcSyncResult(
-        action=action,
-        path=str(path),
-        run_id=str(event["run_id"]),
-        event_type=str(event["event_type"]),
-        note_id=note_id,
-        change_set_id=change_set_id,
-        reason=reason,
-        error=draft_error,
+        evidence=render_event_note(event),
+        source_external_id=identity,
+        capture_id=run_outbox.client_capture_id(identity),
+        metadata_builder=event_metadata,
     )
 
 
@@ -1395,7 +1273,7 @@ def render_event_note(event: Mapping[str, Any]) -> str:
         if scheduler.get(key) is not None:
             lines.append(f"- {label}: {scheduler[key]}")
     if payload["command"]:
-        lines.append(f"- Command: `{' '.join(payload['command'])}`")
+        lines.append(f"- Command: `{shlex.join(payload['command'])}`")
     if payload["cwd"]:
         lines.append(f"- Working directory: `{payload['cwd']}`")
     if source.get("git_commit"):
@@ -1403,22 +1281,7 @@ def render_event_note(event: Mapping[str, Any]) -> str:
         lines.append(f"- Git dirty: {dirty_label(source)}")
     if source.get("git_worktree_tree"):
         lines.append(f"- Git worktree tree: `{source['git_worktree_tree']}`")
-    lines.extend(["", "## Research Context", f"- Project: `{payload['project_id']}`"])
-    if payload.get("question_id"):
-        lines.append(f"- Candidate question: `{payload['question_id']}`")
-    if payload["dataset_ids"]:
-        dataset_ids = ", ".join(f"`{item}`" for item in payload["dataset_ids"])
-        lines.append(f"- Candidate datasets: {dataset_ids}")
-    if payload["tags"]:
-        lines.append(f"- Tags: {', '.join(payload['tags'])}")
-    if payload["artifacts"]:
-        lines.extend(["", "## Artifact Pointers"])
-        for artifact in payload["artifacts"]:
-            label = artifact.get("title") or artifact.get("uri") or "artifact"
-            lines.append(f"- {label}")
-            for key in ("kind", "uri", "summary", "content_hash", "size_bytes"):
-                if artifact.get(key) is not None:
-                    lines.append(f"  - {key}: {artifact[key]}")
+    run_outbox.append_context(lines, payload)
     if payload["metrics"]:
         lines.extend(["", "## Metrics"])
         for key, value in sorted(payload["metrics"].items()):
@@ -1481,7 +1344,7 @@ def event_metadata(
         metadata["hpc_git_worktree_tree"] = str(source["git_worktree_tree"])
     elif source.get("git_worktree_tree_error"):
         metadata["hpc_git_worktree_tree_error"] = str(source["git_worktree_tree_error"])
-    host = payload.get("host") if isinstance(payload.get("host"), Mapping) else {}
+    host = payload["host"]
     for key in CAPTURE_HOST_METADATA_KEYS:
         if host.get(key):
             metadata[key] = str(host[key])
@@ -1504,54 +1367,6 @@ def event_source_external_id(event: Mapping[str, Any]) -> str:
     return f"hpc:{cluster}:{payload['run_id']}:{payload['event_type']}:{payload['event_id']}"
 
 
-def _record_sync_success(
-    path: Path,
-    event: JsonObject,
-    *,
-    note_id: str,
-    change_set_id: str | None,
-    draft_error: str,
-) -> None:
-    sync = dict(event.get("sync") or {})
-    sync.update(
-        {
-            "status": "synced",
-            "note_id": note_id,
-            "synced_at": utc_now(),
-            "last_error": draft_error or None,
-        }
-    )
-    if change_set_id:
-        sync["change_set_id"] = change_set_id
-    if draft_error:
-        sync["last_draft_error"] = draft_error
-    else:
-        sync.pop("last_draft_error", None)
-    event["sync"] = {key: value for key, value in sync.items() if value is not None}
-    _write_json_atomic(path, event)
-
-
-def _record_sync_failure(path: Path, event: JsonObject, error: str, *, dry_run: bool) -> JsonObject:
-    if dry_run:
-        return event
-    sync = dict(event.get("sync") or {})
-    sync.update(
-        {
-            "status": "failed",
-            "attempts": int(sync.get("attempts") or 0) + 1,
-            "last_error": error,
-            "last_attempted_at": utc_now(),
-        }
-    )
-    event["sync"] = sync
-    _write_json_atomic(path, event)
-    return event
-
-
-def _write_json_atomic(path: Path, payload: Mapping[str, Any]) -> None:
-    _outbox.write_json_atomic(path, payload)
-
-
 def _job_from_token(token: str, *, fallback_cluster: str | None) -> SbatchJob:
     job_token, separator, cluster = token.partition(";")
     task_id = None
@@ -1564,34 +1379,8 @@ def _job_from_token(token: str, *, fallback_cluster: str | None) -> SbatchJob:
     )
 
 
-def _path_sha256(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as handle:
-        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
-
-
-def _artifact_payload(value: Mapping[str, Any]) -> JsonObject:
-    if not isinstance(value, Mapping):
-        raise LTValidationError("artifact entries must be JSON objects.")
-    uri = _optional_str(value.get("uri"))
-    title = _optional_str(value.get("title"))
-    return {
-        "uri": uri or "",
-        "kind": _optional_str(value.get("kind")) or "file",
-        "title": title or (Path(uri).name if uri else "artifact"),
-        "summary": _optional_str(value.get("summary")) or "",
-        **{
-            key: value[key]
-            for key in ("content_hash", "size_bytes")
-            if value.get(key) is not None
-        },
-    }
-
-
 def _artifact_from_uri(uri: str) -> JsonObject:
-    cleaned = _non_empty(uri, "artifact uri")
+    cleaned = non_empty(uri, "artifact uri")
     return {
         "uri": cleaned,
         "kind": "file",
@@ -1606,7 +1395,7 @@ def _metrics(items: Sequence[str] | None) -> JsonObject:
         key, separator, value = str(item).partition("=")
         if not separator:
             raise LTValidationError(f"Metric {item!r} must use key=value.")
-        parsed[_non_empty(key, "metric key")] = _metric_value(value)
+        parsed[non_empty(key, "metric key")] = _metric_value(value)
     return parsed
 
 
@@ -1705,61 +1494,9 @@ def _default_summary(event_type: str, run_id: str) -> str:
     return f"HPC run {run_id} emitted a {event_type} event."
 
 
-def _client_capture_id(value: str) -> str:
-    if len(value) <= 120:
-        return value
-    suffix = hashlib.sha256(value.encode("utf-8")).hexdigest()[:12]
-    return f"{value[:104]}:{suffix}"
-
-
 def _event_type(value: str) -> str:
-    cleaned = _non_empty(value, "event_type").lower()
+    cleaned = non_empty(value, "event_type").lower()
     if cleaned not in ALLOWED_EVENT_TYPES:
         allowed = ", ".join(sorted(ALLOWED_EVENT_TYPES))
         raise LTValidationError(f"event_type must be one of {allowed}.")
     return cleaned
-
-
-def _string_list(value: Any) -> list[str]:
-    if value is None:
-        return []
-    if isinstance(value, str):
-        return [value] if value else []
-    if not isinstance(value, Sequence):
-        raise LTValidationError("Expected a list of strings.")
-    return [str(item) for item in value if str(item).strip()]
-
-
-def _json_mapping(value: Any) -> JsonObject:
-    if not isinstance(value, Mapping):
-        raise LTValidationError("Expected a JSON object.")
-    return {str(key): _json_value(item) for key, item in value.items() if item is not None}
-
-
-def _json_value(value: Any) -> Any:
-    if isinstance(value, (str, int, float, bool)) or value is None:
-        return value
-    if isinstance(value, Mapping):
-        return _json_mapping(value)
-    if isinstance(value, Sequence) and not isinstance(value, (str, bytes, bytearray)):
-        return [_json_value(item) for item in value]
-    return str(value)
-
-
-def _optional_str(value: Any) -> str | None:
-    if value is None:
-        return None
-    cleaned = str(value).strip()
-    return cleaned or None
-
-
-def _non_empty(value: str, field_name: str = "value") -> str:
-    cleaned = str(value).strip()
-    if not cleaned:
-        raise LTValidationError(f"{field_name} must not be empty.")
-    return cleaned
-
-
-def _safe_path_part(value: str) -> str:
-    cleaned = re.sub(r"[^A-Za-z0-9_.-]+", "-", value.strip())
-    return cleaned.strip(".-") or "event"

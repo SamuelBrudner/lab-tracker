@@ -2,8 +2,11 @@ import * as React from "react";
 
 import { apiRequest, fetchAllPages } from "../shared/api.js";
 import { flashAfterRefresh } from "./flashAfterRefresh.js";
+import { useCreateRecord } from "./useCreateRecord.js";
+import { useProjectDraft } from "./useProjectWorkspaceForms.js";
 
-const { useCallback, useEffect, useState } = React;
+const { useCallback, useEffect, useRef, useState } = React;
+const EMPTY_DATASET = { primary: "", secondary: "" };
 
 function useDatasetWorkflow({
   token,
@@ -15,9 +18,14 @@ function useDatasetWorkflow({
   setBusy,
   setFlash,
 }) {
-  const [datasetPrimaryQuestionId, setDatasetPrimaryQuestionId] = useState("");
-  const [datasetSecondaryRaw, setDatasetSecondaryRaw] = useState("");
+  const createDataset = useCreateRecord("/datasets", "dataset", token);
+  const { draft, edit, clearSaved } = useProjectDraft(selectedProjectId, EMPTY_DATASET);
+  const activeQuestions = questions.filter((item) => item.status === "active");
+  const datasetPrimaryQuestionId = activeQuestions.some((item) => item.question_id === draft.primary)
+    ? draft.primary
+    : activeQuestions[0]?.question_id || "";
   const [datasetFilesById, setDatasetFilesById] = useState({});
+  const fileSession = useRef(0);
 
   const loadDatasetFiles = useCallback(
     async (datasetId, { force = false } = {}) => {
@@ -35,6 +43,8 @@ function useDatasetWorkflow({
         return currentState.items;
       }
 
+      // A later refresh or session reset replaces this entry and invalidates the request.
+      const request = Symbol();
       setDatasetFilesById((current) => ({
         ...current,
         [datasetId]: {
@@ -42,53 +52,45 @@ function useDatasetWorkflow({
           items: current[datasetId]?.items || [],
           loaded: current[datasetId]?.loaded || false,
           loading: true,
+          request,
         },
       }));
 
+      let files = null;
+      let error = "";
       try {
         const items = await fetchAllPages(`/datasets/${datasetId}/files`, { token });
-        const normalized = Array.isArray(items) ? items : [];
-        setDatasetFilesById((current) => ({
-          ...current,
-          [datasetId]: {
-            error: "",
-            items: normalized,
-            loaded: true,
-            loading: false,
-          },
-        }));
-        return normalized;
+        files = Array.isArray(items) ? items : [];
       } catch (err) {
-        setDatasetFilesById((current) => ({
+        error = err.message || "Failed to load dataset files.";
+      }
+      setDatasetFilesById((current) => {
+        const entry = current[datasetId];
+        if (entry?.request !== request) {
+          return current;
+        }
+        return {
           ...current,
           [datasetId]: {
-            error: err.message || "Failed to load dataset files.",
-            items: current[datasetId]?.items || [],
+            error,
+            items: files ?? entry.items,
             loaded: true,
             loading: false,
           },
-        }));
-        return null;
-      }
+        };
+      });
+      return files;
     },
     [datasetFilesById, token]
   );
 
   useEffect(() => {
     setDatasetFilesById({});
+    return () => {
+      // A pending upload or delete must not start a refresh for a past session.
+      fileSession.current += 1;
+    };
   }, [selectedProjectId, token]);
-
-  useEffect(() => {
-    const activeQuestions = questions.filter((item) => item.status === "active");
-    if (activeQuestions.length === 0) {
-      setDatasetPrimaryQuestionId("");
-      return;
-    }
-    const hasCurrent = activeQuestions.some((item) => item.question_id === datasetPrimaryQuestionId);
-    if (!hasCurrent) {
-      setDatasetPrimaryQuestionId(activeQuestions[0].question_id);
-    }
-  }, [datasetPrimaryQuestionId, questions]);
 
   useEffect(() => {
     const stagedIds = new Set(
@@ -112,6 +114,7 @@ function useDatasetWorkflow({
       return;
     }
 
+    const session = fileSession.current;
     let uploadedCount = 0;
     setBusy(true);
     setFlash("", "");
@@ -126,11 +129,16 @@ function useDatasetWorkflow({
         });
         uploadedCount += 1;
       }
-      setFlash(uploadedCount === 1 ? "Dataset file attached." : "Dataset files attached.");
+      if (session === fileSession.current) {
+        setFlash(uploadedCount === 1 ? "Dataset file attached." : "Dataset files attached.");
+      }
     } catch (err) {
-      setFlash("", err.message || "Failed to attach dataset file.");
+      if (session === fileSession.current) {
+        setFlash("", err.message || "Failed to attach dataset file.");
+      }
     } finally {
-      if (uploadedCount > 0) {
+      // The server may have accepted a write even when its reply was lost.
+      if (session === fileSession.current) {
         await loadDatasetFiles(datasetId, { force: true });
       }
       setBusy(false);
@@ -141,6 +149,7 @@ function useDatasetWorkflow({
     if (!canWrite) {
       return;
     }
+    const session = fileSession.current;
     setBusy(true);
     setFlash("", "");
     try {
@@ -148,11 +157,17 @@ function useDatasetWorkflow({
         method: "DELETE",
         token,
       });
-      await loadDatasetFiles(datasetId, { force: true });
-      setFlash("Dataset file removed.");
+      if (session === fileSession.current) {
+        setFlash("Dataset file removed.");
+      }
     } catch (err) {
-      setFlash("", err.message || "Failed to remove dataset file.");
+      if (session === fileSession.current) {
+        setFlash("", err.message || "Failed to remove dataset file.");
+      }
     } finally {
+      if (session === fileSession.current) {
+        await loadDatasetFiles(datasetId, { force: true });
+      }
       setBusy(false);
     }
   }
@@ -167,7 +182,7 @@ function useDatasetWorkflow({
       return;
     }
 
-    const secondaryQuestionIds = datasetSecondaryRaw
+    const secondaryQuestionIds = draft.secondary
       .split(",")
       .map((item) => item.trim())
       .filter((item) => item && item !== datasetPrimaryQuestionId);
@@ -176,20 +191,16 @@ function useDatasetWorkflow({
     setFlash("", "");
     try {
       try {
-        await apiRequest("/datasets", {
-          body: {
-            primary_question_id: datasetPrimaryQuestionId,
-            project_id: selectedProjectId,
-            secondary_question_ids: secondaryQuestionIds,
-          },
-          method: "POST",
-          token,
+        await createDataset({
+          primary_question_id: datasetPrimaryQuestionId,
+          project_id: selectedProjectId,
+          secondary_question_ids: secondaryQuestionIds,
         });
       } catch (err) {
         setFlash("", err.message || "Failed to create dataset.");
         return;
       }
-      setDatasetSecondaryRaw("");
+      clearSaved({ primary: datasetPrimaryQuestionId, secondary: "" });
       await flashAfterRefresh({
         refresh: () => refreshProjectData(selectedProjectId),
         setFlash,
@@ -244,14 +255,14 @@ function useDatasetWorkflow({
   return {
     datasetFilesById,
     datasetPrimaryQuestionId,
-    datasetSecondaryRaw,
+    datasetSecondaryRaw: draft.secondary,
     handleCommitDataset,
     handleCreateDataset,
     handleDeleteDatasetFile,
     handleUploadDatasetFiles,
     loadDatasetFiles,
-    setDatasetPrimaryQuestionId,
-    setDatasetSecondaryRaw,
+    setDatasetPrimaryQuestionId: edit("primary"),
+    setDatasetSecondaryRaw: edit("secondary"),
   };
 }
 

@@ -311,7 +311,7 @@ class GraphContextBuilder:
                 self.claims.repository, [*recent_claims, *open_predictions]
             )
             recent_visualizations = self._recent_visualizations(project_id)
-            recent_goals = self._recent_goals(project_id)
+            recent_goals = self._recent_goals(project_id, actor=actor)
             exploration_nodes = self._recent_exploration_nodes(project_id)
             cue_terms = _cue_terms([_note_cue_text(item) for item in project_notes])
             project_blocks.append(
@@ -750,7 +750,7 @@ class GraphContextBuilder:
             self.claims.repository, [*recent_claims, *open_predictions]
         )
         recent_visualizations = self._recent_visualizations(note.project_id)
-        recent_goals = self._recent_goals(note.project_id)
+        recent_goals = self._recent_goals(note.project_id, actor=actor)
         exploration_nodes = self._recent_exploration_nodes(note.project_id)
         cue_terms = _cue_terms([_note_cue_text(item) for item in source_notes])
         context_packet = {
@@ -870,11 +870,14 @@ class GraphContextBuilder:
             raise ValidationError("Unsupported entity type.")
         return getter(entity_id)
 
-    def _recent_goals(self, project_id: UUID) -> list[Goal]:
+    def _recent_goals(self, project_id: UUID, *, actor: AuthContext | None) -> list[Goal]:
         if self.goals is None:
             return []
         goals, _ = self.goals.repository.query_goals(
             project_id=project_id,
+            accessible_project_ids=(
+                self.projects.accessible_project_ids(actor) if actor is not None else None
+            ),
             limit=_RECENT_CONTEXT_LIMIT,
             offset=0,
             recent_first=True,

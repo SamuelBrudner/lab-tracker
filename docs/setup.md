@@ -165,12 +165,12 @@ file, as `lt doctor` does; reorder or remove the stray marker by hand, then
 run it again. It refuses the same way an instruction file that is a link to a
 scaffold file, such as an `AGENTS.md` pointing at `AGENTS.lt.md`. Hook entries
 that `lt setup agent-hooks --shared` added are carried forward into the refreshed
-`.claude/settings.json` rather than dropped; the personal
-`.claude/settings.local.json` is never touched.
+`.claude/settings.json`. If the team enabled only file capture, a refresh
+leaves session capture off. It leaves `.claude/settings.local.json` alone.
 
 `lt update --skills-only` (equivalently `lab-tracker update --skills-only`) is
-the machine-wide counterpart for the setup skill. It installs or refreshes only
-the `lab-tracker-setup` skill in the Claude and Codex skill homes
+the machine-wide counterpart for skills. It installs or refreshes the
+`lab-tracker` and `lab-tracker-setup` skills in the Claude and Codex skill homes
 (`~/.claude/skills` and `~/.agents/skills`, or the single home named by
 `LAB_TRACKER_SKILLS_HOME`). It writes only the skill files and their skill
 directories (a missing skill home is created), and it touches no repository
@@ -182,11 +182,13 @@ recorded on this machine, in `~/.lab-tracker/applied-repos.json` (in
 `LAB_TRACKER_CONFIG_DIR` when that is set); `lt doctor --all` sweeps it. Set
 `LAB_TRACKER_SKILLS_HOME` to an absolute path: a relative
 `LAB_TRACKER_SKILLS_HOME` resolves against the current directory, which then
-receives the skill. A customised skill is preserved next to itself as
+receives the skills. Updates skip linked skill files and folders and report
+the paths they skipped. Uninstalling removes the link and leaves the source
+files in place. A customised skill is preserved next to itself as
 `SKILL.md.bak-lt-update`, and `--dry-run` previews. `lt setup status` suggests
 it when a skill is missing or stale. Because it never reads a repo, it refuses
 `--yes` and `--target`. Bare `lt update` refreshes the repo's files only;
-`lt update --install-skills` refreshes the skill in addition to the repo.
+`lt update --install-skills` refreshes both skills in addition to the repo.
 
 ### Maintain a set of repos with one command
 
@@ -249,6 +251,9 @@ path it registered. If the app uses another installation, select its companion
 lt setup verify-mcp --expected-revision <server-sha> --command /absolute/path/to/lt-mcp
 ```
 
+The check passes when the installed revision matches, MCP starts, health reports
+`ok`, and the project read returns a valid list. An empty list is valid. If a
+step fails, the command exits with a nonzero status and names the failed step.
 Then ask the assistant in that app to list one Lab Tracker project.
 The report lists the command for inspecting the full file diff locally; raw diffs and child error output are left out of the
 aggregate report because old config files can contain credentials. A missing
@@ -439,6 +444,9 @@ the printed host IP from the serving machine:
 scripts/serve-lan.sh --use-postgres
 ```
 
+With `--host`, the shell helper prints links for that address. A loopback
+address such as `127.0.0.1` gives local links only.
+
 On Windows:
 
 ```powershell
@@ -486,7 +494,17 @@ For local SQLite databases, create an explicit backup before risky changes:
 lab-tracker backup --to /path/to/off-machine-or-synced-backups
 ```
 
-Restore only after stopping Lab Tracker:
+Each database path has its own backup history, even when two checkouts use
+the same database name. `--keep` counts new snapshots for that path. Older
+snapshots without a source identifier stay on disk until you remove them.
+You can still restore them. Restore rejects empty files and databases without
+tables, even with `--force`. You can restore a finished, standalone backup
+from read-only storage. Keep the destination writable.
+
+Stop Lab Tracker and close other tools that have the destination database
+open before restoring. If a restore reports a remaining SQLite journal or
+lock file, keep it with the database. Open and close the database with
+SQLite so it can finish recovery, then retry the restore.
 
 ```bash
 lab-tracker restore /path/to/backup.sqlite3 --force
@@ -536,9 +554,13 @@ documented in [`configuration.md`](configuration.md).
 
 ## Validation
 
+The [test guide](../tests/README.md) maps features to suites and explains how
+to run a single workflow or select tests by platform.
+
 ### Backend
 
 ```bash
+uv sync --frozen --extra test --extra lint
 uv run pytest -q
 uv run ruff check .
 uv run mypy

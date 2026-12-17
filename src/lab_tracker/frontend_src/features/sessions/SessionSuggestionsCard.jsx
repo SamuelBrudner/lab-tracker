@@ -1,6 +1,7 @@
 import * as React from "react";
 
 import { apiRequest } from "../../shared/api.js";
+import { newCaptureId } from "../../shared/capture-upload.js";
 import { formatDate } from "../../shared/formatters.js";
 import { notes as notesGateway, sessions as sessionsGateway } from "../../shared/gateways/index.js";
 
@@ -95,9 +96,8 @@ function SessionSuggestionsCard({
   const [message, setMessage] = useState("");
   const [error, setError] = useState("");
   const generationRef = useRef(0);
-  // Sessions this card already created, by suggestion id, with the steps
-  // done so far. A retry after a failed close or attach finishes those steps
-  // on the same session instead of creating a second one over the window.
+  // Keep each suggestion's identity from before the first request through
+  // the final attachment. Even the first successful reply can be lost.
   const appliedRef = useRef(new Map());
 
   const load = useCallback(async () => {
@@ -147,12 +147,17 @@ function SessionSuggestionsCard({
   async function applyStart(suggestion, attach) {
     let progress = appliedRef.current.get(suggestion.suggestion_id);
     if (!progress) {
-      const created = await sessionsGateway.createSession(
-        { project_id: projectId, session_type: "operational", started_at: suggestion.start_at },
-        { token }
-      );
-      progress = { closed: false, sessionId: created.session_id };
+      progress = { captureId: newCaptureId(), closed: false, sessionId: null };
       appliedRef.current.set(suggestion.suggestion_id, progress);
+    }
+    if (!progress.sessionId) {
+      const created = await sessionsGateway.createSession({
+        client_capture_id: progress.captureId,
+        project_id: projectId,
+        session_type: "operational",
+        started_at: suggestion.start_at,
+      }, { token });
+      progress.sessionId = created.session_id;
     }
     if (!progress.closed && suggestion.end_at && endsInThePast(suggestion.end_at)) {
       await sessionsGateway.updateSession(
@@ -191,7 +196,7 @@ function SessionSuggestionsCard({
       await load();
     } catch (err) {
       const reason = err?.message || "request failed.";
-      if (appliedRef.current.has(suggestion.suggestion_id)) {
+      if (appliedRef.current.get(suggestion.suggestion_id)?.sessionId) {
         // The session exists; keep the suggestion so a retry can finish it
         // on that same session, and let the page show the new session now.
         setError(`Session recorded, but not finished: ${reason} Apply again to finish.`);

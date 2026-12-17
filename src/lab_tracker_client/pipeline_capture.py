@@ -32,11 +32,12 @@ import re
 import sys
 import uuid
 from collections.abc import Callable, Iterable, Mapping, Sequence
+from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
-from urllib.parse import unquote, urlparse
+from urllib.parse import urlparse
 from urllib.request import url2pathname
 
 import httpx
@@ -60,6 +61,7 @@ PIPELINE_ADAPTER = "lt-pipeline"
 PIPELINE_CAPTURE_KIND = "pipeline_run"
 PIPELINE_SOURCE_PROVIDER = "pipeline"
 METADATA_PREFIX = "pipeline_"
+MAX_METADATA_VALUE_CHARS = 500
 # A file above this size is recorded as a pointer (URI + size) without a hash.
 DEFAULT_HASH_MAX_BYTES = 64 * 1024 * 1024
 # Total bytes one run may hash, so a run declaring many large files stays fast.
@@ -231,14 +233,16 @@ def artifact_pointer(
 def pointer_location(text: str, *, base: Path, root: Path) -> tuple[str, str, Path | None]:
     """``(title, uri, local path)`` for a declared path or URI; no filesystem access.
 
-    A non-``file://`` URI is a remote pointer (credentials stripped, local path
-    ``None``); anything else is a local path resolved against ``base`` and
-    titled relative to ``root`` when it lies inside it.
+    Only plain paths and file URIs with an empty or localhost authority
+    name files on this machine. Keep other URIs as remote pointers.
     """
 
     cleaned = text.strip()
     match = _URI_SCHEME.match(cleaned)
-    if match and match.group("scheme").lower() != "file":
+    if match and (
+        match.group("scheme").lower() != "file"
+        or urlparse(cleaned).netloc.lower() not in {"", "localhost"}
+    ):
         from lab_tracker_client.gitinfo import sanitize_remote_url
 
         uri = sanitize_remote_url(cleaned)
@@ -324,13 +328,21 @@ def report_pipeline_run(
     resolved_project, project_source = bound
     git_facts = _git_facts(checkout) if in_git else {}
     remote = str(git_facts.get("repo_remote_url") or "")
-    run_id = _clean_run_id(run.run_id) or _new_run_id(engine)
+    # Distinct engine IDs can share a long prefix. Keep the full identity when
+    # deriving the event key, even if the displayed ID needs shortening.
+    engine_run_id = _optional(run.run_id) or _new_run_id(engine)
+    run_id = engine_run_id
+    if len(run_id) > MAX_METADATA_VALUE_CHARS:
+        suffix = "-" + _digest(run_id)[:32]
+        run_id = run_id[: MAX_METADATA_VALUE_CHARS - len(suffix)] + suffix
     session_id, session_fields = _session(session, checkout)
     inputs, outputs, counts = _declared_pointers(
         run,
         workdir=workdir,
         checkout=checkout,
-        hash_max_bytes=max(1, int(hash_max_bytes or DEFAULT_HASH_MAX_BYTES)),
+        hash_max_bytes=DEFAULT_HASH_MAX_BYTES
+        if hash_max_bytes is None
+        else max(0, int(hash_max_bytes)),
         max_artifacts=max(
             0, int(max_artifacts if max_artifacts is not None else DEFAULT_MAX_ARTIFACTS)
         ),
@@ -381,7 +393,7 @@ def report_pipeline_run(
     event = watch.make_event(
         capture_id=f"pipeline-{engine}-{run_id}",
         # One event per (engine, checkout, run id): a repeated report is a no-op.
-        event_id="run-" + _digest(engine, identity, run_id)[:16],
+        event_id="run-" + _digest(engine, identity, engine_run_id)[:16],
         capture_kind=PIPELINE_CAPTURE_KIND,
         adapter=PIPELINE_ADAPTER,
         sink=watch.SINK_STAGED_NOTE,
@@ -406,14 +418,19 @@ def report_pipeline_run(
         log_excerpt=log_excerpt,
         payload=payload,
     )
+    previous_id = (
+        "run-" + _digest(engine, f"local:{checkout.name}", engine_run_id)[:16]
+        if identity.startswith("local:")
+        else None
+    )
     result: JsonObject = {
         **base,
-        "run_id": run_id,
+        "run_id": engine_run_id,
         "project_id": resolved_project,
         "project_source": project_source,
         "input_count": counts["inputs"],
         "output_count": counts["outputs"],
-        **_write_event(event, checkout),
+        **_write_event(event, checkout, previous_id=previous_id),
     }
     if not drain:
         result["sync"] = "skipped"
@@ -450,13 +467,25 @@ def _declared_pointers(
     return inputs, outputs, counts
 
 
-def _write_event(event: JsonObject, checkout: Path) -> JsonObject:
+def _write_event(event: JsonObject, checkout: Path, *, previous_id: str | None) -> JsonObject:
     from lab_tracker_client import watch
     from lab_tracker_client.client import LTValidationError
 
     config, config_error = _watch_config(checkout)
     outbox = config.outbox_path()
     target = watch.event_path(event, outbox)
+    if previous_id and not target.exists():
+        # Older clients used just the folder name. A shared outbox may hold
+        # another folder's event under the same key, so verify its origin.
+        previous = watch.event_path({**event, "event_id": previous_id}, outbox)
+        if previous.is_file():
+            with suppress(OSError, ValueError, TypeError, LTValidationError):
+                prior = watch.read_event(previous)
+                if (
+                    prior["source"].get("checkout") == str(checkout)
+                    and prior["context"]["project_id"] == event["context"]["project_id"]
+                ):
+                    target = previous
     already = target.exists()
     if not already:
         try:
@@ -644,7 +673,14 @@ def _event_metadata(
         if not isinstance(value, (str, int, float, bool)):
             continue
         name = str(key) if str(key).startswith(METADATA_PREFIX) else f"{METADATA_PREFIX}{key}"
-        metadata[name] = redact_capture_text(value)[:500] if isinstance(value, str) else value
+        while name in metadata or name in optional:
+            # User-supplied fields must not contradict the recorded run.
+            name = f"pipeline_extra_{name.removeprefix(METADATA_PREFIX)}"
+        metadata[name] = (
+            redact_capture_text(value)[:MAX_METADATA_VALUE_CHARS]
+            if isinstance(value, str)
+            else value
+        )
     return metadata
 
 
@@ -792,7 +828,7 @@ def _checkout_root(workdir: Path) -> tuple[Path, bool]:
 def _checkout_identity(remote: str, checkout: Path) -> str:
     from lab_tracker_client.repo import normalize_remote
 
-    return normalize_remote(remote) or f"local:{checkout.name}"
+    return normalize_remote(remote) or f"local:{checkout.name}:{_digest(checkout.as_uri())[:20]}"
 
 
 def _watch_config(checkout: Path) -> tuple[Any, str | None]:
@@ -921,7 +957,8 @@ def _event_sync_error(path: Path) -> str:
 def _local_path(text: str, *, base: Path) -> Path:
     if text.lower().startswith("file://"):
         parsed = urlparse(text)
-        path = Path(url2pathname(unquote(parsed.path)))
+        # url2pathname already unescapes the path. A literal %20 must stay %20.
+        path = Path(url2pathname(parsed.path))
     else:
         path = Path(text).expanduser()
     if not path.is_absolute():
@@ -939,17 +976,20 @@ def _display_path(path: Path, root: Path) -> str:
         return str(path)
 
 
+def run_instant(value: str) -> datetime | None:
+    """Convert a trace or CLI timestamp to UTC, interpreting naive values locally."""
+    try:
+        return datetime.fromisoformat(value.replace("Z", "+00:00")).astimezone(timezone.utc)
+    except (ValueError, OverflowError, OSError):
+        return None
+
+
 def _timestamp(value: str | None) -> str | None:
     text = _optional(value)
     if text is None:
         return None
-    try:
-        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
-    except ValueError:
-        return text[:64]
-    if parsed.tzinfo is None:
-        parsed = parsed.astimezone()
-    return parsed.astimezone(timezone.utc).isoformat()
+    instant = run_instant(text)
+    return instant.isoformat() if instant is not None else text[:64]
 
 
 def utc_now() -> str:
@@ -973,11 +1013,6 @@ def _default_summary(engine: str, status: str, run_id: str, counts: Mapping[str,
 def _new_run_id(engine: str) -> str:
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     return f"{engine}-{stamp}-{uuid.uuid4().hex[:8]}"
-
-
-def _clean_run_id(value: str | None) -> str | None:
-    text = _optional(value)
-    return text[:200] if text else None
 
 
 def _digest(*parts: str) -> str:

@@ -1,4 +1,5 @@
 import { apiRequest } from "../shared/api.js";
+import { useCreateRecord } from "./useCreateRecord.js";
 
 function useSessionActions({
   token,
@@ -11,6 +12,8 @@ function useSessionActions({
   sessionType,
   sessionPrimaryQuestionId,
 }) {
+  const createSession = useCreateRecord("/sessions", "session", token);
+
   async function handleCreateSession(event) {
     event.preventDefault();
     if (!selectedProjectId || !canWrite) {
@@ -31,11 +34,7 @@ function useSessionActions({
       if (sessionType === "scientific") {
         body.primary_question_id = sessionPrimaryQuestionId;
       }
-      await apiRequest("/sessions", {
-        body,
-        method: "POST",
-        token,
-      });
+      await createSession(body);
       await refreshActiveSessions(selectedProjectId);
       setFlash("Session started.");
     } catch (err) {
@@ -45,10 +44,9 @@ function useSessionActions({
     }
   }
 
+  // The caller checks access to the session's own project. For direct links
+  // the workspace project (and therefore its canWrite) can be unrelated.
   async function handleCloseSession(sessionId, projectId = "") {
-    if (!canWrite) {
-      return null;
-    }
     setBusy(true);
     setFlash("", "");
     try {
@@ -71,9 +69,6 @@ function useSessionActions({
   }
 
   async function handlePromoteSession(sessionId, primaryQuestionId, projectId = "") {
-    if (!canWrite) {
-      return null;
-    }
     if (!primaryQuestionId) {
       setFlash("", "Pick a primary question to promote the session.");
       return null;

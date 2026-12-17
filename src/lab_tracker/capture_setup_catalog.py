@@ -10,7 +10,7 @@ command, and the guide to read -- is copy owned here, so the steps a person
 follows never come from the model. The model writes only the explanation,
 which the server filters for links and commands but otherwise shows as the
 drafter's own words. The
-drift tests in ``tests/test_docs_drift.py`` pin every doc anchor, ``lt``
+drift tests in ``tests/architecture/test_docs_drift.py`` pin every doc anchor, ``lt``
 command, and UI label this copy quotes.
 
 Five setup kinds close six gaps (:data:`CAPTURE_SETUP_GUIDES` maps each gap

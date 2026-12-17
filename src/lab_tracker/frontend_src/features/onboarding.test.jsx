@@ -1,4 +1,5 @@
 import * as React from "react";
+import { noOwnerReviews, noPersonalSchedule } from "../test/background.js";
 
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
@@ -186,6 +187,7 @@ describe("OnboardingPage", () => {
 
     await waitFor(() => {
       expect(projectBody).toEqual({
+        client_capture_id: expect.any(String),
         description: "Track the lab's first research program.",
         name: "Deerhake lab",
       });
@@ -211,6 +213,7 @@ describe("OnboardingPage", () => {
   it("loads and saves the invitee's authenticated daily review schedule", async () => {
     let settingsBody = null;
     const fetchMock = installFetchMock([
+      noOwnerReviews("project-1"),
       {
         match: "/auth/setup-readiness",
         response: apiResponse(READY_RUNTIME),
@@ -299,6 +302,8 @@ describe("OnboardingPage", () => {
   it("shows the latest setup commands and navigates to each setup destination", async () => {
     const navigate = vi.fn();
     installFetchMock([
+      noOwnerReviews("project-1"),
+      noPersonalSchedule("project-1"),
       {
         match: "/auth/setup-readiness",
         response: apiResponse(READY_RUNTIME),
@@ -385,6 +390,8 @@ describe("OnboardingPage", () => {
 
   it("fails closed when the deployment does not report an immutable client revision", async () => {
     installFetchMock([
+      noOwnerReviews("project-1"),
+      noPersonalSchedule("project-1"),
       {
         match: "/auth/setup-readiness",
         response: apiResponse({
@@ -420,6 +427,8 @@ describe("OnboardingPage", () => {
 
   it("fails closed when setup readiness cannot be loaded", async () => {
     installFetchMock([
+      noOwnerReviews("project-1"),
+      noPersonalSchedule("project-1"),
       {
         match: "/auth/setup-readiness",
         response: errorResponse("Readiness unavailable.", 503),

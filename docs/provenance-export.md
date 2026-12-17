@@ -17,7 +17,8 @@ lt export --project <PROJECT_ID> --out ./lab-tracker-export
 
 This writes one `*.prov.jsonld` file per committed dataset, analysis, and
 supported claim into the output directory, plus a printed summary of counts and
-files.
+files. The export reads every page of results, including projects with
+more than 200 records of one kind.
 
 ### Co-locate sidecars next to the data
 
@@ -32,6 +33,8 @@ lt export --project <PROJECT_ID> --data-root /data/rig2 --out ./lab-tracker-expo
 
 Given a dataset file logical path `raw/session001.nwb`, the reasoning lands at
 `/data/rig2/raw/dataset-<id>.prov.jsonld`, beside the `.nwb` it explains.
+Files from one dataset in the same folder share one sidecar. The summary
+lists that path once.
 
 ### Window the analyses
 
@@ -42,7 +45,12 @@ lt export --project <PROJECT_ID> --since 2025-07-01T00:00:00+00:00
 ```
 
 `--since` is inclusive and `--until` is exclusive. Datasets and claims are
-exported in full; the window applies to analyses.
+exported in full. The window applies to analyses. Repeating a commit does
+not move an analysis to a later reporting period.
+
+Server migration `0068_analysis_committed_at` records the first commit time.
+For analyses already committed at upgrade, the server uses their last update
+time as an estimate. Earlier versions did not record a separate commit time.
 
 ### Add the Ara artifacts
 
@@ -57,11 +65,20 @@ file is the full layered artifact that `GET /goals/{id}/ara-artifact` and
 `GET /questions/{id}/ara-artifact` serve, with the `logic`, `src`, `trace`,
 and `evidence` layers embedded, and the printed summary counts them as
 `ara_goal` and `ara_question`.
+The evidence includes notes addressed to the goal, sessions linked to
+the goal and their notes. A question's subtree also includes sessions for
+which it or a child is the primary question. Both exports include the
+source session of each exported dataset and notes attached to that session.
+A figure linked through a claim also brings in the analysis that made it and
+that analysis's inputs.
 
 ## Identifier policy
 
-Every node in a sidecar carries an `@id` — an HTTP URI that names the dataset,
-analysis, claim, person, or activity it describes. A linked-data identifier is
+Each node carries an `@id`. External citations normally use their source URI.
+When several versions share a URI in one graph, each gets a stable UUID URN
+so a reader can tell which version each record used.
+
+Lab Tracker records use HTTP identifiers. A linked-data identifier is
 a *name* your lab commits to, not the address a request happened to arrive on,
 so it must not change when the serving host does.
 
@@ -75,7 +92,7 @@ the same records differently.
 long-term. From then on every provenance `@id` uses that root, byte-identical
 regardless of which host, port, or proxy served the request. `lt export`
 prints a note when the identifiers it writes are rooted at the URL it happened
-to connect to, as a reminder to configure the canonical base before archiving.
+to connect to, even when the export contains only Ara files.
 
 ## What's inside a sidecar
 
@@ -125,6 +142,7 @@ provenance links, each labelled with the rule that found it:
 Proposed and rejected links never appear in an export. Only after a person
 accepts a note-to-note link does the derived note's node carry
 `wasDerivedFrom` pointing at the antecedent note's `@id`, whatever the basis.
+A member's record export includes that link only when both notes are in scope.
 
 Claim nodes in the claim, record-export, and Ara documents carry
 `lab:effectiveStatus` (classified in the `claimEffectiveStatus` scheme) next
@@ -164,7 +182,9 @@ the export reports as its `aiProvider`/`aiModel` in place of the batch's model.
 
 The identifiers dereference: `GET` on a dataset, analysis, or claim URI with
 `Accept: application/ld+json` returns this same document, so a JSON-LD
-consumer can follow any `@id` in a sidecar straight to the live record. The
+consumer can follow any `@id` in a sidecar straight to the live record. When
+clients request both JSON and JSON-LD, the higher `q` value wins. A weight of
+zero excludes that choice when the other format is acceptable. The
 plain-JSON envelope for those records carries the canonical URI as
 `meta.iri`, bridging the two representations from the other side.
 

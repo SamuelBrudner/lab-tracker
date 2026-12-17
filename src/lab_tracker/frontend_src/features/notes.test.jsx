@@ -110,6 +110,39 @@ async function waitForLoadedVoiceNote() {
   await screen.findByRole("button", { name: "Transcribe voice" });
 }
 
+it("sends no external provider consent when navigating directly to another note", async () => {
+  const requests = [];
+  installFetchMock([
+    ...["first", "second"].map((noteId) => ({
+      match: `/notes/${noteId}`,
+      response: apiResponse(note({ noteId, rawContent: `Note ${noteId}`, transcribedText: null })),
+    })),
+    {
+      match: "/notes/second/graph-drafts",
+      method: "POST",
+      response: ({ init }) => {
+        requests.push(JSON.parse(init.body));
+        return apiResponse({ status: "ready", change_set_id: "new-draft" });
+      },
+    },
+  ]);
+  const props = {
+    token: "token-1", projects: [], navigate: vi.fn(), onSetActiveProject: vi.fn(),
+    canWrite: true, user: ADMIN, setBusy: vi.fn(), setFlash: vi.fn(),
+  };
+  const consent = /I consent to send this note/i;
+  const view = render(<NoteDetailCard {...props} noteId="first" />);
+  fireEvent.click(await screen.findByLabelText(consent));
+  expect(screen.getByLabelText(consent)).toBeChecked();
+  view.rerender(<NoteDetailCard {...props} noteId="second" />);
+  await screen.findByText("Note second");
+  expect(screen.getByLabelText(consent)).not.toBeChecked();
+  fireEvent.click(screen.getByRole("button", { name: "Draft graph update" }));
+  await waitFor(() => expect(requests).toEqual([
+    { mode: "graph_context", external_provider_acknowledged: false },
+  ]));
+});
+
 describe("NoteDetailCard transcript provenance", () => {
   it("keeps provider provenance when a transcript is saved after transcription", async () => {
     const patches = [];

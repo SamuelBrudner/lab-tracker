@@ -37,6 +37,7 @@ from pathlib import Path
 from typing import Any
 
 from lab_tracker_client.client import LTValidationError
+from lab_tracker_client.redaction import redact_capture_text
 
 R_PROFILE_USER_ENV = "R_PROFILE_USER"
 RPROFILE_BEGIN = "# --- BEGIN LAB TRACKER AUTOTRACK (managed by `lt setup autotrack --r`) ---"
@@ -149,9 +150,17 @@ def _block_span(content: str, path: Path) -> tuple[int, int] | None:
         return None
     start = content.find(RPROFILE_BEGIN)
     end_marker = content.find(RPROFILE_END)
-    if begins != 1 or ends != 1 or end_marker < start:
+    lines = content.splitlines()
+    if (
+        begins != 1
+        or ends != 1
+        or end_marker < start
+        or RPROFILE_BEGIN not in lines
+        or RPROFILE_END not in lines
+    ):
         raise LTValidationError(
-            f"{path} has unpaired or repeated Lab Tracker autotrack markers. "
+            f"{path} has unpaired or repeated Lab Tracker autotrack markers, "
+            "or a marker is not on its own line. "
             "Repair or remove them by hand before re-running `lt setup autotrack --r`."
         )
     end = end_marker + len(RPROFILE_END)
@@ -206,8 +215,11 @@ def install_rprofile(*, dry_run: bool = False, uninstall: bool = False) -> JsonO
     # A dotfiles-managed profile is a symlink: every read and write goes to
     # the file it points at, so the link itself is never replaced or removed.
     target = profile_target(path)
-    existing = target.read_text(encoding="utf-8") if target.exists() else ""
+    # Keep the user's line endings intact, including in a linked dotfile.
+    existing = target.read_bytes().decode("utf-8") if target.exists() else ""
     span = _block_span(existing, path)
+    previous_block = existing[span[0] : span[1]] if span else ""
+    newline = "\r\n" if "\r\n" in existing else "\n"
     payload: JsonObject = {
         "command": "setup-autotrack",
         "language": "r",
@@ -221,30 +233,34 @@ def install_rprofile(*, dry_run: bool = False, uninstall: bool = False) -> JsonO
             payload["action"] = "absent"
             return payload
         updated = _without_block(existing, span)
+        block = ""
         payload["action"] = "would-remove" if dry_run else "removed"
     else:
-        block = rprofile_block()
+        block = rprofile_block().replace("\n", newline)
         payload["lt"] = recorded_lt_path()
-        if span is not None and existing[span[0] : span[1]] == block:
+        if previous_block == block:
             payload["action"] = "current"
             return payload
         if span is None:
-            updated = _with_block_appended(existing, block)
+            # Append exactly one separator so removal is reversible even
+            # when the user's last line had no terminator.
+            updated = existing + (newline if existing else "") + block
             payload["action"] = "would-install" if dry_run else "installed"
         else:
             updated = existing[: span[0]] + block + existing[span[1] :]
             payload["action"] = "would-update" if dry_run else "updated"
+    # A profile can set credentials on the lines beside the managed block.
     payload["diff"] = "".join(
         difflib.unified_diff(
-            existing.splitlines(keepends=True),
-            updated.splitlines(keepends=True),
+            redact_capture_text(previous_block).splitlines(keepends=True),
+            block.splitlines(keepends=True),
             fromfile=str(target),
             tofile=str(target),
         )
     )
     if dry_run:
         return payload
-    if uninstall and not updated.strip() and target == path:
+    if uninstall and not updated and target == path:
         # Only the block was ever in the file (this command created it). A
         # symlinked profile is emptied instead: deleting its target would
         # leave the link dangling, and the link is never deleted.
@@ -282,19 +298,11 @@ def profile_target(path: Path) -> Path:
     return target
 
 
-def _with_block_appended(existing: str, block: str) -> str:
-    if not existing:
-        return block
-    separator = "" if existing.endswith("\n") else "\n"
-    return f"{existing}{separator}\n{block}"
-
-
 def _without_block(existing: str, span: tuple[int, int]) -> str:
     before = existing[: span[0]]
     after = existing[span[1] :]
-    if not after and before.endswith("\n\n"):
-        # Drop the blank line the install put in front of an appended block.
-        before = before[:-1]
+    if not after:
+        before = before.removesuffix("\r\n" if before.endswith("\r\n") else "\n")
     return before + after
 
 

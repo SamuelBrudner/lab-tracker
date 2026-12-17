@@ -174,6 +174,19 @@ class ProjectModel(Base):
     )
 
 
+class CreateReceiptModel(Base):
+    """A retry can find the original record without storing a copy of its contents."""
+
+    __tablename__ = "create_receipts"
+
+    capture_key: Mapped[str] = mapped_column(String(64), primary_key=True)
+    project_id: Mapped[UUID] = mapped_column(
+        GUID, ForeignKey("projects.project_id", ondelete="CASCADE"), index=True
+    )
+    request_hash: Mapped[str] = mapped_column(String(64))
+    entity_id: Mapped[UUID] = mapped_column(GUID)
+
+
 class QuestionModel(Base):
     __tablename__ = "questions"
     __table_args__ = (
@@ -1067,6 +1080,7 @@ class AnalysisModel(Base):
     status: Mapped[AnalysisStatus] = mapped_column(
         EnumType(AnalysisStatus, length=20), default="staged"
     )
+    committed_at: Mapped[datetime | None] = mapped_column(UtcDateTime)
     terminal_reason: Mapped[str | None] = mapped_column(Text)
     origin: Mapped[str] = mapped_column(String(32), nullable=False, default="user")
     change_set_id: Mapped[UUID | None] = mapped_column(
@@ -1233,6 +1247,7 @@ class ClaimEdgeModel(Base):
         ForeignKey("users.user_id", ondelete="SET NULL"),
     )
     created_at: Mapped[datetime] = mapped_column(UtcDateTime, default=_utc_now)
+    reassigned_at: Mapped[datetime | None] = mapped_column(UtcDateTime)
 
 
 class ProvenanceLinkModel(Base):

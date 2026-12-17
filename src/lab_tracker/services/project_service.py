@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from datetime import datetime
+from collections.abc import Iterator
+from contextlib import contextmanager
 from uuid import UUID, uuid4
 
 from sqlalchemy.exc import IntegrityError
@@ -24,6 +25,7 @@ from lab_tracker.repository import LabTrackerRepository
 from lab_tracker.services.base import BaseService, IdempotentCreateResult, ServiceContext
 from lab_tracker.services.goal_link_cleanup import remove_goal_links_to_project_contents
 from lab_tracker.services.project_authorization import ProjectAuthorizationPolicy
+from lab_tracker.services.record_attribution import record_watermarks
 from lab_tracker.services.shared import (
     WRITE_ROLES,
     actor_user_fk,
@@ -264,7 +266,13 @@ class ProjectService(BaseService):
             return project
         project.updated_at = utc_now()
         with self.unit_of_work() as repository:
-            repository.projects.save(project)
+            affected = (
+                self._group_user_ids(before.group_id)
+                if before.group_id is not None and before.group_id != project.group_id
+                else set()
+            )
+            with self._guard_access_loss(affected, {project_id}):
+                repository.projects.save(project)
         return project
 
     def delete_project(self, project_id: UUID, *, actor: AuthContext | None = None) -> Project:
@@ -392,7 +400,13 @@ class ProjectService(BaseService):
             return group
         group.updated_at = utc_now()
         with self.unit_of_work() as repository:
-            repository.project_groups.save(group)
+            if before.group_read_all and not group.group_read_all:
+                with self._guard_access_loss(
+                    self._group_user_ids(group_id), self._project_ids_for_group(group_id)
+                ):
+                    repository.project_groups.save(group)
+            else:
+                repository.project_groups.save(group)
         return group
 
     def delete_project_group(
@@ -489,6 +503,7 @@ class ProjectService(BaseService):
                     created_by=actor_user_id(actor),
                     created_by_user_id=actor_user_fk(actor, self.repository),
                 )
+                repository.group_memberships.save(membership)
             else:
                 if existing.role == role:
                     return existing
@@ -497,7 +512,6 @@ class ProjectService(BaseService):
                     existing,
                     role,
                 )
-            repository.group_memberships.save(membership)
             saved = repository.group_memberships.get(membership.membership_id)
         return saved or membership
 
@@ -520,7 +534,6 @@ class ProjectService(BaseService):
             if existing.role == role:
                 return existing
             membership = self._change_group_membership_role(repository, existing, role)
-            repository.group_memberships.save(membership)
             saved = repository.group_memberships.get(membership.membership_id)
         return saved or membership
 
@@ -536,8 +549,15 @@ class ProjectService(BaseService):
                 group_id=membership.group_id,
                 user_id=membership.user_id,
             )
-        membership.role = role
-        membership.updated_at = utc_now()
+        projects = (
+            self._project_ids_for_group(membership.group_id)
+            if membership.role == ProjectMembershipRole.OWNER
+            else set()
+        )
+        with self._guard_access_loss({membership.user_id}, projects):
+            membership.role = role
+            membership.updated_at = utc_now()
+            repository.group_memberships.save(membership)
         return membership
 
     def delete_group_membership(
@@ -559,8 +579,8 @@ class ProjectService(BaseService):
                     user_id=user_id,
                 )
             project_ids = self._project_ids_for_group(group_id)
-            self._ensure_offboarding_records_released(user_id, project_ids)
-            repository.group_memberships.delete(membership.membership_id)
+            with self._guard_access_loss({user_id}, project_ids):
+                repository.group_memberships.delete(membership.membership_id)
         return membership
 
     @staticmethod
@@ -677,7 +697,6 @@ class ProjectService(BaseService):
                 limit=None,
                 offset=0,
             )
-            project_ids = {project.project_id for project in projects}
             for project in projects:
                 membership = repository.get_project_membership(
                     project_id=project.project_id,
@@ -706,9 +725,10 @@ class ProjectService(BaseService):
                 raise ValidationError(
                     f"Cannot remove the last owner from projects: {project_list}."
                 )
-            self._ensure_offboarding_records_released(user_id, project_ids)
-            for membership in memberships:
-                repository.project_memberships.delete(membership.membership_id)
+            project_ids = {membership.project_id for membership in memberships}
+            with self._guard_access_loss({user_id}, project_ids):
+                for membership in memberships:
+                    repository.project_memberships.delete(membership.membership_id)
         return memberships
 
     def list_project_memberships(
@@ -806,8 +826,8 @@ class ProjectService(BaseService):
                 repository.lock_project_owner_memberships(project_id)
                 if self._project_owner_count(repository, project_id) <= 1:
                     raise ValidationError("Projects must keep at least one owner.")
-            self._ensure_offboarding_records_released(user_id, {project_id})
-            repository.project_memberships.delete(membership.membership_id)
+            with self._guard_access_loss({user_id}, {project_id}):
+                repository.project_memberships.delete(membership.membership_id)
         return membership
 
     @staticmethod
@@ -857,6 +877,24 @@ class ProjectService(BaseService):
         )
         return {project.project_id for project in projects}
 
+    def _group_user_ids(self, group_id: UUID) -> set[UUID]:
+        members, _ = self.repository.query_group_memberships(
+            group_id=group_id, limit=None, offset=0
+        )
+        return {member.user_id for member in members}
+
+    @contextmanager
+    def _guard_access_loss(self, user_ids: set[UUID], project_ids: set[UUID]) -> Iterator[None]:
+        """Roll back the change if it takes away the last grant before handoff."""
+
+        readable = self.authorization.readable_projects_for_user
+        before = {user_id: readable(user_id, project_ids) for user_id in user_ids if project_ids}
+        yield
+        for user_id, previously_readable in before.items():
+            lost = previously_readable - readable(user_id, previously_readable)
+            if lost:
+                self._ensure_offboarding_records_released(user_id, lost)
+
     def _ensure_offboarding_records_released(
         self,
         user_id: UUID,
@@ -871,11 +909,11 @@ class ProjectService(BaseService):
         their attribution away from the user.
         """
 
-        record_watermarks = self._attributed_record_watermarks(
-            user_id,
-            candidate_project_ids,
+        records = self.repository.records_attributed_to_user(
+            user_id=user_id, project_ids=candidate_project_ids
         )
-        if not record_watermarks:
+        changes = record_watermarks(records, self.repository)
+        if not changes:
             return
         export_events, _ = self.repository.query_record_export_events(
             user_id=user_id,
@@ -884,7 +922,7 @@ class ProjectService(BaseService):
         )
         unreleased_project_ids = {
             project_id
-            for project_id, last_changed_at in record_watermarks.items()
+            for project_id, last_changed_at in changes.items()
             if not any(
                 project_id in event.project_ids and event.created_at >= last_changed_at
                 for event in export_events
@@ -899,46 +937,6 @@ class ProjectService(BaseService):
             "Export or reassign this user's records before revoking membership "
             f"for projects: {project_list}."
         )
-
-    def _attributed_record_watermarks(
-        self,
-        user_id: UUID,
-        candidate_project_ids: set[UUID],
-    ) -> dict[UUID, datetime]:
-        """Map each project holding the user's attributed records to its latest change."""
-
-        if not candidate_project_ids:
-            return {}
-        records = self.repository.records_attributed_to_user(
-            user_id=user_id,
-            project_ids=candidate_project_ids,
-        )
-        changes: list[tuple[UUID, datetime]] = []
-        for item in (
-            *records.questions,
-            *records.datasets,
-            *records.notes,
-            *records.analyses,
-            *records.claims,
-        ):
-            changes.append((item.project_id, max(item.created_at, item.updated_at)))
-        for session in records.sessions:
-            changes.append((session.project_id, session.updated_at))
-        for visualization in records.visualizations:
-            analysis = self.repository.analyses.get(visualization.analysis_id)
-            if analysis is not None:
-                changes.append(
-                    (
-                        analysis.project_id,
-                        max(visualization.created_at, visualization.updated_at),
-                    )
-                )
-        watermarks: dict[UUID, datetime] = {}
-        for project_id, changed_at in changes:
-            current = watermarks.get(project_id)
-            if current is None or changed_at > current:
-                watermarks[project_id] = changed_at
-        return watermarks
 
     def accessible_project_ids(self, actor: AuthContext | None) -> set[UUID] | None:
         return self.authorization.accessible_project_ids(actor)

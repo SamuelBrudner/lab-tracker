@@ -600,8 +600,9 @@ describe("DailyReviewScheduleForm", () => {
       />
     );
 
-    const policy = await screen.findByLabelText("Context sent to the AI provider");
-    expect(policy).toHaveValue("own_notes_only");
+    expect(await screen.findByLabelText(/I consent to send my staged captures/)).not.toBeChecked();
+    const policy = screen.getByLabelText("Context sent to the AI provider");
+    expect(policy).toHaveDisplayValue("Only my notes");
     fireEvent.change(policy, { target: { value: "project_notes" } });
     fireEvent.click(screen.getByRole("button", { name: "Save cadence" }));
     await waitFor(() => expect(bodies).toHaveLength(1));
@@ -610,14 +611,11 @@ describe("DailyReviewScheduleForm", () => {
 
     fireEvent.click(screen.getByLabelText(/I consent to send my staged captures/));
     fireEvent.click(screen.getByRole("button", { name: "Save cadence" }));
-    await waitFor(() => expect(bodies).toHaveLength(2));
+    expect(await screen.findByText(/^Acknowledged /)).toBeVisible();
+    expect(screen.queryByLabelText(/I consent to send my staged captures/)).not.toBeInTheDocument();
+    expect(bodies).toHaveLength(2);
     expect(bodies[1].external_provider_acknowledged).toBe(true);
     expect(bodies[1].external_context_policy).toBe("project_notes");
-    // Once the row records the consent, the box is gone and the date shows.
-    await waitFor(() =>
-      expect(screen.queryByLabelText(/I consent to send my staged captures/)).not.toBeInTheDocument()
-    );
-    expect(screen.getByText(/^Acknowledged /)).toBeInTheDocument();
   });
 
   it("hides the consent box once the settings row is acknowledged", async () => {
@@ -653,11 +651,11 @@ describe("DailyReviewScheduleForm", () => {
       />
     );
 
-    expect(await screen.findByLabelText("Context sent to the AI provider")).toHaveValue(
-      "project_notes"
+    expect(await screen.findByText(/^Acknowledged /)).toBeVisible();
+    expect(screen.getByLabelText("Context sent to the AI provider")).toHaveDisplayValue(
+      /All project notes/
     );
     expect(screen.queryByLabelText(/I consent to send my staged captures/)).not.toBeInTheDocument();
-    expect(screen.getByText(/^Acknowledged /)).toBeInTheDocument();
   });
 
   it("shows and preserves a stored cadence that is not one of the presets", async () => {

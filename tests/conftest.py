@@ -4,12 +4,9 @@ import os
 import sqlite3
 from collections.abc import Iterator
 from dataclasses import dataclass
-from pathlib import Path
 from uuid import uuid4
 
 import pytest
-from alembic import command
-from alembic.config import Config
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, event, text
 from sqlalchemy.engine import Engine
@@ -18,10 +15,8 @@ from sqlalchemy.engine.url import make_url
 from lab_tracker.app import create_app
 from lab_tracker.auth import Role
 from lab_tracker.config import Settings
-
-
-def _repo_root() -> Path:
-    return Path(__file__).resolve().parent.parent
+from tests.support.accounts import TestUser, register_test_user
+from tests.support.database import migrate_app_database
 
 
 @pytest.fixture(autouse=True)
@@ -40,7 +35,7 @@ def _drain_test_db_resources() -> Iterator[None]:
     and failure keeps connections from leaking as GC-time ResourceWarnings.
     """
 
-    from api_helpers import drain_test_resources
+    from tests.support.api import drain_test_resources
 
     try:
         yield
@@ -86,17 +81,6 @@ def offline_server(monkeypatch):
     )
 
 
-def _auth_headers(token: str) -> dict[str, str]:
-    return {"Authorization": f"Bearer {token}"}
-
-
-@dataclass(frozen=True)
-class TestUser:
-    headers: dict[str, str]
-    user_id: str
-    username: str
-
-
 @dataclass(frozen=True)
 class ScopedProjectMember:
     member_headers: dict[str, str]
@@ -104,32 +88,6 @@ class ScopedProjectMember:
     member_username: str
     visible_project_id: str
     hidden_project_id: str
-
-
-def _register_test_user(
-    client: TestClient,
-    *,
-    role: Role = Role.VIEWER,
-    username_prefix: str = "user",
-) -> TestUser:
-    username = f"{username_prefix}-{uuid4().hex[:8]}"
-    password = "secret"
-    user = client.app.state.auth_service.register_user(
-        username=username,
-        password=password,
-        role=role,
-    )
-    login_response = client.post(
-        "/auth/login",
-        json={"username": username, "password": password},
-    )
-    assert login_response.status_code == 200
-    token = login_response.json()["data"]["access_token"]
-    return TestUser(
-        headers=_auth_headers(token),
-        user_id=str(user.user_id),
-        username=username,
-    )
 
 
 def _create_test_project(
@@ -167,13 +125,6 @@ def raw_sqlite_test_engines_use_production_pragmas() -> Iterator[None]:
         event.remove(Engine, "connect", _set_sqlite_pragmas)
 
 
-# Test apps see a loopback (local, non-external) drafting provider so the
-# external-provider acknowledgement gate stays out of the way; gate tests
-# point the base URL back at the public host explicitly before create_app().
-LOOPBACK_PROVIDER_BASE_URL = "http://127.0.0.1:9/v1"
-PUBLIC_OPENAI_BASE_URL = "https://api.openai.com/v1"
-
-
 @pytest.fixture()
 def sqlite_database_url(tmp_path) -> str:
     db_path = tmp_path / "integration.db"
@@ -186,16 +137,7 @@ def migrated_sqlite_database_url(
     sqlite_database_url: str,
     tmp_path,
 ) -> str:
-    monkeypatch.setenv("LAB_TRACKER_DATABASE_URL", sqlite_database_url)
-    monkeypatch.setenv("LAB_TRACKER_ENVIRONMENT", "local")
-    monkeypatch.setenv("LAB_TRACKER_FILE_STORAGE_PATH", str(tmp_path / "file-storage"))
-    monkeypatch.setenv("LAB_TRACKER_NOTE_STORAGE_PATH", str(tmp_path / "note-storage"))
-    monkeypatch.setenv("LAB_TRACKER_AUTH_SECRET_KEY", "test-secret")
-    monkeypatch.setenv("LAB_TRACKER_AUTH_ENABLED", "true")
-    monkeypatch.setenv("LAB_TRACKER_OPENAI_BASE_URL", LOOPBACK_PROVIDER_BASE_URL)
-
-    config = Config(str(_repo_root() / "alembic.ini"))
-    command.upgrade(config, "head")
+    migrate_app_database(monkeypatch, tmp_path, sqlite_database_url)
     return sqlite_database_url
 
 
@@ -215,22 +157,15 @@ def migrated_postgres_database_url(monkeypatch, tmp_path) -> Iterator[str]:
         future=True,
         isolation_level="AUTOCOMMIT",
     )
-    with admin_engine.connect() as connection:
-        connection.execute(text(f'CREATE DATABASE "{database_name}"'))
-    admin_engine.dispose()
+    try:
+        with admin_engine.connect() as connection:
+            connection.execute(text(f'CREATE DATABASE "{database_name}"'))
+    finally:
+        admin_engine.dispose()
 
     target_database_url = target_url.render_as_string(hide_password=False)
-    monkeypatch.setenv("LAB_TRACKER_DATABASE_URL", target_database_url)
-    monkeypatch.setenv("LAB_TRACKER_ENVIRONMENT", "local")
-    monkeypatch.setenv("LAB_TRACKER_FILE_STORAGE_PATH", str(tmp_path / "file-storage"))
-    monkeypatch.setenv("LAB_TRACKER_NOTE_STORAGE_PATH", str(tmp_path / "note-storage"))
-    monkeypatch.setenv("LAB_TRACKER_AUTH_SECRET_KEY", "test-secret")
-    monkeypatch.setenv("LAB_TRACKER_AUTH_ENABLED", "true")
-    monkeypatch.setenv("LAB_TRACKER_OPENAI_BASE_URL", LOOPBACK_PROVIDER_BASE_URL)
-
-    config = Config(str(_repo_root() / "alembic.ini"))
-    command.upgrade(config, "head")
     try:
+        migrate_app_database(monkeypatch, tmp_path, target_database_url)
         yield target_database_url
     finally:
         cleanup_engine = create_engine(
@@ -238,9 +173,11 @@ def migrated_postgres_database_url(monkeypatch, tmp_path) -> Iterator[str]:
             future=True,
             isolation_level="AUTOCOMMIT",
         )
-        with cleanup_engine.connect() as connection:
-            connection.execute(text(f'DROP DATABASE IF EXISTS "{database_name}" WITH (FORCE)'))
-        cleanup_engine.dispose()
+        try:
+            with cleanup_engine.connect() as connection:
+                connection.execute(text(f'DROP DATABASE IF EXISTS "{database_name}" WITH (FORCE)'))
+        finally:
+            cleanup_engine.dispose()
 
 
 def _normalize_postgres_url(value: str) -> str:
@@ -286,7 +223,7 @@ def app(migrated_sqlite_database_url: str):
 
 @pytest.fixture()
 def client(app):
-    from api_helpers import install_exact_candidate_store_authority
+    from tests.support.api import install_exact_candidate_store_authority
 
     install_exact_candidate_store_authority(app)
     with TestClient(app) as test_client:
@@ -300,7 +237,7 @@ def postgres_app(migrated_postgres_database_url: str):
 
 @pytest.fixture()
 def postgres_client(postgres_app):
-    from api_helpers import install_exact_candidate_store_authority
+    from tests.support.api import install_exact_candidate_store_authority
 
     install_exact_candidate_store_authority(postgres_app)
     with TestClient(postgres_app) as test_client:
@@ -309,43 +246,17 @@ def postgres_client(postgres_app):
 
 @pytest.fixture()
 def admin_auth_headers(client: TestClient) -> dict[str, str]:
-    username = f"admin-{uuid4().hex[:8]}"
-    password = "secret"
-    client.app.state.auth_service.register_user(
-        username=username,
-        password=password,
-        role=Role.ADMIN,
-    )
-    login_response = client.post(
-        "/auth/login",
-        json={"username": username, "password": password},
-    )
-    assert login_response.status_code == 200
-    token = login_response.json()["data"]["access_token"]
-    return _auth_headers(token)
+    return register_test_user(client, role=Role.ADMIN, username_prefix="admin").headers
 
 
 @pytest.fixture()
 def postgres_admin_auth_headers(postgres_client: TestClient) -> dict[str, str]:
-    username = f"pg-admin-{uuid4().hex[:8]}"
-    password = "secret"
-    postgres_client.app.state.auth_service.register_user(
-        username=username,
-        password=password,
-        role=Role.ADMIN,
-    )
-    login_response = postgres_client.post(
-        "/auth/login",
-        json={"username": username, "password": password},
-    )
-    assert login_response.status_code == 200
-    token = login_response.json()["data"]["access_token"]
-    return _auth_headers(token)
+    return register_test_user(postgres_client, role=Role.ADMIN, username_prefix="pg-admin").headers
 
 
 @pytest.fixture()
 def viewer_user(client: TestClient) -> TestUser:
-    return _register_test_user(client, username_prefix="viewer")
+    return register_test_user(client, username_prefix="viewer")
 
 
 @pytest.fixture()
@@ -353,7 +264,7 @@ def scoped_project_member(
     client: TestClient,
     admin_auth_headers: dict[str, str],
 ) -> ScopedProjectMember:
-    member = _register_test_user(client, username_prefix="scoped-member")
+    member = register_test_user(client, username_prefix="scoped-member")
     visible_project_id = _create_test_project(
         client,
         admin_auth_headers,

@@ -140,12 +140,13 @@ The event has the same schema as a figure the Python client queued (source
 URI and path, SHA-256 content hash from `java.security.MessageDigest`, size,
 capture id, project, session, metadata and host), is written through a temp
 file and a rename so a sync never reads half an event, and is named the way
-`lt` names its own events, so a second save of the same bytes reuses it. The
-sync uploads the figure file itself as a staged note, exactly as for a
-Python-queued figure. The one difference: MATLAB cannot reproduce Python's
-floating-point file mtime bit for bit, so its events record none, and the sync
-checks the content hash and size alone before uploading (a figure changed or
-deleted since the save is marked stale, not uploaded).
+`lt` names its own events. A second save of the same bytes for the same
+project reuses the event. A different project gets its own event. The
+sync honors the `PreviewMaxBytes` limit saved with the figure. It stages
+the image up to that limit and a short pointer above it. Older queued saves
+without a recorded limit use 2 MB. Keep the original in place until sync
+finishes. MATLAB omits the file modification time, so sync checks the
+content hash and size. It marks a changed or deleted file stale and skips it.
 
 After a transport failure the package pauses uploads to that server for 30
 seconds: saves in that window are queued at once instead of each waiting on
@@ -166,18 +167,18 @@ Lab Tracker evidence note. It uses only MATLAB APIs.
 
 ## Runtime smoke validation
 
-The MATLAB package has source-contract tests in CI, but an actual end-to-end
-capture can only be validated with a **licensed MATLAB runtime**, which the CI
-runners do not have. There are two ways to run the real thing:
+An online capture requires a **licensed MATLAB runtime**. The following checks
+use the MATLAB client and the Lab Tracker API.
 
 **Automated runner** — `scripts/matlab-smoke.sh` boots a disposable
 auth-disabled Lab Tracker server on a temp SQLite database, creates a project,
-runs `capture_figure_smoke.m` against it, and asserts the capture actually
-imported (`result.action` is `imported` or `coalesced`). It **skips green** when
-`matlab` is not on `PATH`, so it is safe to invoke anywhere:
+runs `capture_figure_smoke.m`, and checks that the returned note is staged in
+that project. It downloads the image and compares the bytes and recorded SHA-256
+with the original PNG. The runner prints a skip notice and exits 0 if `matlab`
+is missing from `PATH`.
 
 ```sh
-scripts/matlab-smoke.sh    # no-op exit 0 without MATLAB; full smoke with it
+scripts/matlab-smoke.sh
 ```
 
 **Manual runbook (token-authenticated, against any server)** — on a machine with
@@ -211,7 +212,7 @@ built on `matlab.net.http`) and `exportgraphics` need MATLAB, but every
 `+labtracker/+internal` helper uses only `javaMethod`/`javaObject`, char
 arrays and `jsondecode`/`jsonencode`, so the context and offline-queue code
 also runs under Octave 7 or later. Where `octave-cli` is installed,
-`tests/test_matlab_offline_queue.py` runs `labtracker.uploadFigure` under
+`tests/capture/test_matlab_offline_queue.py` runs `labtracker.uploadFigure` under
 Octave with a stand-in client whose upload fails the way MATLAB's does when
 the server is down, then checks that Python reads, names and syncs the queued
 event, and that Octave and Python resolve the same project and session. CI

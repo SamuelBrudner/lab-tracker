@@ -30,7 +30,7 @@ detail, publication readiness, draft quality, coverage, and the graph JSON,
 overview, search, neighborhood, and Mermaid reads. The 20 core, four
 workflow/registry, and ten acquisition variants are enumerated directly by
 their behavioral suites, and
-[`tests/read_opacity_inventory.py`](../tests/read_opacity_inventory.py) is the
+[`tests/support/read_opacity_inventory.py`](../tests/support/read_opacity_inventory.py) is the
 canonical list.
 
 ## Representations and exclusions
@@ -49,9 +49,9 @@ remain outside this inventory under open `lab-tracker-n5kp.32`.
 
 ## Executable contracts
 
-- [Core read opacity](../tests/test_core_read_opacity.py)
-- [Evidence and artifact read opacity](../tests/test_evidence_artifact_read_opacity.py)
-- [Workflow and registry read opacity](../tests/test_workflow_registry_read_opacity.py)
-- [Acquisition read opacity](../tests/test_acquisition_read_opacity.py)
+- [Core read opacity](../tests/access/test_core_read_opacity.py)
+- [Evidence and artifact read opacity](../tests/access/test_evidence_artifact_read_opacity.py)
+- [Workflow and registry read opacity](../tests/access/test_workflow_registry_read_opacity.py)
+- [Acquisition read opacity](../tests/access/test_acquisition_read_opacity.py)
 - [Internal boundary ordering](internal-boundaries.md#opaque-targeted-read-ordering)
 - [Resolver-specific authorization order](external-artifact-resolution-design.md#read-surface-integration)

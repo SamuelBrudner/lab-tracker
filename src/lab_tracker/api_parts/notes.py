@@ -1,18 +1,12 @@
-"""Per-domain delegation mixins for LabTrackerAPI.
-
-Split out of api.py to keep the facade file cohesive and give each domain
-its own edit locality. These are mixins: LabTrackerAPI inherits them, so
-``self`` exposes the composed services and the usage-telemetry helpers
-(``_with_usage_event``, ``record_usage_event``) defined on the facade.
-"""
+"""Notes on the public LabTrackerAPI."""
 
 from __future__ import annotations
 
 import time
-from typing import Any
+from typing import TYPE_CHECKING
 from uuid import UUID
 
-from lab_tracker.api_parts._base import _first_uuid
+from lab_tracker.api_parts._base import _elapsed_ms, expose, tracked
 from lab_tracker.auth import AuthContext
 from lab_tracker.models import (
     Note,
@@ -20,52 +14,67 @@ from lab_tracker.models import (
     UsageEventResourceType,
     UsageEventVerb,
 )
+from lab_tracker.services import NoteService, ServiceContext
 
 
 class NotesApiMixin:
-    def create_note(self, *args: Any, **kwargs: Any) -> Any:
-        return self._with_usage_event(
-            lambda: self.notes.create_note(*args, **kwargs),
-            verb=UsageEventVerb.CREATE,
-            resource_type=UsageEventResourceType.NOTE,
-            actor=kwargs.get("actor"),
-            resource_id_attr="note_id",
-        )
+    if TYPE_CHECKING:
+        notes: NoteService
+        _service_context: ServiceContext
 
-    def create_note_result(self, *args: Any, **kwargs: Any) -> Any:
-        return self._with_usage_event(
-            lambda: self.notes.create_note_result(*args, **kwargs),
-            verb=UsageEventVerb.CREATE,
-            resource_type=UsageEventResourceType.NOTE,
-            actor=kwargs.get("actor"),
-            resource_id_attr="note_id",
-        )
+        def record_usage_event(
+            self,
+            *,
+            verb: UsageEventVerb,
+            resource_type: UsageEventResourceType,
+            resource_id: UUID,
+            project_id: UUID,
+            actor: AuthContext | None,
+            outcome: UsageEventOutcome = UsageEventOutcome.OK,
+            duration_ms: int,
+        ) -> None: ...
 
-    def store_note_raw_asset(self, *args: Any, **kwargs: Any) -> Any:
-        return self.notes.store_note_raw_asset(*args, **kwargs)
+    create_note = tracked(
+        lambda api: api.notes,
+        NoteService.create_note,
+        verb=UsageEventVerb.CREATE,
+        resource_type=UsageEventResourceType.NOTE,
+        resource_id_attr="note_id",
+    )
 
-    def find_note_by_client_capture_id(self, *args: Any, **kwargs: Any) -> Any:
-        return self.notes.find_note_by_client_capture_id(*args, **kwargs)
+    create_note_result = tracked(
+        lambda api: api.notes,
+        NoteService.create_note_result,
+        verb=UsageEventVerb.CREATE,
+        resource_type=UsageEventResourceType.NOTE,
+        resource_id_attr="note_id",
+    )
 
-    def upload_note_raw(self, *args: Any, **kwargs: Any) -> Any:
-        return self._with_usage_event(
-            lambda: self.notes.upload_note_raw(*args, **kwargs),
-            verb=UsageEventVerb.UPLOAD,
-            resource_type=UsageEventResourceType.NOTE,
-            actor=kwargs.get("actor"),
-            resource_id_attr="note_id",
-        )
+    store_note_raw_asset = expose(lambda api: api.notes, NoteService.store_note_raw_asset)
 
-    def upload_note_raw_result(self, *args: Any, **kwargs: Any) -> Any:
-        return self._with_usage_event(
-            lambda: self.notes.upload_note_raw_result(*args, **kwargs),
-            verb=UsageEventVerb.UPLOAD,
-            resource_type=UsageEventResourceType.NOTE,
-            actor=kwargs.get("actor"),
-            resource_id_attr="note_id",
-        )
+    find_note_by_client_capture_id = expose(
+        lambda api: api.notes, NoteService.find_note_by_client_capture_id
+    )
 
-    def auto_transcribe_voice_note(self, *args: Any, **kwargs: Any) -> Any:
+    upload_note_raw = tracked(
+        lambda api: api.notes,
+        NoteService.upload_note_raw,
+        verb=UsageEventVerb.UPLOAD,
+        resource_type=UsageEventResourceType.NOTE,
+        resource_id_attr="note_id",
+    )
+
+    upload_note_raw_result = tracked(
+        lambda api: api.notes,
+        NoteService.upload_note_raw_result,
+        verb=UsageEventVerb.UPLOAD,
+        resource_type=UsageEventResourceType.NOTE,
+        resource_id_attr="note_id",
+    )
+
+    def auto_transcribe_voice_note(
+        self, note_id: UUID, *, transcription_client: object, actor: AuthContext | None = None
+    ) -> Note:
         """Run the multi-transaction automatic path without a wide DB lock."""
 
         started_at = time.perf_counter()
@@ -77,9 +86,10 @@ class NotesApiMixin:
 
         try:
             note, provider_called = self.notes.auto_transcribe_voice_note(
-                *args,
+                note_id,
+                transcription_client=transcription_client,
+                actor=actor,
                 on_provider_call=mark_provider_call,
-                **kwargs,
             )
         except Exception:
             if attempted_note is not None:
@@ -88,12 +98,9 @@ class NotesApiMixin:
                     resource_type=UsageEventResourceType.NOTE,
                     resource_id=attempted_note.note_id,
                     project_id=attempted_note.project_id,
-                    actor=kwargs.get("actor"),
+                    actor=actor,
                     outcome=UsageEventOutcome.ERROR,
-                    duration_ms=max(
-                        0,
-                        round((time.perf_counter() - started_at) * 1000),
-                    ),
+                    duration_ms=_elapsed_ms(started_at),
                 )
             raise
         if provider_called:
@@ -102,75 +109,54 @@ class NotesApiMixin:
                 resource_type=UsageEventResourceType.NOTE,
                 resource_id=note.note_id,
                 project_id=note.project_id,
-                actor=kwargs.get("actor"),
-                duration_ms=max(
-                    0,
-                    round((time.perf_counter() - started_at) * 1000),
-                ),
+                actor=actor,
+                duration_ms=_elapsed_ms(started_at),
             )
         return note
 
-    def transcribe_voice_note(self, *args: Any, **kwargs: Any) -> Any:
-        return self._with_usage_event(
-            lambda: self.notes.transcribe_voice_note(*args, **kwargs),
-            verb=UsageEventVerb.TRANSCRIBE,
-            resource_type=UsageEventResourceType.NOTE,
-            actor=kwargs.get("actor"),
-            resource_id_attr="note_id",
-        )
+    transcribe_voice_note = tracked(
+        lambda api: api.notes,
+        NoteService.transcribe_voice_note,
+        verb=UsageEventVerb.TRANSCRIBE,
+        resource_type=UsageEventResourceType.NOTE,
+        resource_id_attr="note_id",
+    )
 
-    def get_note(self, *args: Any, **kwargs: Any) -> Any:
-        return self.notes.get_note(*args, **kwargs)
+    get_note = expose(lambda api: api.notes, NoteService.get_note)
 
-    def get_note_for_read(
-        self,
-        note_id: UUID,
-        *,
-        actor: AuthContext | None = None,
-    ) -> Note:
-        return self.notes.get_note_for_read(note_id, actor=actor)
+    get_note_for_read = expose(lambda api: api.notes, NoteService.get_note_for_read)
 
-    def list_notes(self, *args: Any, **kwargs: Any) -> Any:
-        return self.notes.list_notes(*args, **kwargs)
+    list_notes = expose(lambda api: api.notes, NoteService.list_notes)
 
-    def update_note(self, *args: Any, **kwargs: Any) -> Any:
-        return self._with_usage_event(
-            lambda: self.notes.update_note(*args, **kwargs),
-            verb=UsageEventVerb.UPDATE,
-            resource_type=UsageEventResourceType.NOTE,
-            actor=kwargs.get("actor"),
-            resource_id=_first_uuid(args),
-            resource_id_attr="note_id",
-        )
+    update_note = tracked(
+        lambda api: api.notes,
+        NoteService.update_note,
+        verb=UsageEventVerb.UPDATE,
+        resource_type=UsageEventResourceType.NOTE,
+        resource_id_arg="note_id",
+    )
 
-    def archive_note(self, *args: Any, **kwargs: Any) -> Any:
-        return self._with_usage_event(
-            lambda: self.notes.archive_note(*args, **kwargs),
-            verb=UsageEventVerb.UPDATE,
-            resource_type=UsageEventResourceType.NOTE,
-            actor=kwargs.get("actor"),
-            resource_id=_first_uuid(args),
-            resource_id_attr="note_id",
-        )
+    archive_note = tracked(
+        lambda api: api.notes,
+        NoteService.archive_note,
+        verb=UsageEventVerb.UPDATE,
+        resource_type=UsageEventResourceType.NOTE,
+        resource_id_arg="note_id",
+    )
 
-    def download_note_raw(self, *args: Any, **kwargs: Any) -> Any:
-        return self.notes.download_note_raw(*args, **kwargs)
+    download_note_raw = expose(lambda api: api.notes, NoteService.download_note_raw)
 
-    def stream_note_raw(self, *args: Any, **kwargs: Any) -> Any:
-        return self.notes.stream_note_raw(*args, **kwargs)
+    stream_note_raw = expose(lambda api: api.notes, NoteService.stream_note_raw)
 
-    def read_note_raw_text(self, *args: Any, **kwargs: Any) -> Any:
-        return self.notes.read_note_raw_text(*args, **kwargs)
+    read_note_raw_text = expose(lambda api: api.notes, NoteService.read_note_raw_text)
 
-    def delete_note(self, *args: Any, **kwargs: Any) -> Any:
-        return self._with_usage_event(
-            lambda: self.notes.delete_note(*args, **kwargs),
-            verb=UsageEventVerb.DELETE,
-            resource_type=UsageEventResourceType.NOTE,
-            actor=kwargs.get("actor"),
-            resource_id=_first_uuid(args),
-            resource_id_attr="note_id",
-        )
+    delete_note = tracked(
+        lambda api: api.notes,
+        NoteService.delete_note,
+        verb=UsageEventVerb.DELETE,
+        resource_type=UsageEventResourceType.NOTE,
+        resource_id_arg="note_id",
+    )
 
     def search_notes(
         self,

@@ -24,6 +24,7 @@ test("a root-path AppLink renders a native href and navigates in-browser", async
   await sessionLink.click();
 
   await expect(page).toHaveURL(new RegExp("/app/sessions/[0-9a-f-]+$"));
-  await expect(page.getByRole("heading", { name: "Session Detail" })).toBeVisible();
+  const sessionId = href.split("/").at(-1);
+  await expect(page.getByText(sessionId, { exact: true })).toBeVisible();
   expect(fullReload).toBe(false); // client-side navigation, not a document reload
 });

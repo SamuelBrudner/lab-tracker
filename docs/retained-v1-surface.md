@@ -470,6 +470,16 @@ research record:
   and analysis staging stays supported on Home behind a "Manual staging
   (advanced)" disclosure, while the staged-list commit, upload, and archive
   controls remain primary.
+- If a save reply is lost, try the same form again before reloading or
+  signing out. The workspace keeps a retry ID for each pending question,
+  dataset, analysis or session in each project. Once the save is confirmed,
+  submitting the same values again creates a new record.
+- Direct requests to `POST /sessions`, `POST /datasets` and `POST /analyses`
+  can send a unique `client_capture_id` of up to 120 characters. Reuse it
+  with the same input to get the current record and HTTP 200 after a lost
+  reply. A new record returns 201. Changing the input under the same ID
+  returns 409. A retry after deletion returns 404. IDs are scoped to the
+  user, project and record type. The server saves them across restarts.
 - Dataset staging and direct commit with provenance/manifest capture, without
   an approval gate. The direct-commit path for people and the human-gated review
   path for AI proposals are deliberately asymmetric; see
@@ -491,6 +501,9 @@ research record:
   `DELETE /claims/{claim_id}/edges/{edge_id}` (contributor access; an edge
   under another source claim reads as absent), which un-derives the target's
   effective status; nothing is auto-derived into stored status.
+  When deleting an analysis removes a claim's evidence link, the claim
+  history records the change along with the deletion. A supported claim
+  must keep at least one source of evidence.
 - Exploration nodes for the divergent research trajectory — `decision`,
   `dead_end`, and `pivot` records that each target a retained question,
   dataset, analysis, or claim and link into a DAG through `parent` and
@@ -511,7 +524,9 @@ research record:
   answered questions without committed dataset evidence, broken
   external-artifact references, and testing predictions older than 30 days
   whose question already has committed data (`stale_predictions`, advisory
-  only — it never changes `seal_level`).
+  only — it never changes `seal_level`). Goals can span several projects.
+  The report checks that their linked records exist across those projects.
+  A missing record still blocks the seal.
 - A per-project draft-quality ledger
   (`GET /projects/{project_id}/draft-quality?since=<ISO 8601 with offset>`,
   MCP read tool `lab_tracker_draft_quality`) computed only from stored
@@ -564,7 +579,10 @@ research record:
   claim, and visualization list endpoints accept `created_by` (author) and
   `since`/`until` time-window bounds, so an assistant can pull what a given
   person committed within a window (e.g. a trainee's work since last week's
-  meeting, or your own advances and plots since last July). The decision-context
+  meeting, or your own advances and plots since last July). Sessions are
+  filtered by start time, including `since` and excluding `until`. A claim
+  counts toward its recorded author. Only older claims without an author
+  ID can use the authors of linked evidence as a fallback. The decision-context
   endpoint exposes the same `created_by`/`since`/`until` filters plus a
   `progress_review` task kind, assembling a person-scoped, windowed briefing in
   one call. The caller supplies the window; Lab Tracker stores no meeting

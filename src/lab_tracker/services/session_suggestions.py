@@ -31,7 +31,8 @@ Three deterministic kinds, each with a stable id so a dismissal sticks:
     written by a calendar integration) that has begun, within the lookback,
     and whose window no session overlaps: suggest a session for the booking
     window, listing the booking note and the sessionless captures made in it.
-    Id: project plus booking uid (else the booking note id).
+    Id: project plus instrument, booking uid and original occurrence time
+    (else the booking note id). Cancelled occurrences release their captures.
 
 Days are local days in the zone the project's daily review runs in (the
 person's own review settings, then the project default, else UTC). Captures
@@ -108,6 +109,8 @@ BOOKING_START_KEY: Final = "booking_start"
 BOOKING_END_KEY: Final = "booking_end"
 BOOKING_INSTRUMENT_KEY: Final = "booking_instrument"
 BOOKING_SUMMARY_KEY: Final = "booking_summary"
+BOOKING_RECURRENCE_KEY: Final = "booking_recurrence_id"
+BOOKING_STATUS_KEY: Final = "booking_status"
 
 
 class SessionSuggestionKind(str, Enum):
@@ -183,6 +186,17 @@ class _Booking:
     end: datetime
     instrument: str | None
     summary: str | None
+
+    @property
+    def occurrence_key(self) -> str:
+        if not self.uid:
+            return str(self.note.note_id)
+        # Match the calendar's instance identity even after a slot moves.
+        original = parse_format_acquired_at(
+            self.note.metadata.get(BOOKING_RECURRENCE_KEY)
+            or self.note.metadata.get("booking_original_start")
+        )
+        return "\x1f".join((self.instrument or "", self.uid, (original or self.start).isoformat()))
 
 
 def _stable_id(kind: SessionSuggestionKind, *parts: object) -> str:
@@ -303,13 +317,13 @@ def booking_suggestions(
 ) -> list[SessionSuggestion]:
     """Bookings that have begun and that no session window overlaps.
 
-    One suggestion per booking uid (the most recently created note wins when a
+    One suggestion per occurrence (the most recently created note wins when a
     calendar sync wrote the same booking twice).
     """
 
     latest: dict[str, _Booking] = {}
     for booking in bookings:
-        key = booking.uid or str(booking.note.note_id)
+        key = booking.occurrence_key
         current = latest.get(key)
         if current is None or (booking.note.created_at, str(booking.note.note_id)) > (
             current.note.created_at,
@@ -318,6 +332,8 @@ def booking_suggestions(
             latest[key] = booking
     suggestions: list[SessionSuggestion] = []
     for key, booking in sorted(latest.items(), key=lambda item: (item[1].start, item[0])):
+        if (_metadata_text(booking.note, BOOKING_STATUS_KEY) or "").lower() == "cancelled":
+            continue
         if booking.start > now or booking.start < lookback_start:
             continue
         if carries_session(booking.note):

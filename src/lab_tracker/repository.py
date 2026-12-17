@@ -6,7 +6,7 @@ import builtins
 from collections.abc import Iterable, Sequence
 from contextlib import AbstractContextManager
 from datetime import datetime
-from typing import TYPE_CHECKING, Generic, Protocol, TypeVar
+from typing import TYPE_CHECKING, Any, Generic, Protocol, TypeVar
 from uuid import UUID
 
 from lab_tracker.collection_models import (
@@ -25,6 +25,7 @@ from lab_tracker.models import (
     Dataset,
     DatasetFile,
     DataStore,
+    EntityType,
     EntityVersion,
     EvidenceBundleRecord,
     Experiment,
@@ -92,6 +93,23 @@ class EntityRepository(Protocol, Generic[EntityT]):
 
     def delete(self, entity_id: UUID) -> EntityT | None:
         """Delete one entity by ID and return the removed value."""
+
+
+class EntityVersionRepository(EntityRepository[EntityVersion], Protocol):
+    def claim_statement_times(self, project_id: UUID) -> dict[UUID, datetime]: ...
+
+    def latest(self, entity_type: str, entity_id: UUID) -> EntityVersion | None: ...
+
+    def by_number(
+        self, entity_type: str, entity_id: UUID, numbers: set[int]
+    ) -> dict[int, EntityVersion]: ...
+
+
+class GoalRepository(EntityRepository[Goal], Protocol):
+    def existing_targets(
+        self, targets: set[tuple[EntityType, UUID]]
+    ) -> set[tuple[EntityType, UUID]]:
+        """Check goal links across projects without loading the linked records."""
 
 
 class ProvenanceLinkRepository(EntityRepository[ProvenanceLink], Protocol):
@@ -440,6 +458,9 @@ class GraphChangeSetRepository(EntityRepository[GraphChangeSet], Protocol):
     def get_for_update(self, entity_id: UUID) -> GraphChangeSet | None:
         """Return and row-lock one change set for a serialized mutation."""
 
+    def review_engagement(self, project_id: UUID, since: datetime) -> dict[str, Any]:
+        """Summarize review activity within a project."""
+
     def project_id_for(self, change_set_id: UUID) -> UUID | None:
         """Resolve a draft's project without materializing its operations."""
 
@@ -512,13 +533,13 @@ class ReviewEmailOutboxRepository(Protocol):
     ) -> ReviewEmailDelivery | None:
         """Return the delivery for one globally unique idempotency key."""
 
-    def dead_letter_expired_leases(
+    def dead_letter_exhausted_deliveries(
         self,
         *,
         now: datetime,
         max_attempts: int,
     ) -> builtins.list[UUID]:
-        """Fail expired leases that already used ``max_attempts``; return their ids."""
+        """Fail exhausted retries and expired leases, returning their ids."""
 
     def claim_next(
         self,
@@ -531,7 +552,7 @@ class ReviewEmailOutboxRepository(Protocol):
         """Atomically lease the next due or stale delivery.
 
         Expired leases count as attempts: a stale lease that already used
-        ``max_attempts`` is never re-leased (see ``dead_letter_expired_leases``).
+        ``max_attempts`` is never re-leased (see ``dead_letter_exhausted_deliveries``).
         """
 
 
@@ -609,10 +630,10 @@ class LabTrackerRepository(Protocol):
     def provenance_links(self) -> ProvenanceLinkRepository: ...
 
     @property
-    def entity_versions(self) -> EntityRepository[EntityVersion]: ...
+    def entity_versions(self) -> EntityVersionRepository: ...
 
     @property
-    def goals(self) -> EntityRepository[Goal]: ...
+    def goals(self) -> GoalRepository: ...
 
     @property
     def data_stores(self) -> DataStoreRepository: ...
@@ -634,6 +655,9 @@ class LabTrackerRepository(Protocol):
 
     @property
     def review_email_outbox(self) -> ReviewEmailOutboxRepository: ...
+
+    def user_role(self, user_id: UUID) -> str | None:
+        """Read the current account role for membership and delivery checks."""
 
     def user_exists(self, user_id: UUID) -> bool:
         """Return whether a user exists for FK-backed attribution."""
@@ -989,6 +1013,7 @@ class LabTrackerRepository(Protocol):
         until: datetime | None = None,
         client_capture_id: str | None = None,
         capture_bundle_id: str | None = None,
+        capture_source: str | None = None,
         evidence_content_hash: str | None = None,
         target_entity_type: str | None = None,
         target_entity_id: UUID | None = None,
@@ -1151,6 +1176,7 @@ class LabTrackerRepository(Protocol):
         *,
         project_id: UUID | None = None,
         project_ids: set[UUID] | None = None,
+        accessible_project_ids: set[UUID] | None = None,
         goal_type: str | None = None,
         status: str | None = None,
         target_entity_type: str | None = None,

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from datetime import datetime
-from typing import Final, Protocol
+from typing import Final, Literal, Protocol
 from uuid import UUID
 
 from lab_tracker.auth import AuthContext
@@ -38,6 +38,7 @@ from lab_tracker.models import (
     external_artifact_uri_validation_error,
     utc_now,
 )
+from lab_tracker.repository import GoalRepository
 from lab_tracker.services.base import BaseService, ServiceContext
 
 # A testing prediction whose question already has committed data is reported as
@@ -121,6 +122,7 @@ class PublicationReadinessService(BaseService):
         ungrounded_questions = _ungrounded_questions(questions, committed_question_ids)
         orphaned_entities = _orphaned_entities(
             project_id=project_id,
+            goal_repository=repository.goals,
             questions=questions,
             datasets=datasets,
             analyses=analyses,
@@ -157,7 +159,7 @@ class PublicationReadinessService(BaseService):
             )
         # stale_predictions is advisory: an unresolved prediction is a workflow
         # gap, not a logic inconsistency, so it never blocks the seal.
-        seal_level = (
+        seal_level: Literal["blocked", "ara_l1"] = (
             "ara_l1"
             if not unsupported_claims
             and not contested_claims
@@ -308,6 +310,7 @@ def _ungrounded_questions(
 def _orphaned_entities(
     *,
     project_id: UUID,
+    goal_repository: GoalRepository,
     questions: list[Question],
     datasets: list[Dataset],
     analyses: list[Analysis],
@@ -419,14 +422,27 @@ def _orphaned_entities(
                 ref=target,
                 known_ids=known_ids,
             )
+    # Projectless goals may cite other projects and their records. Check just
+    # those links separately so local references still have to resolve here.
+    external = {
+        (link.target.entity_type, link.target.entity_id)
+        for goal in goals
+        if goal.project_id is None
+        for link in goal.links
+        if link.target.entity_id not in known_ids.get(link.target.entity_type, set())
+    }
+    existing = goal_repository.existing_targets(external) if external else set()
     for goal in goals:
-        for link in goal.links:
+        for goal_link in goal.links:
+            target = goal_link.target
+            if goal.project_id is None and (target.entity_type, target.entity_id) in existing:
+                continue
             _append_missing_ref(
                 orphaned,
                 entity_type=EntityType.GOAL,
                 entity_id=goal.goal_id,
-                relation=link.relation.value,
-                ref=link.target,
+                relation=goal_link.relation.value,
+                ref=target,
                 known_ids=known_ids,
             )
     return orphaned

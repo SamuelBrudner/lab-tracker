@@ -249,6 +249,7 @@ class ContextRepository(DecisionContextRepository, Protocol):
         self,
         *,
         project_id: UUID,
+        accessible_project_ids: set[UUID] | None = None,
         limit: int | None,
         offset: int,
     ) -> tuple[list[Goal], int]: ...
@@ -361,7 +362,17 @@ class ContextQueries:
         view: ProjectGraphView,
     ) -> ProjectGraphRead:
         project = self.api.get_project_for_read(project_id, actor=actor)
-        return build_project_graph(self.repository, project.project_id, view=view)
+        return build_project_graph(
+            self.repository,
+            project.project_id,
+            view=view,
+            accessible_project_ids=self.api.accessible_project_ids(actor),
+        )
+
+    def _graph_query(self, actor: AuthContext) -> GraphQueryService:
+        return GraphQueryService(
+            self.session, accessible_project_ids=self.api.accessible_project_ids(actor)
+        )
 
     def graph_overview(
         self,
@@ -370,7 +381,7 @@ class ContextQueries:
         actor: AuthContext,
     ) -> GraphOverviewRead:
         project = self.api.get_project_for_read(project_id, actor=actor)
-        return GraphQueryService(self.session).overview(project)
+        return self._graph_query(actor).overview(project)
 
     def project_coverage(
         self,
@@ -400,7 +411,7 @@ class ContextQueries:
         offset: int,
     ) -> GraphSearchRead:
         project = self.api.get_project_for_read(project_id, actor=actor)
-        return GraphQueryService(self.session).search(
+        return self._graph_query(actor).search(
             project,
             query=query,
             entity_types=entity_types,
@@ -425,7 +436,7 @@ class ContextQueries:
         include_anchor_content: bool,
     ) -> GraphNeighborhoodRead:
         project = self.api.get_project_for_read(project_id, actor=actor)
-        return GraphQueryService(self.session).neighborhood(
+        return self._graph_query(actor).neighborhood(
             project,
             anchor_type=anchor_type,
             anchor_id=anchor_id,

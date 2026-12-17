@@ -30,9 +30,6 @@ from lab_tracker.services.question_service import QuestionService
 from lab_tracker.services.shared import (
     _ensure_dataset_status_transition,
     _manifest_input_from_commit,
-    _merge_normalized_dataset_file,
-    _normalize_dataset_file,
-    _normalize_dataset_files,
     actor_user_fk,
     actor_user_id,
     build_commit_manifest,
@@ -65,24 +62,6 @@ def _merge_unique_ids(base: list[UUID], additions: Iterable[UUID]) -> list[UUID]
             continue
         seen.add(value)
         merged.append(value)
-    return merged
-
-
-def _merge_manifest_files_with_attached_files(
-    manifest_files: Iterable[DatasetFile],
-    attached_files: Iterable[DatasetFile] | None,
-) -> list[DatasetFile]:
-    merged = _normalize_dataset_files(manifest_files)
-    file_indexes = {file.path: index for index, file in enumerate(merged)}
-    for file in attached_files or []:
-        candidate = _normalize_dataset_file(file)
-        _merge_normalized_dataset_file(
-            merged,
-            file_indexes,
-            candidate,
-            checksum_conflict_message="Attached file checksum conflict for file path.",
-            size_conflict_message="Attached file size conflict for file path.",
-        )
     return merged
 
 
@@ -385,12 +364,9 @@ class DatasetService(BaseService):
             else:
                 base_manifest = commit_manifest
 
+            attached_files = None
             if commit_requested:
                 attached_files = _load_attached_files(self, dataset.dataset_id)
-                files = _merge_manifest_files_with_attached_files(
-                    base_manifest.files,
-                    attached_files,
-                )
 
                 note_ids = list(base_manifest.note_ids)
                 note_targets = _load_dataset_note_targets(self, dataset.dataset_id)
@@ -398,7 +374,7 @@ class DatasetService(BaseService):
                     note_ids = _merge_unique_ids(note_ids, note_targets)
 
                 base_manifest = DatasetCommitManifestInput(
-                    files=files,
+                    files=base_manifest.files,
                     external_artifacts=base_manifest.external_artifacts,
                     metadata=base_manifest.metadata,
                     nwb_metadata=base_manifest.nwb_metadata,
@@ -410,6 +386,7 @@ class DatasetService(BaseService):
             resolved_manifest = build_commit_manifest(
                 base_manifest,
                 dataset.question_links,
+                attached_files=attached_files,
             )
             self.validate_source_session(resolved_manifest.source_session_id, dataset.project_id)
             ensure_manifest_notes_in_project(

@@ -2,6 +2,7 @@ import * as React from "react";
 
 import { useMobileCapture } from "../hooks/useMobileCapture.js";
 import { sessionLabel } from "./bench-capture/bench-helpers.js";
+import { LinkedSessionNotice } from "./bench-capture/LinkedSessionNotice.jsx";
 import { PhotoImportPanel } from "./bench-capture/PhotoImportPanel.jsx";
 import { SessionDebrief } from "./bench-capture/SessionDebrief.jsx";
 import { TrustedShareBanner } from "./bench-capture/TrustedShareBanner.jsx";
@@ -23,11 +24,11 @@ function MobileCaptureCard({
   questions,
   datasets,
   sessions,
+  sessionsLoading = false,
   navigate,
   setBusy,
   setFlash,
   refreshProjectCounts,
-  refreshRecentNotes,
 }) {
   const captureSearch = window.location.search;
   const launchContext = React.useMemo(
@@ -46,7 +47,6 @@ function MobileCaptureCard({
     setBusy,
     setFlash,
     refreshProjectCounts,
-    refreshRecentNotes,
     lockedCheckpointNoteId: launchContext.checkpointNoteId,
     launchSessionId: launchContext.sessionId,
     launchCaptureChannel: launchContext.captureChannel,
@@ -119,12 +119,19 @@ function MobileCaptureCard({
               onToggleRecording={capture.toggleRecording}
             />
   
+            {capture.needsSession ? (
+              <LinkedSessionNotice
+                loading={sessionsLoading}
+                onContinue={() => capture.setSessionId("")}
+              />
+            ) : null}
+
             <CaptureContextFields
-              canWrite={canWrite}
+              canWrite={canWrite && !capture.uploading}
               projects={projects}
               selectedProjectId={selectedProjectId}
               onSelectedProjectChange={onSelectedProjectChange}
-              projectLocked={Boolean(launchContext.checkpointNoteId)}
+              projectLocked={Boolean(launchContext.projectId || launchContext.checkpointNoteId)}
               lockedCheckpointNoteId={launchContext.checkpointNoteId}
               activeQuestions={capture.activeQuestions}
               questionId={capture.questionId}
@@ -182,6 +189,7 @@ function MobileCaptureCard({
 
         <PendingReviewList
           pendingError={capture.pendingError}
+          pendingNotesLoading={capture.pendingNotesLoading}
           pendingDrafts={capture.pendingDrafts}
           pendingNotes={capture.pendingNotes}
           pendingActionById={capture.pendingActionById}

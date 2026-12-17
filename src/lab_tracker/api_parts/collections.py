@@ -1,71 +1,43 @@
-"""Acquisition collection delegation mixin for :class:`LabTrackerAPI`."""
+"""Collections on the public LabTrackerAPI."""
 
 from __future__ import annotations
 
-from collections.abc import Callable
-from typing import TYPE_CHECKING, Any, TypeVar
-from uuid import UUID
-
-from lab_tracker.auth import AuthContext
-from lab_tracker.collection_models import (
-    AcquisitionCollectionCaptureResult,
-    AcquisitionCollectionManifest,
-)
+from lab_tracker.api_parts._base import expose, tracked
 from lab_tracker.models import UsageEventResourceType, UsageEventVerb
-
-UsageResultT = TypeVar("UsageResultT")
+from lab_tracker.services import AcquisitionCollectionService
 
 
 class CollectionsApiMixin:
-    if TYPE_CHECKING:
+    capture_collection_snapshot = tracked(
+        lambda api: api.acquisition_collections,
+        AcquisitionCollectionService.capture_snapshot,
+        verb=UsageEventVerb.CREATE,
+        resource_type=UsageEventResourceType.ACQUISITION_COLLECTION,
+        resource_id_attr="collection_id",
+        project_id_attr=None,
+    )
 
-        def _with_usage_event(
-            self,
-            action: Callable[[], UsageResultT],
-            *,
-            verb: UsageEventVerb,
-            resource_type: UsageEventResourceType,
-            actor: AuthContext | None = None,
-            resource_id: UUID | None = None,
-            project_id: UUID | None = None,
-            resource_id_attr: str | None = None,
-            project_id_attr: str | None = "project_id",
-        ) -> UsageResultT: ...
+    get_acquisition_collection = expose(
+        lambda api: api.acquisition_collections,
+        AcquisitionCollectionService.get_collection_for_read,
+    )
 
-    def capture_collection_snapshot(
-        self, *args: Any, **kwargs: Any
-    ) -> AcquisitionCollectionCaptureResult:
-        return self._with_usage_event(
-            lambda: self.acquisition_collections.capture_snapshot(*args, **kwargs),
-            verb=UsageEventVerb.CREATE,
-            resource_type=UsageEventResourceType.ACQUISITION_COLLECTION,
-            actor=kwargs.get("actor"),
-            resource_id_attr="collection_id",
-            project_id_attr=None,
-        )
+    list_acquisition_collections = expose(
+        lambda api: api.acquisition_collections, AcquisitionCollectionService.list_collections
+    )
 
-    def get_acquisition_collection(self, *args: Any, **kwargs: Any) -> Any:
-        return self.acquisition_collections.get_collection_for_read(*args, **kwargs)
+    get_collection_snapshot = expose(
+        lambda api: api.acquisition_collections, AcquisitionCollectionService.get_snapshot_for_read
+    )
 
-    def list_acquisition_collections(self, *args: Any, **kwargs: Any) -> Any:
-        return self.acquisition_collections.list_collections(*args, **kwargs)
+    list_collection_snapshots = expose(
+        lambda api: api.acquisition_collections, AcquisitionCollectionService.list_snapshots
+    )
 
-    def get_collection_snapshot(self, *args: Any, **kwargs: Any) -> Any:
-        return self.acquisition_collections.get_snapshot_for_read(*args, **kwargs)
+    get_collection_manifest = expose(
+        lambda api: api.acquisition_collections, AcquisitionCollectionService.get_manifest
+    )
 
-    def list_collection_snapshots(self, *args: Any, **kwargs: Any) -> Any:
-        return self.acquisition_collections.list_snapshots(*args, **kwargs)
-
-    def get_collection_manifest(
-        self,
-        snapshot_id: UUID,
-        *,
-        actor: AuthContext | None = None,
-    ) -> AcquisitionCollectionManifest:
-        return self.acquisition_collections.get_manifest(
-            snapshot_id,
-            actor=actor,
-        )
-
-    def list_collection_members(self, *args: Any, **kwargs: Any) -> Any:
-        return self.acquisition_collections.list_members(*args, **kwargs)
+    list_collection_members = expose(
+        lambda api: api.acquisition_collections, AcquisitionCollectionService.list_members
+    )

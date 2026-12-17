@@ -743,7 +743,7 @@ and prompt-injection surface, so the resolver is bounded by construction:
 ## Implementation status
 
 Shipped (`src/lab_tracker/artifact_resolution.py`, tested in
-`tests/test_artifact_resolution.py` and `tests/test_external_artifacts_routes.py`):
+`tests/artifacts/resolution` and `tests/artifacts/test_external_artifacts_routes.py`):
 
 - ✅ `ResolutionStatus` (`verified`/`drifted`/`unresolved`), the frozen
   `ResolvedArtifact` result with `to_json_dict()`, narrow scoped adapter

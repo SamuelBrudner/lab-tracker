@@ -12,7 +12,7 @@ import binascii
 import json
 import math
 import re
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Iterator, Mapping
 from datetime import date, datetime, timezone
 from enum import Enum
 from typing import Annotated, Any, Final, Literal
@@ -583,6 +583,37 @@ class ExternalArtifactKind(str, Enum):
     ACTIVITY = "activity"
 
 
+def _metadata_items(metadata: Mapping[Any, Any]) -> Iterator[tuple[str, Any]]:
+    """Normalize names without merging fields the caller supplied separately."""
+    originals: dict[str, str] = {}
+    for key, value in metadata.items():
+        cleaned = str(key).strip()
+        if not cleaned:
+            raise ValueError("metadata key must not be empty.")
+        if cleaned in originals:
+            raise ValueError(
+                f"Metadata keys {originals[cleaned]!r} and {key!r} match after trimming."
+            )
+        originals[cleaned] = key
+        yield cleaned, value
+
+
+def normalize_scalar_metadata(
+    metadata: Mapping[str, NoteMetadataScalar], *, preserve_evidence_id: bool = False
+) -> dict[str, str]:
+    cleaned: dict[str, str] = {}
+    for key, value in _metadata_items(metadata):
+        if not isinstance(value, (str, bool, int, float)):
+            raise ValueError("metadata values must be strings, numbers, or booleans.")
+        # Evidence IDs can contain exact file names, including trailing spaces.
+        # Keep the existing normalization of dataset fields used for commit hashes.
+        if preserve_evidence_id and key == "evidence_source_external_id":
+            cleaned[key] = str(value)
+        else:
+            cleaned[key] = value.strip() if isinstance(value, str) else str(value)
+    return cleaned
+
+
 def _normalize_external_json_value(value: Any) -> Any:
     if value is None or isinstance(value, str | bool | int):
         return value
@@ -597,14 +628,10 @@ def _normalize_external_json_value(value: Any) -> Any:
     raise ValueError("External artifact metadata values must be JSON-compatible.")
 
 
-def _normalize_external_metadata_mapping(value: Mapping[object, Any]) -> dict[str, Any]:
-    cleaned: dict[str, Any] = {}
-    for key, metadata_value in value.items():
-        cleaned_key = str(key).strip()
-        if not cleaned_key:
-            raise ValueError("External artifact metadata keys must not be blank.")
-        cleaned[cleaned_key] = _normalize_external_json_value(metadata_value)
-    return cleaned
+def _normalize_external_metadata_mapping(value: object) -> dict[str, Any]:
+    if not isinstance(value, Mapping):
+        raise ValueError("External artifact metadata must be an object.")
+    return {key: _normalize_external_json_value(item) for key, item in _metadata_items(value)}
 
 
 class ExternalArtifactReference(_DomainModel):
@@ -630,7 +657,7 @@ class ExternalArtifactReference(_DomainModel):
 
     @field_validator("metadata", mode="before")
     @classmethod
-    def _normalize_metadata(cls, value: Mapping[object, Any] | None) -> dict[str, Any]:
+    def _normalize_metadata(cls, value: object) -> dict[str, Any]:
         if value is None:
             return {}
         return _normalize_external_metadata_mapping(value)
@@ -1286,6 +1313,7 @@ class Analysis(_DomainModel):
     executed_by_user_id: UUID | None = None
     executed_at: datetime = Field(default_factory=utc_now)
     status: AnalysisStatus = AnalysisStatus.STAGED
+    committed_at: datetime | None = None
     terminal_reason: str | None = None
     created_at: datetime = Field(default_factory=utc_now)
     origin: EntityOrigin = EntityOrigin.USER
@@ -1347,6 +1375,7 @@ class ClaimEdge(_DomainModel):
     created_at: datetime = Field(default_factory=utc_now)
     created_by: str | None = None
     created_by_user_id: UUID | None = None
+    reassigned_at: datetime | None = Field(default=None, exclude=True)
 
 
 class ProvenanceLinkRelation(str, Enum):
@@ -1644,6 +1673,7 @@ class Visualization(_DomainModel):
 
 
 class RecordExportRecords(_DomainModel):
+    experiments: list[Experiment] = Field(default_factory=list)
     questions: list[Question] = Field(default_factory=list)
     datasets: list[Dataset] = Field(default_factory=list)
     sessions: list[Session] = Field(default_factory=list)

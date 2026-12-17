@@ -52,6 +52,7 @@ from typing import Any, TextIO
 
 import lab_tracker_client.git_capture as git_capture
 import lab_tracker_client.watch as watch_capture
+from lab_tracker.file_watch import absolute_path_keeping_name
 from lab_tracker.instance_url import BASE_URL_ENV, LEGACY_MCP_BASE_URL_ENV
 from lab_tracker.models import NoteMetadataScalar
 from lab_tracker_client.capture_project import (
@@ -73,7 +74,7 @@ from lab_tracker_client.gitinfo import (
     sanitize_remote_url,
     worktree_state,
 )
-from lab_tracker_client.redaction import REDACTED, looks_secret_name, redact_capture_text
+from lab_tracker_client.redaction import REDACTED, looks_secret_name, redact_argv
 from lab_tracker_client.repo import environment_fingerprint, normalize_remote
 from lab_tracker_client.session_context import read_active_session, strict_session_id
 
@@ -435,7 +436,7 @@ def _resolve_outputs(cwd: Path, outputs: Sequence[str]) -> list[Path]:
         text = str(item or "").strip()
         if not text:
             continue
-        path = (cwd / Path(text).expanduser()).resolve()
+        path = absolute_path_keeping_name(cwd / Path(text).expanduser())
         if path not in resolved:
             resolved.append(path)
     return resolved
@@ -488,6 +489,10 @@ def snapshot_outputs(roots: Sequence[Path], *, limit: int | None = None) -> Outp
     for root in roots:
         if snapshot.truncated:
             break
+        # os.walk skips links below a root, but follows the root itself.
+        # Check on each pass in case the command just created this link.
+        if root.is_symlink():
+            continue
         if root.is_file():
             _record_file(snapshot, root, cap)
             continue
@@ -877,77 +882,6 @@ def server_configured() -> bool:
 # Characters the displayed command leaves unquoted (shlex's safe set plus the
 # brackets of the redaction marker); anything else is shell-quoted.
 _UNQUOTED_ARG = re.compile(r"\A[\w@%+=:,./\[\]-]+\Z", re.ASCII)
-# Programs whose ``-p`` carries a password, and how: mysql-family clients take
-# it attached (``-pSECRET``; a bare ``-p`` prompts), sshpass and ``docker
-# login`` take it attached or as the next argument.
-_ATTACHED_PASSWORD_PROGRAMS = frozenset({"mysql", "mysqladmin", "mysqldump", "mariadb"})
-_SEPARATE_PASSWORD_PROGRAMS = frozenset({"sshpass"})
-_USER_FLAGS = frozenset({"-u", "--user"})
-
-
-def redact_argv(argv: Sequence[str]) -> list[str]:
-    """``argv`` with obvious secret values replaced by :data:`REDACTED`.
-
-    Every element goes through the shared redactor
-    (:func:`lab_tracker_client.redaction.redact_capture_text`: headers, URL
-    credentials and query secrets, ``name=value`` pairs, token shapes, ...).
-    On top of that, what only the argv boundaries reveal:
-
-    * a secret-named flag given alone (``--token VALUE``, ``-password VALUE``)
-      redacts the next argument unless it is itself a ``--`` option;
-    * ``-u``/``--user USER:PW`` keeps the user and drops the password;
-    * ``-p<pw>`` for mysql/mysqladmin/mysqldump/mariadb, and ``-p <pw>`` or
-      ``-p<pw>`` for sshpass and ``docker login``; any other ``-p`` is left.
-
-    Names that only point at a secret (``--password-file``, ``--token-name``)
-    and negations (``--no-password``) are kept. This is a best-effort filter
-    for the obvious cases, not a guarantee.
-    """
-
-    redacted: list[str] = []
-    program = Path(str(argv[0])).name.lower() if argv else ""
-    program = program[:-4] if program.endswith(".exe") else program
-    docker_login = program == "docker" and "login" in [str(item) for item in argv[1:3]]
-    short_password = program in _SEPARATE_PASSWORD_PROGRAMS or docker_login
-    password_program = short_password or program in _ATTACHED_PASSWORD_PROGRAMS
-    pending: str | None = None
-    for index, raw in enumerate(argv):
-        text = str(raw)
-        if pending is not None:
-            kind, pending = pending, None
-            if kind == "user" and ":" in text:
-                user = text.split(":", 1)[0]
-                redacted.append(f"{user}:{REDACTED}")
-                continue
-            if kind == "value" and not text.startswith("--"):
-                redacted.append(REDACTED)
-                continue
-        if index > 0 and text in _USER_FLAGS:
-            pending = "user"
-        elif password_program and index > 0 and text.startswith("-p") and text[2:3] != "-":
-            if len(text) > 2:
-                text = f"-p{REDACTED}"
-            elif short_password:
-                pending = "value"
-        else:
-            option = _option_name(text)
-            if option is not None and not option[1] and looks_secret_name(option[0]):
-                pending = "value"
-        redacted.append(redact_capture_text(text))
-    return redacted
-
-
-def _option_name(text: str) -> tuple[str, bool] | None:
-    """``(name, has_inline_value)`` for ``--name[=v]`` / ``-name[=v]``, else ``None``."""
-
-    if text.startswith("--") and len(text) > 2:
-        body = text[2:]
-    elif text.startswith("-") and len(text) > 2 and not text[1].isdigit() and text[1] != "-":
-        body = text[1:]
-    else:
-        return None
-    name, equals, _value = body.partition("=")
-    return name, bool(equals)
 
 
 # --- helpers ----------------------------------------------------------------------

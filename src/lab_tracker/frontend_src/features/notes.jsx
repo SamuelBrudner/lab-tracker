@@ -22,11 +22,8 @@ function NotePanel({
   onRestoreNoteText,
   onCreateTextNote,
   onUploadNote,
-  onUploadFileChange,
-  uploadTargetQuestionId,
-  onUploadTargetQuestionIdChange,
-  uploadTranscript,
-  onUploadTranscriptChange,
+  pendingFileName,
+  onForgetFile,
   activeQuestions,
   notes,
   navigate,
@@ -58,7 +55,7 @@ function NotePanel({
           </button>
         </div>
       </div>
-      <form className="form" onSubmit={onCreateTextNote}>
+      <form className="form" onSubmit={noteDraft.onSubmit(onCreateTextNote)}>
         <h3>Quick text note</h3>
         <DraftRecoveryNotice
           label="an unsaved note"
@@ -84,43 +81,44 @@ function NotePanel({
         </button>
       </form>
 
-      <form className="form" onSubmit={onUploadNote}>
-        <h3>File upload</h3>
-        <label>
-          Select file
-          <input
-            type="file"
-            onChange={onUploadFileChange}
-            disabled={!canWrite || !selectedProjectId}
-          />
-        </label>
-        <label>
-          Link to active question (optional)
-          <select
-            value={uploadTargetQuestionId}
-            onChange={onUploadTargetQuestionIdChange}
-            disabled={!canWrite || !selectedProjectId}
-          >
-            <option value="">No question link</option>
-            {activeQuestions.map((question) => (
-              <option value={question.question_id} key={question.question_id}>
-                {question.text}
-              </option>
-            ))}
-          </select>
-        </label>
-        <label>
-          Manual transcript (optional)
-          <textarea
-            value={uploadTranscript}
-            onChange={onUploadTranscriptChange}
-            disabled={!canWrite || !selectedProjectId}
-          />
-        </label>
-        <button className="btn-primary" disabled={!canWrite || !selectedProjectId || busy}>
-          Upload note file
-        </button>
-      </form>
+      {selectedProjectId ? (
+        <form key={selectedProjectId} className="form" onSubmit={onUploadNote}>
+          <h3>File upload</h3>
+          {pendingFileName ? (
+            <div className="stack">
+              <p>The last upload of {pendingFileName} was not confirmed. Use the same file,
+                transcript and question to retry, or start a new upload to save a separate note.</p>
+              <button type="button" className="btn-secondary" disabled={busy} onClick={onForgetFile}>
+                Start a new upload
+              </button>
+            </div>
+          ) : null}
+          <label>
+            Select file
+            <input type="file" name="file" disabled={!canWrite || busy} />
+          </label>
+          <label>
+            Link to active question (optional)
+            <select name="question" disabled={!canWrite || busy}>
+              <option value="">No question link</option>
+              {activeQuestions.map((question) => (
+                <option value={question.question_id} key={question.question_id}>
+                  {question.text}
+                </option>
+              ))}
+            </select>
+          </label>
+          <label>
+            Manual transcript (optional)
+            <textarea name="transcript" disabled={!canWrite || busy} />
+          </label>
+          <button className="btn-primary" disabled={!canWrite || busy}>
+            Upload note file
+          </button>
+        </form>
+      ) : (
+        <p className="subtle">Choose a project to upload a file.</p>
+      )}
 
       <h3>Recent Notes</h3>
       {loading ? <p className="subtle">Loading recent notes...</p> : null}
@@ -204,6 +202,10 @@ function NoteDetailCard({
     !isMemberOnboardingCheckpoint && (isImage || isAudio || isText || note?.raw_content)
   );
   const [externalProviderConsent, setExternalProviderConsent] = useState(false);
+  // History can change the routed note without unmounting the card.
+  useLayoutEffect(() => {
+    setExternalProviderConsent(false);
+  }, [noteId]);
 
   const project = useMemo(() => {
     if (!note) {
@@ -296,7 +298,7 @@ function NoteDetailCard({
   const [transcriptLocked, setTranscriptLocked] = useState(false);
 
   async function saveTranscript({ silent = false } = {}) {
-    if (!note || !canWrite) {
+    if (!note || !canWrite || transcriptLocked) {
       return null;
     }
     setBusy(true);
@@ -339,7 +341,7 @@ function NoteDetailCard({
   }
 
   async function handleTranscribeVoiceNote() {
-    if (!note || !canWrite || !isAudio) {
+    if (!note || !canWrite || transcriptLocked || !isAudio) {
       return;
     }
     setBusy(true);
@@ -371,7 +373,7 @@ function NoteDetailCard({
   }
 
   async function handleDraftGraphUpdate(mode = "graph_context") {
-    if (!note || !canWrite || !canDraft) {
+    if (!note || !canWrite || transcriptLocked || !canDraft) {
       return;
     }
     if (isAudio && !transcriptText.trim()) {
@@ -516,7 +518,7 @@ function NoteDetailCard({
           <button
             type="button"
             className="btn-secondary"
-            disabled={!canWrite}
+            disabled={!canWrite || transcriptLocked}
             onClick={handleTranscribeVoiceNote}
           >
             Transcribe voice
@@ -526,7 +528,7 @@ function NoteDetailCard({
           <button
             type="button"
             className="btn-secondary"
-            disabled={!canWrite}
+            disabled={!canWrite || transcriptLocked}
             onClick={() => saveTranscript()}
           >
             Save transcript
@@ -548,7 +550,7 @@ function NoteDetailCard({
           <button
             type="button"
             className="btn-primary"
-            disabled={!canWrite}
+            disabled={!canWrite || transcriptLocked}
             onClick={() => handleDraftGraphUpdate("graph_context")}
           >
             Draft graph update
@@ -558,7 +560,7 @@ function NoteDetailCard({
           <button
             type="button"
             className="btn-secondary"
-            disabled={!canWrite}
+            disabled={!canWrite || transcriptLocked}
             onClick={() => handleDraftGraphUpdate("image_only")}
           >
             Draft image-only

@@ -66,7 +66,8 @@ short, consent-gated sequence on the `lt` CLI.
    per-shell environment variables. Token storage is a separate
    consent (`--save-token`). Commit and figure capture need the web
    app's least-privilege **Read + stage evidence** token; read-only
-   tokens cannot sync captures.
+   tokens cannot sync captures. Changing the saved server clears the
+   old token and default project. Supply new ones for that server.
 5. **Project Python dependency** — once the server reports its full
    source revision, the Setup page supplies a pinned `uv add` command
    for each analysis repository. Verify that `uv run
@@ -76,12 +77,12 @@ short, consent-gated sequence on the `lt` CLI.
    integration files
    (MCP config, prompt hooks, `lt_ids.json`). The MCP files use the
    saved/env Lab Tracker URL when one exists, otherwise localhost;
-   `--install-skills` also installs the setup skill in both Claude and
+   `--install-skills` also installs both skills in the Claude and
    Codex user homes. After a package upgrade, `lt update` refreshes
-   the repo's files only; `lt update --install-skills` refreshes the
-   skill as well. To install or refresh only the setup skill (for
-   example when `lt setup status` reports it missing or stale),
-   `lt update --skills-only` works machine-wide and touches no repo or
+   the repo's files. `lt update --install-skills` refreshes the skills
+   as well. Updates skip linked skill files and folders. Uninstall
+   removes the links and leaves their sources in place.
+   `lt update --skills-only` refreshes both skills and touches no repo or
    file in the current directory (`--dry-run` previews; it cannot be
    combined with `--yes` or `--target`); a relative
    `LAB_TRACKER_SKILLS_HOME` resolves against the current directory,
@@ -95,7 +96,8 @@ short, consent-gated sequence on the `lt` CLI.
    --yes` verifies the selected project and records its exact id in
    `lt_ids.json`. Work already underway in a Lab Tracker project binds
    that project rather than a new one (see *Projects already
-   underway* below).
+   underway* below). If names repeat, choose by ID. An offline change
+   to a different ID clears the old name until you verify the new one.
 8. **Watch folders** — `lt watch add <folder> --include <glob>`
    registers a narrow results folder; broad roots such as `artifacts/`
    are usually skipped or narrowed to a run-specific subfolder. `lt
@@ -107,21 +109,39 @@ short, consent-gated sequence on the `lt` CLI.
    link code attaches its captures to that session; `lt session use
    <code>` checks the session on the server and does the same for
    every capture from the checkout into that session's project for
-   the next twelve hours.
+   the next twelve hours. Use `lt outbox sync --dry-run` to check
+   queued events without uploading or moving files. Each project watching
+   the same file gets its own note. With `lt watch run --limit 10`,
+   unchanged files do not use up the batch. All queues share ten sync
+   attempts. Each tries pending uploads before failed ones. Check `errors`
+   for files that need attention. Saved relative paths start at the checkout.
+   A watch manifest always creates a staged note. A draft requires
+   an explicit request such as `lt watch sync --request-draft`.
+   Queued agent files and notebook pages keep the project selected
+   at capture, even if the checkout changes projects before sync.
+   Agent writes use the same file exclusions as folder scans. Check
+   project, question and cluster before submitting a job. Its
+   finish can recover those choices from the submission manifest.
 9. **Figure autotrack (optional)** — `lt setup autotrack --yes` adds an
    IPython startup file so matplotlib figures a notebook or shell saves,
    or a notebook displays inline, are captured without code changes
    (`--dry-run` previews, `LAB_TRACKER_AUTOTRACK=0` disables).
    `--jupyter` instead enables a Jupyter save hook that files each
-   notebook's day of saves as one staged page (restart Jupyter),
+   notebook's day of saves as one staged page per project (restart Jupyter),
    `--scripts` adds a `.pth` file to the Python environment that runs
    it so plain scripts capture the figures they save or `plt.show()`,
    and `--r` adds the same to `~/.Rprofile` for `ggsave()` and the
    png/jpeg/tiff/bmp/pdf devices.
+   If a Jupyter config or Python startup file has other settings,
+   setup leaves it in place, even when uninstalling.
+   The R preview shows only the managed block. Uninstall restores
+   the profile's original line endings.
    All of it captures only inside a checkout bound with `lt project
    bind` (or with `LAB_TRACKER_PROJECT_ID` set) and skips the rest
    with a notice. Captures made while the server is unreachable queue
    in the checkout's watch outbox and drain with the next sync.
+   MATLAB's `labtracker.savefig` keeps its preview limit offline. Sync
+   sends a short pointer for figures above that limit.
 10. **Commit hooks** — `lt hooks install --project <project-id> --yes`
     enrolls the current repository: each commit queues durable staged
     evidence that syncs when the server is reachable. Repos are enrolled
@@ -147,6 +167,8 @@ short, consent-gated sequence on the `lt` CLI.
     writes the committed `.claude/settings.json` instead, which would
     capture the sessions of everyone who clones the repository, so it
     is a team decision rather than a setup default.
+    Previews omit unrelated settings. A shared refresh keeps only
+    the hooks the team already enabled.
     `lt doctor` and `lt setup status` explain missing or partial hooks
     and show the preview and personal installation commands. These
     are optional suggestions, never automatic installation or doctor
@@ -164,14 +186,16 @@ short, consent-gated sequence on the `lt` CLI.
     (`scripts/slurm-task-epilog.sh`) can finish without job-script
     edits; the `lab-tracker-repo-report` GitHub Action records commits
     from CI; and `lt capture file <path>` stages one saved file from any
-    language. Offer the ones that match how the person already works.
+    language. Give `--output` a separate path for the JSON result.
+    Offer the ones that match how the person already works.
 14. **Beyond this machine** — bench capture lives in the web app: a
     session's page offers its capture QR, an NFC tag writer, photo
     import, a voice debrief, and the bench kiosk, and the Devices page
     offers the kiosk, a hands-free phone shortcut, a desktop bookmarklet,
     and the person's email capture address. Slack, email, instrument
     calendars, registered-store scans, and photo barcode decoding are
-    server settings an operator turns on. `docs/capture-guide.md` in the
+    server settings an operator turns on. Each calendar occurrence can
+    suggest a session unless cancelled. `docs/capture-guide.md` in the
     Lab Tracker repository maps every capture path to its setup.
 
 ## Projects already underway
@@ -218,7 +242,7 @@ upgrades and check the MCP import in this CLI's Python environment;
 they do not verify the app's registered executable. Both compare this
 client's release with the server's (`lt doctor` only warns when the
 server cannot be reached). `lt update` is the refresh path for a repo
-(`lt update --skills-only` is the one for the setup skill alone). When
+and `lt update --skills-only` refreshes the skills. When
 the server runs a newer release, a PATCH release included
 (docs/versioning.md), `lt setup status`, `lt doctor`, `lt-mcp` notices,
 and the Daily review name the clients that should update (each is
@@ -274,4 +298,4 @@ rerunning its pinned `uv add` (step 5), which neither `lt update` nor
 If Lab Tracker is unreachable and the user does not operate a server, point
 them at whoever runs their lab's instance instead of standing one up ad hoc.
 
-<!-- lab-tracker-setup-guide version=0.3.0 sha256=61420e550cfa -->
+<!-- lab-tracker-setup-guide version=0.3.0 sha256=d638676c3aa8 -->

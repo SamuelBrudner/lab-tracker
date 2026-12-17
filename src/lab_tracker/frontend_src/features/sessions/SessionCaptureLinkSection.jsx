@@ -15,7 +15,7 @@ function captureRoute(session) {
 // link for the device you are already on. Read-only; nothing here writes.
 function SessionCaptureLinkSection({ token, session, navigate }) {
   const { data: link, error, loading } = useApiResource(
-    token && session?.session_id ? `/sessions/${session.session_id}/capture-link` : "",
+    session?.session_id ? `/sessions/${session.session_id}/capture-link` : "",
     token,
     "Capture link unavailable."
   );

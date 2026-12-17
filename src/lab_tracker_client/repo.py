@@ -35,23 +35,20 @@ from lab_tracker.repository_conventions import (
     repository_conventions_metadata,
 )
 from lab_tracker_client import outbox as _outbox
+from lab_tracker_client import run_outbox
 from lab_tracker_client.client import (
     CAPTURE_HOST_METADATA_KEYS,
     DECLARED_TARGET_SOURCE_CONFIG_DEFAULT,
     DECLARED_TARGET_SOURCE_KEY,
-    EvidenceNoteIndex,
     LabTracker,
     LTConflictError,
-    LTRecord,
     LTValidationError,
     build_evidence_metadata,
     capture_host_metadata,
     declared_target_source_for,
-    declared_targets,
     resolve_declared_question,
     validate_declared_target_source,
 )
-from lab_tracker_client.evidence_index import outbox_note_index
 from lab_tracker_client.gitinfo import (
     CommitFilter,
     commit_skip_reason,
@@ -65,6 +62,13 @@ from lab_tracker_client.gitinfo import (
     head_commit_fields,
     sanitize_remote_url,
 )
+from lab_tracker_client.run_outbox import (
+    artifact_payload,
+    json_mapping,
+    non_empty,
+    optional_str,
+    string_list,
+)
 
 CONFIG_VERSION = 1
 EVENT_VERSION = 1
@@ -74,7 +78,6 @@ REPO_EVIDENCE_PROVIDER = "git"
 REPO_EVIDENCE_ADAPTER = "lt-repo"
 REPO_CAPTURE_KIND = "repo_event"
 ALLOWED_EVENT_TYPES = {"commit", "report", "finish"}
-TERMINAL_SYNC_STATES = {"synced"}
 # Sync reason for a commit capture whose commit identity another capture
 # (another clone, or CI) already holds on the server.
 ALREADY_CAPTURED_REASON = "already_captured"
@@ -84,7 +87,12 @@ RECAPTURED_REASON = "recaptured"
 # fields (note_service._ensure_matching_capture_note).
 CAPTURE_ID_REUSE_MESSAGE = "was already used with different field(s)"
 
-JsonObject = dict[str, Any]
+# Preserve the adapter's public names for existing callers.
+JsonObject = _outbox.JsonObject
+RepoSyncResult = run_outbox.RunSyncResult
+TERMINAL_SYNC_STATES = run_outbox.TERMINAL_SYNC_STATES
+event_path = run_outbox.event_path
+utc_now = run_outbox.utc_now
 
 
 @dataclass
@@ -125,37 +133,6 @@ class RepoConfig:
         return (root / configured).resolve()
 
 
-@dataclass(frozen=True)
-class RepoSyncResult:
-    """Result for one outbox event processed by sync."""
-
-    action: str
-    path: str
-    run_id: str
-    event_type: str
-    note_id: str | None = None
-    change_set_id: str | None = None
-    reason: str = ""
-    error: str = ""
-
-    def to_dict(self) -> JsonObject:
-        payload: JsonObject = {
-            "action": self.action,
-            "path": self.path,
-            "run_id": self.run_id,
-            "event_type": self.event_type,
-        }
-        if self.note_id:
-            payload["note_id"] = self.note_id
-        if self.change_set_id:
-            payload["change_set_id"] = self.change_set_id
-        if self.reason:
-            payload["reason"] = self.reason
-        if self.error:
-            payload["error"] = self.error
-        return payload
-
-
 def default_config_path(start: str | Path | None = None) -> Path:
     return Path(start or Path.cwd()).expanduser().resolve() / DEFAULT_CONFIG_RELATIVE_PATH
 
@@ -186,13 +163,13 @@ def init_config(
     if path.exists() and not force:
         raise LTValidationError(f"Repo config already exists: {path}")
     config = RepoConfig(
-        project_id=_non_empty(project_id, "project_id"),
-        outbox=_non_empty(outbox, "outbox"),
+        project_id=non_empty(project_id, "project_id"),
+        outbox=non_empty(outbox, "outbox"),
         default_question_id=default_question_id,
         config_path=path,
     )
     path.parent.mkdir(parents=True, exist_ok=True)
-    _write_json_atomic(path, config.to_dict())
+    _outbox.write_json_atomic(path, config.to_dict())
     config.outbox_path().mkdir(parents=True, exist_ok=True)
     return config
 
@@ -218,9 +195,9 @@ def load_config(
         raise LTValidationError(f"commit_filter in {path} must be a JSON object.")
     config = RepoConfig(
         version=int(payload.get("version") or CONFIG_VERSION),
-        project_id=_non_empty(str(payload.get("project_id") or ""), "project_id"),
-        outbox=_non_empty(str(payload.get("outbox") or DEFAULT_OUTBOX), "outbox"),
-        default_question_id=_optional_str(payload.get("default_question_id")),
+        project_id=non_empty(str(payload.get("project_id") or ""), "project_id"),
+        outbox=non_empty(str(payload.get("outbox") or DEFAULT_OUTBOX), "outbox"),
+        default_question_id=optional_str(payload.get("default_question_id")),
         commit_filter=CommitFilter.from_mapping(raw_filter or {}),
         config_path=path,
     )
@@ -282,7 +259,8 @@ def make_event(
 ) -> JsonObject:
     resolved_event_type = _event_type(event_type)
     resolved_cwd = str(Path(cwd or Path.cwd()).expanduser().resolve())
-    resolved_source = {**git_context(resolved_cwd), **dict(source or {})}
+    git = git_context(resolved_cwd)
+    resolved_source = {**git, **dict(source or {})}
     if resolved_source.get("repo_remote_url"):
         # Caller-supplied sources are sanitised too: no remote credential may
         # reach the outbox event, the rendered note or its metadata.
@@ -319,15 +297,13 @@ def make_event(
             evidence_body = ""
         else:
             resolved_source.update(evidence_facts)
-    resolved_run_id = _non_empty(
+    resolved_run_id = non_empty(
         run_id or os.getenv("LAB_TRACKER_REPO_RUN_ID") or commit or new_run_id()
     )
-    resolved_event_id = event_id or _default_event_id(
-        resolved_event_type, resolved_source, commit
-    )
-    resolved_project_id = _non_empty(project_id or config.project_id, "project_id")
+    resolved_event_id = event_id or _default_event_id(resolved_event_type, resolved_source, commit)
+    resolved_project_id = non_empty(project_id or config.project_id, "project_id")
     resolved_question_id, question_id_source = resolve_declared_question(
-        _optional_str(question_id), _optional_str(config.default_question_id)
+        optional_str(question_id), optional_str(config.default_question_id)
     )
     resolved_dataset_ids = [str(item) for item in dataset_ids or [] if str(item).strip()]
     resolved_tags = [str(item) for item in tags or [] if str(item).strip()]
@@ -351,9 +327,9 @@ def make_event(
         "dataset_ids": resolved_dataset_ids,
         "tags": resolved_tags,
         "cwd": resolved_cwd,
-        "source": _json_mapping(resolved_source),
-        "environment": environment_fingerprint(resolved_cwd),
-        "artifacts": [_artifact_payload(item) for item in artifacts or []],
+        "source": json_mapping(resolved_source),
+        "environment": environment_fingerprint(git.get("git_repository_path") or resolved_cwd),
+        "artifacts": [artifact_payload(item) for item in artifacts or []],
         "summary": resolved_summary,
         "capture_id": resolved_run_id,
         "capture_kind": REPO_CAPTURE_KIND,
@@ -372,7 +348,7 @@ def make_event(
             "body": evidence_body,
             "summary_is_explicit": resolved_summary_is_explicit,
         },
-        "host": _json_mapping(capture_host_metadata()),
+        "host": json_mapping(capture_host_metadata()),
         "sync": {"status": "pending", "attempts": 0},
     }
     return validate_event(payload)
@@ -433,45 +409,49 @@ def capture_commit(
     if not path.exists():
         write_event(event, outbox)
         return event, path, "captured"
-    existing = read_event(path)
-    # Merge argument-wise so neither direction drops data: explicit flags win,
-    # unspecified fields keep the existing event's values (a bare hook re-fire
-    # must not revert an earlier annotation to defaults), and the git source
-    # state is always refreshed.
-    merged = make_event(
-        config,
-        event_type=event_type,
-        run_id=run_id or str(existing["run_id"]),
-        event_id=str(existing["event_id"]),
-        observed_at=str(existing["observed_at"]),
-        project_id=project_id or str(existing["project_id"]),
-        question_id=question_id or existing.get("question_id"),
-        dataset_ids=dataset_ids or existing.get("dataset_ids"),
-        tags=tags or existing.get("tags"),
-        cwd=cwd,
-        artifacts=artifacts or existing.get("artifacts"),
-        summary=summary or _optional_str(existing.get("summary")),
-        summary_is_explicit=(
-            summary is not None or bool(existing.get("payload", {}).get("summary_is_explicit"))
-        ),
-    )
-    if question_id is None and merged["question_id"] == existing.get("question_id"):
-        # The merge re-passes the existing question id as if the caller chose
-        # it, which would relabel a config default as explicit on every bare
-        # hook re-fire; keep the provenance the event already recorded.
-        merged["question_id_source"] = existing.get("question_id_source")
-    if _capture_content(existing) == _capture_content(merged):
-        return existing, path, "unchanged"
-    merged["observed_at"] = utc_now()
-    if str(existing.get("sync", {}).get("status") or "") in TERMINAL_SYNC_STATES:
-        # The synced note reflects the old content; a new event (fresh id) keeps
-        # the annotation instead of desyncing the existing record.
-        merged["event_id"] = uuid.uuid4().hex
-        path = write_event(merged, outbox)
-        return merged, path, "recaptured"
-    merged = validate_event({**merged, "sync": existing.get("sync") or merged["sync"]})
-    _write_json_atomic(path, merged)
-    return merged, path, "updated"
+    # A sync owns the lock from reading the event through recording its result.
+    # Never wait for the network in a hook. If the drainer is active, save
+    # changed annotations separately so its write cannot erase them.
+    with _outbox.outbox_lock(outbox) as can_update:
+        existing = read_event(path)
+        # Merge argument-wise so neither direction drops data: explicit flags win,
+        # unspecified fields keep the existing event's values (a bare hook re-fire
+        # must not revert an earlier annotation to defaults), and the git source
+        # state is always refreshed.
+        merged = make_event(
+            config,
+            event_type=event_type,
+            run_id=run_id or str(existing["run_id"]),
+            event_id=str(existing["event_id"]),
+            observed_at=str(existing["observed_at"]),
+            project_id=project_id or str(existing["project_id"]),
+            question_id=question_id or existing.get("question_id"),
+            dataset_ids=dataset_ids or existing.get("dataset_ids"),
+            tags=tags or existing.get("tags"),
+            cwd=cwd,
+            artifacts=artifacts or existing.get("artifacts"),
+            summary=summary or optional_str(existing.get("summary")),
+            summary_is_explicit=(
+                summary is not None or bool(existing.get("payload", {}).get("summary_is_explicit"))
+            ),
+        )
+        if question_id is None and merged["question_id"] == existing.get("question_id"):
+            # The merge re-passes the existing question id as if the caller chose
+            # it, which would relabel a config default as explicit on every bare
+            # hook re-fire; keep the provenance the event already recorded.
+            merged["question_id_source"] = existing.get("question_id_source")
+        if _capture_content(existing) == _capture_content(merged):
+            return existing, path, "unchanged"
+        merged["observed_at"] = utc_now()
+        if not can_update or existing["sync"]["status"] in TERMINAL_SYNC_STATES:
+            # A synced or in-flight note reflects the old content; a new event (fresh id) keeps
+            # the annotation instead of desyncing the existing record.
+            merged["event_id"] = uuid.uuid4().hex
+            path = write_event(merged, outbox)
+            return merged, path, "recaptured"
+        merged = validate_event({**merged, "sync": existing.get("sync") or merged["sync"]})
+        _outbox.write_json_atomic(path, merged)
+        return merged, path, "updated"
 
 
 def _skip_record(config: RepoConfig, cwd: str | Path | None) -> JsonObject | None:
@@ -516,22 +496,14 @@ def _capture_content(event: Mapping[str, Any]) -> str:
 
     payload = validate_event(dict(event))
     content = {key: payload[key] for key in _CAPTURE_CONTENT_KEYS}
-    content["source"] = {
-        key: payload["source"].get(key) for key in _CAPTURE_SOURCE_KEYS
-    }
+    content["source"] = {key: payload["source"].get(key) for key in _CAPTURE_SOURCE_KEYS}
     content["environment"] = payload["environment"]
     content["payload_body"] = payload["payload"].get("body")
     return json.dumps(content, sort_keys=True)
 
 
 def write_event(event: Mapping[str, Any], outbox: str | Path) -> Path:
-    payload = validate_event(dict(event))
-    path = event_path(payload, outbox)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    if path.exists():
-        return path
-    _write_json_atomic(path, payload)
-    return path
+    return run_outbox.write_event(validate_event(dict(event)), outbox)
 
 
 def read_event(path: str | Path) -> JsonObject:
@@ -553,43 +525,25 @@ def validate_event(payload: Mapping[str, Any]) -> JsonObject:
             f"Unsupported repo event version {version}; expected {EVENT_VERSION}."
         )
     event["version"] = version
-    event["run_id"] = _non_empty(str(event.get("run_id") or ""), "run_id")
-    event["event_id"] = _non_empty(str(event.get("event_id") or ""), "event_id")
+    event["run_id"] = non_empty(str(event.get("run_id") or ""), "run_id")
+    event["event_id"] = non_empty(str(event.get("event_id") or ""), "event_id")
     event["event_type"] = _event_type(str(event.get("event_type") or ""))
-    event["observed_at"] = _non_empty(str(event.get("observed_at") or ""), "observed_at")
-    event["project_id"] = _non_empty(str(event.get("project_id") or ""), "project_id")
-    event["question_id"] = _optional_str(event.get("question_id"))
+    event["observed_at"] = non_empty(str(event.get("observed_at") or ""), "observed_at")
+    event["project_id"] = non_empty(str(event.get("project_id") or ""), "project_id")
+    event["question_id"] = optional_str(event.get("question_id"))
     # Legacy events recorded no source: None means "not recorded", not a guess.
-    event["question_id_source"] = validate_declared_target_source(
-        event.get("question_id_source")
-    )
-    event["dataset_ids"] = _string_list(event.get("dataset_ids"))
-    event["tags"] = _string_list(event.get("tags"))
+    event["question_id_source"] = validate_declared_target_source(event.get("question_id_source"))
+    event["dataset_ids"] = string_list(event.get("dataset_ids"))
+    event["tags"] = string_list(event.get("tags"))
     event["cwd"] = str(event.get("cwd") or "")
-    event["source"] = _json_mapping(event.get("source") or {})
-    event["environment"] = _json_mapping(event.get("environment") or {})
-    event["artifacts"] = [_artifact_payload(item) for item in event.get("artifacts") or []]
+    event["source"] = json_mapping(event.get("source") or {})
+    event["environment"] = json_mapping(event.get("environment") or {})
+    event["artifacts"] = [artifact_payload(item) for item in event.get("artifacts") or []]
     event["summary"] = str(event.get("summary") or "")
-    event["payload"] = _json_mapping(event.get("payload") or {})
-    event["host"] = _json_mapping(event.get("host") or {})
-    sync = event.get("sync") if isinstance(event.get("sync"), Mapping) else {}
-    event["sync"] = {
-        "status": str(sync.get("status") or "pending"),
-        "attempts": int(sync.get("attempts") or 0),
-        **{
-            str(key): value
-            for key, value in sync.items()
-            if key not in {"status", "attempts"} and value is not None
-        },
-    }
+    event["payload"] = json_mapping(event.get("payload") or {})
+    event["host"] = json_mapping(event.get("host") or {})
+    event["sync"] = run_outbox.sync_state(event.get("sync"))
     return event
-
-
-def event_path(event: Mapping[str, Any], outbox: str | Path) -> Path:
-    run_id = _safe_path_part(str(event["run_id"]))
-    event_type = _safe_path_part(str(event["event_type"]))
-    event_id = _safe_path_part(str(event["event_id"]))
-    return Path(outbox).expanduser().resolve() / f"{run_id}.{event_type}.{event_id}.json"
 
 
 def list_event_files(outbox: str | Path) -> list[Path]:
@@ -597,45 +551,7 @@ def list_event_files(outbox: str | Path) -> list[Path]:
 
 
 def outbox_status(outbox: str | Path) -> JsonObject:
-    events: list[JsonObject] = []
-    counts: dict[str, int] = {}
-    unreadable = 0
-    for path in list_event_files(outbox):
-        try:
-            event = read_event(path)
-        except Exception as exc:  # noqa: BLE001 - surface, don't abort status.
-            unreadable += 1
-            events.append(
-                {"path": str(path), "sync_status": "unreadable", "last_error": str(exc)}
-            )
-            continue
-        status = str(event.get("sync", {}).get("status") or "pending")
-        counts[status] = counts.get(status, 0) + 1
-        events.append(
-            {
-                "path": str(path),
-                "run_id": event["run_id"],
-                "event_type": event["event_type"],
-                "event_id": event["event_id"],
-                "project_id": event["project_id"],
-                "sync_status": status,
-                "note_id": event.get("sync", {}).get("note_id"),
-                "change_set_id": event.get("sync", {}).get("change_set_id"),
-                "sync_reason": event.get("sync", {}).get("reason"),
-                "last_error": event.get("sync", {}).get("last_error"),
-            }
-        )
-    return {
-        "outbox": str(Path(outbox).expanduser().resolve()),
-        "total": len(events),
-        "pending": counts.get("pending", 0),
-        "failed": counts.get("failed", 0),
-        "synced": counts.get("synced", 0),
-        "quarantined": _outbox.count_quarantined(outbox),
-        "unreadable": unreadable,
-        "skipped_commits": _outbox.count_skipped_commits(outbox),
-        "events": events,
-    }
+    return run_outbox.outbox_status(outbox, read_event, include_reason=True)
 
 
 def sync_outbox(
@@ -665,58 +581,13 @@ def sync_outbox_path(
 ) -> JsonObject:
     """Drain the repo outbox at ``outbox`` (no config needed; see ``lt outbox``)."""
 
-    outbox = Path(outbox).expanduser()
-    note_indexes: dict[str, EvidenceNoteIndex] = {}
-
-    def _is_actionable(event: JsonObject) -> bool:
-        sync = event.get("sync", {})
-        already_synced = str(sync.get("status") or "") in TERMINAL_SYNC_STATES
-        needs_draft = request_draft and sync.get("note_id") and not sync.get("change_set_id")
-        return (not already_synced) or bool(needs_draft)
-
-    def _process(path: Path, event: JsonObject) -> JsonObject:
-        return _sync_event(
-            client,
-            path=path,
-            event=event,
-            note_indexes=note_indexes,
-            dry_run=dry_run,
-            request_draft=request_draft,
-        ).to_dict()
-
-    def _skipped(path: Path, event: JsonObject) -> JsonObject:
-        sync = event.get("sync", {})
-        return RepoSyncResult(
-            action="skipped",
-            path=str(path),
-            run_id=str(event["run_id"]),
-            event_type=str(event["event_type"]),
-            note_id=_optional_str(sync.get("note_id")),
-            change_set_id=_optional_str(sync.get("change_set_id")),
-            reason="already_synced",
-        ).to_dict()
-
-    def _failed(path: Path, event: JsonObject, exc: Exception) -> JsonObject:
-        event = _record_sync_failure(path, event, str(exc), dry_run=dry_run)
-        return RepoSyncResult(
-            action="failed",
-            path=str(path),
-            run_id=str(event["run_id"]),
-            event_type=str(event["event_type"]),
-            error=str(exc),
-        ).to_dict()
-
-    return _outbox.drain_outbox(
-        outbox=outbox,
+    sync = run_outbox.RunSync(client, dry_run=dry_run, request_draft=request_draft)
+    return sync.drain(
+        outbox,
         command="repo-sync",
-        dry_run=dry_run,
-        request_draft=request_draft,
-        limit=limit,
         read_event=read_event,
-        is_actionable=_is_actionable,
-        process=_process,
-        on_skipped=_skipped,
-        on_failure=_failed,
+        limit=limit,
+        process=lambda path, event: _sync_event(sync, path, event),
     )
 
 
@@ -821,9 +692,7 @@ def plan_post_commit_hook(
 
     hook_path = _hook_path(repo_root)
     resolved_lt = _hook_command_path(lt_command)
-    block = hook_managed_block(
-        resolved_lt, str(config_path).replace("\\", "/"), base_url=base_url
-    )
+    block = hook_managed_block(resolved_lt, str(config_path).replace("\\", "/"), base_url=base_url)
     existing = ""
     if hook_path.exists():
         try:
@@ -851,9 +720,7 @@ def write_hook_plan(plan: HookPlan) -> None:
     """Write the planned hook text (LF only) and make it executable."""
 
     plan.hook_path.parent.mkdir(parents=True, exist_ok=True)
-    plan.hook_path.write_text(
-        plan.updated.replace("\r\n", "\n"), encoding="utf-8", newline="\n"
-    )
+    plan.hook_path.write_text(plan.updated.replace("\r\n", "\n"), encoding="utf-8", newline="\n")
     plan.hook_path.chmod(plan.hook_path.stat().st_mode | 0o755)
 
 
@@ -889,45 +756,16 @@ def merge_hook_text(
     """
 
     # hooks.py imports this module at top level, so import lazily here.
-    from lab_tracker_client.hooks import HOOK_BLOCK_BEGIN, HOOK_BLOCK_END
+    from lab_tracker_client.hooks import HOOK_BLOCK_BEGIN, managed_hook_blocks
 
-    has_begin = HOOK_BEGIN_MARKER in existing
-    has_end = HOOK_END_MARKER in existing
-    if has_begin and has_end:
-        pattern = re.compile(
-            re.escape(HOOK_BEGIN_MARKER) + r".*?" + re.escape(HOOK_END_MARKER),
-            re.DOTALL,
-        )
-        if not pattern.search(existing):
-            raise LTValidationError(
-                f"Lab Tracker markers in {hook_path} are out of order "
-                "(END before BEGIN?). Repair the hook manually, then re-run."
-            )
-        return pattern.sub(lambda _match: block, existing), HOOK_ACTION_UPDATED
-    if has_begin or has_end:
-        raise LTValidationError(
-            f"Post-commit hook has an unmatched Lab Tracker marker: {hook_path}. "
-            "Repair the hook manually, then re-run."
-        )
-    legacy_begin = HOOK_BLOCK_BEGIN in existing
-    legacy_end = HOOK_BLOCK_END in existing
-    if legacy_begin != legacy_end:
-        raise LTValidationError(
-            f"Post-commit hook has an unmatched legacy Lab Tracker marker: {hook_path}. "
-            "Repair the hook manually, then re-run."
-        )
-    if legacy_begin:
+    blocks = managed_hook_blocks(existing, hook_path)
+    if HOOK_BEGIN_MARKER in blocks:
+        span = blocks[HOOK_BEGIN_MARKER]
+        return existing[: span.start] + block + existing[span.stop :], HOOK_ACTION_UPDATED
+    if HOOK_BLOCK_BEGIN in blocks:
         if migrate_legacy:
-            legacy_pattern = re.compile(
-                re.escape(HOOK_BLOCK_BEGIN) + r".*?" + re.escape(HOOK_BLOCK_END),
-                re.DOTALL,
-            )
-            if not legacy_pattern.search(existing):
-                raise LTValidationError(
-                    f"Legacy Lab Tracker markers in {hook_path} are out of order "
-                    "(END before BEGIN?). Repair the hook manually, then re-run."
-                )
-            return legacy_pattern.sub(lambda _match: block, existing), HOOK_ACTION_MIGRATED
+            span = blocks[HOOK_BLOCK_BEGIN]
+            return existing[: span.start] + block + existing[span.stop :], HOOK_ACTION_MIGRATED
         if not force:
             # Both Lab Tracker capture hooks in one repo record two staged
             # notes per commit (lt-81s6.17). One adapter per repo unless forced.
@@ -982,9 +820,7 @@ def _hook_command_path(lt_command: str | None) -> str:
     if not resolved:
         # Git GUIs and IDEs often run hooks with a PATH that lacks the user's
         # venv; the interpreter's sibling is the lt that shipped this module.
-        sibling = Path(sys.executable).parent / (
-            "lt.exe" if sys.platform == "win32" else "lt"
-        )
+        sibling = Path(sys.executable).parent / ("lt.exe" if sys.platform == "win32" else "lt")
         if not sibling.exists():
             raise LTValidationError(
                 "Could not locate the lt executable for the hook body (not on "
@@ -1053,7 +889,7 @@ def hook_managed_block(lt_command: str, config_path: str, *, base_url: str | Non
         'LAB_TRACKER_REPO_HOOK_ENABLED="${LAB_TRACKER_REPO_HOOK_ENABLED:-1}"',
         'if [ "$LAB_TRACKER_REPO_HOOK_ENABLED" != "0" ]; then',
         '  LT="$LAB_TRACKER_LT"',
-        f"  [ -n \"$LT\" ] || LT={lt_quoted}",
+        f'  [ -n "$LT" ] || LT={lt_quoted}',
         '  if [ -z "$LAB_TRACKER_REPO_CONFIG" ]; then',
         f"    LAB_TRACKER_REPO_CONFIG={config_quoted}",
         "    export LAB_TRACKER_REPO_CONFIG",
@@ -1139,9 +975,7 @@ def environment_fingerprint(
         return {}
     python_version = platform.python_version()
     hasher.update(f"python:{python_version}\n".encode())
-    resolved_container = _optional_str(
-        container_ref or os.getenv(LAB_TRACKER_CONTAINER_REF_ENV)
-    )
+    resolved_container = optional_str(container_ref or os.getenv(LAB_TRACKER_CONTAINER_REF_ENV))
     if resolved_container:
         hasher.update(f"container:{resolved_container}\n".encode())
     fingerprint: JsonObject = {
@@ -1175,8 +1009,11 @@ def git_context(cwd: str | Path | None = None) -> JsonObject:
             value = sanitize_remote_url(value)
         if value:
             context[key] = value
+    toplevel = _git_output(root, "rev-parse", "--show-toplevel")
+    if toplevel:
+        context["git_repository_path"] = toplevel
     if commit:
-        toplevel = _git_output(root, "rev-parse", "--show-toplevel") or str(root)
+        toplevel = toplevel or str(root)
         remote = normalize_remote(str(context.get("repo_remote_url") or ""))
         try:
             snapshot = capture_repository_conventions(
@@ -1191,114 +1028,22 @@ def git_context(cwd: str | Path | None = None) -> JsonObject:
     return context
 
 
-def utc_now() -> str:
-    return datetime.now(timezone.utc).isoformat()
+def _sync_event(sync: run_outbox.RunSync, path: Path, event: JsonObject) -> RepoSyncResult:
+    def handle_conflict(exc: LTConflictError) -> RepoSyncResult:
+        if not _is_commit_identity_conflict(event, exc):
+            raise exc
+        if _annotations(validate_event(dict(event))):
+            return _recapture_annotation(sync, path, event)
+        return _settle_captured_elsewhere(path, event)
 
-
-def _sync_event(
-    client: LabTracker,
-    *,
-    path: Path,
-    event: JsonObject,
-    note_indexes: dict[str, EvidenceNoteIndex],
-    dry_run: bool,
-    request_draft: bool,
-) -> RepoSyncResult:
-    evidence = render_event_note(event)
-    evidence_bytes = evidence.encode("utf-8")
-    content_hash = hashlib.sha256(evidence_bytes).hexdigest()
-    source_external_id = event_source_external_id(event)
-    metadata = event_metadata(
+    return sync.sync_note(
+        path,
         event,
-        source_uri=path.as_uri(),
-        source_external_id=source_external_id,
-        content_hash=content_hash,
-    )
-    note_id = _optional_str(event.get("sync", {}).get("note_id"))
-    note: LTRecord | None = None
-    project_id = str(event["project_id"])
-    action = "synced"
-    reason = ""
-    if not note_id:
-        index = outbox_note_index(
-            client,
-            note_indexes,
-            project_id=project_id,
-            outbox=path.parent,
-            dry_run=dry_run,
-        )
-        evidence_key = (
-            str(metadata["evidence_source_provider"]),
-            str(metadata["evidence_source_external_id"]),
-            str(metadata["evidence_content_hash"]),
-        )
-        note = index.get(evidence_key)
-        if dry_run:
-            return RepoSyncResult(
-                action="skipped",
-                path=str(path),
-                run_id=str(event["run_id"]),
-                event_type=str(event["event_type"]),
-                reason="dry_run",
-            )
-        if note is None:
-            try:
-                note = client._upload_note_file_payload(
-                    project_id=project_id,
-                    path=path.with_suffix(".md"),
-                    payload=evidence_bytes,
-                    metadata=metadata,
-                    status="staged",
-                    content_type="text/markdown",
-                    client_capture_id=event_client_capture_id(event),
-                    targets=declared_targets(
-                        question_id=_optional_str(event.get("question_id")),
-                        dataset_ids=event["dataset_ids"],
-                    ),
-                )
-            except LTConflictError as exc:
-                if not _is_commit_identity_conflict(event, exc):
-                    raise
-                if _annotations(validate_event(dict(event))):
-                    return _recapture_annotation(
-                        client,
-                        path,
-                        event,
-                        note_indexes=note_indexes,
-                        request_draft=request_draft,
-                    )
-                return _settle_captured_elsewhere(path, event)
-            index[evidence_key] = note
-            action = "imported"
-        else:
-            action = "skipped"
-            reason = "duplicate"
-        note_id = str(note.id)
-    change_set_id = _optional_str(event.get("sync", {}).get("change_set_id"))
-    draft_error = ""
-    if request_draft and note_id and not change_set_id and not dry_run:
-        try:
-            draft = client.create_analysis_graph_draft(note_id)
-            change_set_id = str(draft.id)
-        except Exception as exc:  # noqa: BLE001 - evidence synced; draft can retry later.
-            draft_error = str(exc)
-    if not dry_run:
-        _record_sync_success(
-            path,
-            event,
-            note_id=note_id,
-            change_set_id=change_set_id,
-            draft_error=draft_error,
-        )
-    return RepoSyncResult(
-        action=action,
-        path=str(path),
-        run_id=str(event["run_id"]),
-        event_type=str(event["event_type"]),
-        note_id=note_id,
-        change_set_id=change_set_id,
-        reason=reason,
-        error=draft_error,
+        evidence=render_event_note(event),
+        source_external_id=event_source_external_id(event),
+        capture_id=event_client_capture_id(event),
+        metadata_builder=event_metadata,
+        on_conflict=handle_conflict,
     )
 
 
@@ -1306,6 +1051,12 @@ def render_event_note(event: Mapping[str, Any]) -> str:
     payload = validate_event(dict(event))
     evidence_body = str(payload["payload"].get("body") or "").strip()
     if evidence_body:
+        # The evidence index compares the rendered bytes. Include explicit
+        # annotations even when the user didn't change the summary.
+        if any(name != "summary" for name in _annotations(payload)):
+            lines = [evidence_body]
+            run_outbox.append_context(lines, payload)
+            return "\n".join(lines)
         return evidence_body
     source = payload["source"]
     commit = str(source.get("git_commit") or "")
@@ -1336,22 +1087,7 @@ def render_event_note(event: Mapping[str, Any]) -> str:
     lines.append(f"- Dirty working tree: {dirty_label(source)}")
     if payload["cwd"]:
         lines.append(f"- Working directory: `{payload['cwd']}`")
-    lines.extend(["", "## Research Context", f"- Project: `{payload['project_id']}`"])
-    if payload.get("question_id"):
-        lines.append(f"- Candidate question: `{payload['question_id']}`")
-    if payload["dataset_ids"]:
-        dataset_ids = ", ".join(f"`{item}`" for item in payload["dataset_ids"])
-        lines.append(f"- Candidate datasets: {dataset_ids}")
-    if payload["tags"]:
-        lines.append(f"- Tags: {', '.join(payload['tags'])}")
-    if payload["artifacts"]:
-        lines.extend(["", "## Artifact Pointers"])
-        for artifact in payload["artifacts"]:
-            label = artifact.get("title") or artifact.get("uri") or "artifact"
-            lines.append(f"- {label}")
-            for key in ("kind", "uri", "summary", "content_hash", "size_bytes"):
-                if artifact.get(key) is not None:
-                    lines.append(f"  - {key}: {artifact[key]}")
+    run_outbox.append_context(lines, payload)
     lines.extend(
         [
             "",
@@ -1421,7 +1157,7 @@ def event_metadata(
     ):
         if source.get(key):
             metadata[key] = str(source[key])
-    host = payload.get("host") if isinstance(payload.get("host"), Mapping) else {}
+    host = payload["host"]
     for key in CAPTURE_HOST_METADATA_KEYS:
         if host.get(key):
             metadata[key] = str(host[key])
@@ -1467,8 +1203,8 @@ def event_client_capture_id(event: Mapping[str, Any]) -> str:
     payload = validate_event(dict(event))
     identity = event_source_external_id(payload)
     if _is_commit_capture(payload):
-        return _client_capture_id(identity)
-    return _client_capture_id(f"{identity}:{payload['event_type']}:{payload['event_id']}")
+        return run_outbox.client_capture_id(identity)
+    return run_outbox.client_capture_id(f"{identity}:{payload['event_type']}:{payload['event_id']}")
 
 
 def _is_commit_capture(event: Mapping[str, Any]) -> bool:
@@ -1505,17 +1241,14 @@ def _has_explicit_summary(event: Mapping[str, Any]) -> bool:
     explicit = event["payload"].get("summary_is_explicit")
     if explicit is None:
         # Recorded before the flag existed: any summary but the default counts.
-        return event["summary"] != _default_summary(event["event_type"], event["source"])
+        return str(event["summary"]) != _default_summary(event["event_type"], event["source"])
     return bool(explicit)
 
 
 def _recapture_annotation(
-    client: LabTracker,
+    sync: run_outbox.RunSync,
     path: Path,
     event: JsonObject,
-    *,
-    note_indexes: dict[str, EvidenceNoteIndex],
-    request_draft: bool,
 ) -> RepoSyncResult:
     """Keep an annotated commit capture that another capture beat to its commit.
 
@@ -1533,16 +1266,9 @@ def _recapture_annotation(
     _settle_captured_elsewhere(path, event)
     recaptured = read_event(recaptured_path)
     try:
-        result = _sync_event(
-            client,
-            path=recaptured_path,
-            event=recaptured,
-            note_indexes=note_indexes,
-            dry_run=False,
-            request_draft=request_draft,
-        )
+        result = _sync_event(sync, recaptured_path, recaptured)
     except Exception as exc:  # noqa: BLE001 - fail the recapture, never the settled event.
-        _record_sync_failure(recaptured_path, recaptured, str(exc), dry_run=False)
+        run_outbox.record_failure(recaptured_path, recaptured, str(exc))
         return RepoSyncResult(
             action="failed",
             path=str(recaptured_path),
@@ -1555,7 +1281,7 @@ def _recapture_annotation(
 
 
 def _settle_captured_elsewhere(path: Path, event: JsonObject) -> RepoSyncResult:
-    _record_sync_success(
+    run_outbox.record_success(
         path,
         event,
         note_id=None,
@@ -1588,56 +1314,6 @@ def normalize_remote(remote: str) -> str:
     if cleaned.endswith(".git"):
         cleaned = cleaned[: -len(".git")]
     return cleaned.strip("/").lower()
-
-
-def _record_sync_success(
-    path: Path,
-    event: JsonObject,
-    *,
-    note_id: str | None,
-    change_set_id: str | None,
-    draft_error: str,
-    reason: str = "",
-) -> None:
-    sync = dict(event.get("sync") or {})
-    sync.update(
-        {
-            "status": "synced",
-            "note_id": note_id,
-            "synced_at": utc_now(),
-            "last_error": draft_error or None,
-            "reason": reason or None,
-        }
-    )
-    if change_set_id:
-        sync["change_set_id"] = change_set_id
-    if draft_error:
-        sync["last_draft_error"] = draft_error
-    else:
-        sync.pop("last_draft_error", None)
-    event["sync"] = {key: value for key, value in sync.items() if value is not None}
-    _write_json_atomic(path, event)
-
-
-def _record_sync_failure(path: Path, event: JsonObject, error: str, *, dry_run: bool) -> JsonObject:
-    if dry_run:
-        return event
-    sync = dict(event.get("sync") or {})
-    sync.update(
-        {
-            "status": "failed",
-            "attempts": int(sync.get("attempts") or 0) + 1,
-            "last_error": error,
-            "last_attempted_at": utc_now(),
-        }
-    )
-    event["sync"] = sync
-    _write_json_atomic(path, event)
-    return event
-
-
-def _write_json_atomic(path: Path, payload: Mapping[str, Any]) -> None:
-    _outbox.write_json_atomic(path, payload)
 
 
 def _git_output(root: Path, *args: str) -> str:
@@ -1709,85 +1385,15 @@ def artifact_from_path(
         "uri": observation.source_uri,
         "kind": "file",
         "title": observation.relative_path,
-        "summary": _optional_str(summary) or "",
+        "summary": optional_str(summary) or "",
         "content_hash": f"sha256:{observation.content_hash}",
         "size_bytes": observation.size_bytes,
     }
 
 
-def _artifact_payload(value: Mapping[str, Any]) -> JsonObject:
-    if not isinstance(value, Mapping):
-        raise LTValidationError("artifact entries must be JSON objects.")
-    uri = _optional_str(value.get("uri"))
-    title = _optional_str(value.get("title"))
-    return {
-        "uri": uri or "",
-        "kind": _optional_str(value.get("kind")) or "file",
-        "title": title or (Path(uri).name if uri else "artifact"),
-        "summary": _optional_str(value.get("summary")) or "",
-        **{
-            key: value[key]
-            for key in ("content_hash", "size_bytes")
-            if value.get(key) is not None
-        },
-    }
-
-
-def _client_capture_id(value: str) -> str:
-    if len(value) <= 120:
-        return value
-    suffix = hashlib.sha256(value.encode("utf-8")).hexdigest()[:12]
-    return f"{value[:104]}:{suffix}"
-
-
 def _event_type(value: str) -> str:
-    cleaned = _non_empty(value, "event_type").lower()
+    cleaned = non_empty(value, "event_type").lower()
     if cleaned not in ALLOWED_EVENT_TYPES:
         allowed = ", ".join(sorted(ALLOWED_EVENT_TYPES))
         raise LTValidationError(f"event_type must be one of {allowed}.")
     return cleaned
-
-
-def _string_list(value: Any) -> list[str]:
-    if value is None:
-        return []
-    if isinstance(value, str):
-        return [value] if value else []
-    if not isinstance(value, Sequence):
-        raise LTValidationError("Expected a list of strings.")
-    return [str(item) for item in value if str(item).strip()]
-
-
-def _json_mapping(value: Any) -> JsonObject:
-    if not isinstance(value, Mapping):
-        raise LTValidationError("Expected a JSON object.")
-    return {str(key): _json_value(item) for key, item in value.items() if item is not None}
-
-
-def _json_value(value: Any) -> Any:
-    if isinstance(value, (str, int, float, bool)) or value is None:
-        return value
-    if isinstance(value, Mapping):
-        return _json_mapping(value)
-    if isinstance(value, Sequence) and not isinstance(value, (str, bytes, bytearray)):
-        return [_json_value(item) for item in value]
-    return str(value)
-
-
-def _optional_str(value: Any) -> str | None:
-    if value is None:
-        return None
-    cleaned = str(value).strip()
-    return cleaned or None
-
-
-def _non_empty(value: str, field_name: str = "value") -> str:
-    cleaned = str(value).strip()
-    if not cleaned:
-        raise LTValidationError(f"{field_name} must not be empty.")
-    return cleaned
-
-
-def _safe_path_part(value: str) -> str:
-    cleaned = re.sub(r"[^A-Za-z0-9_.-]+", "-", value.strip())
-    return cleaned.strip(".-") or "event"

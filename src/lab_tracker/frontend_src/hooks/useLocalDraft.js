@@ -1,5 +1,7 @@
 import * as React from "react";
 
+import { newCaptureId } from "../shared/capture-upload.js";
+
 const { useCallback, useEffect, useRef, useState } = React;
 
 const DRAFT_KEY_PREFIX = "lab-tracker:draft:";
@@ -29,21 +31,22 @@ function readDraft(key) {
   }
 }
 
-function writeDraft(key, value) {
+function writeDraft(key, draft) {
   try {
-    const storage = globalThis.localStorage;
-    if (!storage) {
-      return;
-    }
-    storage.setItem(storageKey(key), JSON.stringify({ savedAt: Date.now(), value }));
+    globalThis.localStorage?.setItem(storageKey(key), JSON.stringify(draft));
   } catch {
-    // localStorage may be unavailable (private mode, quota); fail silently.
+    // localStorage may be unavailable (private mode, quota); keep the live copy.
   }
 }
 
-function removeDraft(key) {
+// A second tab may have saved a newer draft, even with identical text.
+function removeDraft(key, draft) {
+  if (!draft) return;
   try {
-    globalThis.localStorage?.removeItem(storageKey(key));
+    const latest = readDraft(key);
+    if (latest && latest.id === draft.id && latest.savedAt === draft.savedAt && latest.value === draft.value) {
+      globalThis.localStorage?.removeItem(storageKey(key));
+    }
   } catch {
     // Same rationale as writeDraft.
   }
@@ -93,97 +96,84 @@ function clearAllLocalDrafts() {
  * @param {string} options.key    Stable identity for this field. Falsy disables the hook.
  * @param {string} options.value  Current editor text.
  * @param {string} options.baseline Text as last saved; a value equal to it is not a draft.
+ * @param {object} [options.fields] Other form fields that should travel with this text.
  * @param {boolean} [options.enabled] Set false to suspend persistence entirely.
  */
-function useLocalDraft({ key, value, baseline = "", enabled = true }) {
+function useLocalDraft({ key, value, baseline = "", fields = null, enabled = true }) {
   const [recovered, setRecovered] = useState(null);
-  // Only offer recovery for text that predates this mount. Anything typed since
-  // is already on screen, and re-offering it would be noise.
-  const checkedKeyRef = useRef(null);
-  // Last (key, value, baseline) the write effect acted on, so it can tell a real
-  // edit from a first pass over a key.
-  const seenRef = useRef({ baseline: null, key: null, value: null });
+  const editorRef = useRef(null);
   const active = Boolean(enabled && key);
+  const empty = value === baseline && !fields;
 
   useEffect(() => {
     if (!active) {
       setRecovered(null);
-      checkedKeyRef.current = null;
+      editorRef.current = null;
       return;
     }
-    if (checkedKeyRef.current === key) {
+    const previous = editorRef.current;
+    if (previous?.key !== key) {
+      // Mounts and project changes only read storage. Writing here could replace
+      // another project's work or delete a recovery offer before the user sees it.
+      const stored = readDraft(key);
+      const same = stored?.value === value && JSON.stringify(stored.fields ?? null) === JSON.stringify(fields);
+      const offer = stored && !same && (stored.value !== baseline || stored.fields);
+      setRecovered(offer ? stored : null);
+      editorRef.current = { key, value, fields, baseline, draft: same ? stored : null };
       return;
     }
-    checkedKeyRef.current = key;
-    const stored = readDraft(key);
-    if (!stored || stored.value === baseline || stored.value === value) {
-      setRecovered(null);
-      return;
-    }
-    setRecovered(stored);
-  }, [active, baseline, key, value]);
+    if (
+      previous.value === value && previous.baseline === baseline &&
+      JSON.stringify(previous.fields) === JSON.stringify(fields)
+    ) return;
 
-  useEffect(() => {
-    if (!active || checkedKeyRef.current !== key) {
-      return;
-    }
-    // The first pass for a key only records what was on screen; it must not
-    // touch storage. Writing here would do one of two harmful things:
-    //   - on mount the field still holds `baseline`, so it would delete the very
-    //     draft the recovery effect just offered, leaving the offer alive only
-    //     in memory until the next reload; or
-    //   - after the key changes (switching projects) it would stamp the previous
-    //     scope's text under the new scope's key.
-    const seen = seenRef.current;
-    if (seen.key !== key) {
-      seenRef.current = { baseline, key, value };
-      return;
-    }
-    if (seen.value === value && seen.baseline === baseline) {
-      return;
-    }
-    seenRef.current = { baseline, key, value };
-    // Written synchronously rather than debounced: these strings are small, and
-    // an abrupt close is exactly the case this exists to survive.
-    if (value === baseline) {
-      removeDraft(key);
-      return;
-    }
-    writeDraft(key, value);
-  }, [active, baseline, key, value]);
+    // The revision ID also identifies this exact submission after a lost
+    // reply and reload. Editing a restored draft starts a fresh revision.
+    const draft = empty ? null : { id: newCaptureId(), savedAt: Date.now(), value, fields };
+    editorRef.current = { key, value, fields, baseline, draft };
+    if (draft) writeDraft(key, draft);
+    else removeDraft(key, previous.draft);
+  }, [active, baseline, empty, fields, key, value]);
 
   const restore = useCallback(() => {
-    const restoredValue = recovered?.value ?? null;
+    if (!recovered) return null;
+    const draft = recovered.id ? recovered : { ...recovered, id: newCaptureId() };
+    editorRef.current = { key, value: draft.value, fields: draft.fields ?? null, baseline, draft };
+    writeDraft(key, draft);
     setRecovered(null);
-    return restoredValue;
-  }, [recovered]);
+    return draft.value;
+  }, [baseline, key, recovered]);
 
   const discard = useCallback(() => {
-    if (key) {
-      // Discard throws away the *recovered* text, not whatever is on screen. If
-      // the person has already typed something, keep protecting that instead of
-      // leaving them with no safety net at all.
-      if (value !== baseline) {
-        writeDraft(key, value);
-        seenRef.current = { baseline, key, value };
-      } else {
-        removeDraft(key);
-      }
-    }
+    removeDraft(key, recovered);
     setRecovered(null);
-  }, [baseline, key, value]);
+  }, [key, recovered]);
 
   const clear = useCallback(() => {
-    if (key) {
-      removeDraft(key);
-    }
+    removeDraft(key, editorRef.current?.draft ?? recovered);
     setRecovered(null);
-  }, [key]);
+  }, [key, recovered]);
+
+  // A late reply can arrive after navigation or after the next edit.
+  function onSubmit(save) {
+    return async (event) => {
+      const submitted = editorRef.current?.draft;
+      const saved = await save(event, submitted?.id);
+      if (saved && editorRef.current?.key !== key) removeDraft(key, submitted);
+      return saved;
+    };
+  }
+
+  useEffect(() => () => {
+    editorRef.current = null;
+  }, []);
 
   return {
     clear,
     discard,
+    onSubmit,
     recoveredAt: recovered?.savedAt ?? null,
+    recoveredFields: recovered?.fields ?? null,
     recoveredValue: recovered?.value ?? null,
     restore,
   };

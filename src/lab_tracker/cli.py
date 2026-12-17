@@ -44,6 +44,7 @@ from lab_tracker.decision_context_constants import (
     CODE_CONVENTIONS_BLOCK_END,
     COMMIT_CAPTURE_RECOVERY_POLICY,
     EMPTY_PROJECT_ORIENTATION_POLICY,
+    OUTBOX_PREVIEW,
     code_conventions_version_line,
     code_facing_idioms,
     cursor_rules_mdc,
@@ -52,6 +53,7 @@ from lab_tracker.decision_context_constants import (
     package_version,
 )
 from lab_tracker.demo_seed import DemoSeedResult, seed_demo_data
+from lab_tracker.file_watch import is_link
 from lab_tracker.instance_url import DEFAULT_BASE_URL, normalize_instance_base_url
 from lab_tracker.sqlalchemy_repository import SQLAlchemyLabTrackerRepository
 
@@ -233,12 +235,6 @@ def _skills_homes() -> tuple[tuple[str, Path], ...]:
     )
 
 
-def _skills_home() -> Path:
-    """Return the legacy primary skill home (Claude, or the override)."""
-
-    return _skills_homes()[0][1]
-
-
 def _setup_skill_targets() -> tuple[tuple[str, Path], ...]:
     return tuple(
         (name, home / "lab-tracker-setup" / "SKILL.md")
@@ -246,10 +242,14 @@ def _setup_skill_targets() -> tuple[tuple[str, Path], ...]:
     )
 
 
-def _setup_skill_path() -> Path:
-    """Return the legacy primary setup-skill path."""
-
-    return _setup_skill_targets()[0][1]
+def _skill_link(home: Path, relative_path: str) -> Path | None:
+    """Find the first link below the selected home without following it."""
+    path = home
+    for part in Path(relative_path).parts:
+        path /= part
+        if is_link(path):
+            return path
+    return None
 
 
 def _install_setup_skill(*, result: InitResult, dry_run: bool = False) -> None:
@@ -270,6 +270,14 @@ def _install_setup_skill(*, result: InitResult, dry_run: bool = False) -> None:
 
     for _name, home in _skills_homes():
         for relative_path, content in skill_resources().items():
+            linked = _skill_link(home, relative_path)
+            if linked:
+                if linked not in result.skipped:
+                    result.skipped.append(linked)
+                    result.warnings.append(
+                        f"Skipped linked skill path {linked}. Its source is unchanged."
+                    )
+                continue
             _install_setup_skill_at_path(
                 home / relative_path,
                 content=content,
@@ -305,6 +313,10 @@ def _install_setup_skill_at_path(
     ) == skill_content_without_version_line(content)
     if not version_line_only:
         backup = path.with_name(path.name + _UPDATE_BACKUP_SUFFIX)
+        if is_link(backup):
+            result.skipped.append(path)
+            result.warnings.append(f"Skipped {path} because its backup {backup} is a link.")
+            return
         result.backups[path] = backup
         if not dry_run:
             backup.write_text(existing, encoding="utf-8", newline="\n")
@@ -321,21 +333,21 @@ def _uninstall_setup_skill(*, result: InitResult, dry_run: bool = False) -> None
     from lab_tracker.skill_bundle import skill_resources
 
     for _name, home in _skills_homes():
-        linked_skills: set[str] = set()
-        for skill_name in ("lab-tracker", "lab-tracker-setup"):
-            root = home / skill_name
-            if root.is_symlink():
-                # A development install links the folder to repository source.
-                # Removing its children would delete files in that checkout.
-                linked_skills.add(skill_name)
-                result.stripped.append(root)
-                if not dry_run:
-                    root.unlink()
+        links: set[Path] = set()
         for relative_path in skill_resources():
-            if relative_path.split("/", 1)[0] not in linked_skills:
-                _uninstall_setup_skill_at_path(
-                    home / relative_path, result=result, dry_run=dry_run
-                )
+            linked = _skill_link(home, relative_path)
+            if linked:
+                links.add(linked)
+                continue
+            _uninstall_setup_skill_at_path(home / relative_path, result=result, dry_run=dry_run)
+        # Remove the links only after the scan so preview and removal agree.
+        for link in sorted(links):
+            result.stripped.append(link)
+            if not dry_run:
+                if link.is_symlink():
+                    link.unlink()
+                else:
+                    link.rmdir()  # Windows junction.
         if not dry_run:
             for skill_name in ("lab-tracker", "lab-tracker-setup"):
                 with suppress(OSError):
@@ -2019,6 +2031,7 @@ def _agents_fragment() -> str:
         Tracker repository, or the `lab-tracker://setup-guide` MCP resource.
 
         {COMMIT_CAPTURE_RECOVERY_POLICY}
+        {OUTBOX_PREVIEW}
 
         MCP config is scaffolded per agent and works with any MCP-capable
         coding agent: `.mcp.json` (Claude Code and other root-config readers),

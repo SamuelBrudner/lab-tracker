@@ -5,7 +5,7 @@ import { describe, expect, it, vi } from "vitest";
 
 import { createMemoryStorage, createUploadQueue } from "../../shared/upload-queue.js";
 import { apiResponse, errorResponse, installFetchMock } from "../../test/utils.js";
-import { KIOSK_SCAN_HISTORY, KioskCaptureCard, isKioskSearch } from "./KioskCapture.jsx";
+import { KioskCaptureCard, isKioskSearch } from "./KioskCapture.jsx";
 
 const PROJECT = { project_id: "project-1", name: "Rig project" };
 const SESSION = {
@@ -126,6 +126,25 @@ describe("KioskCaptureCard", () => {
     expect(created).toEqual([]);
   });
 
+  it("keeps an unconfirmed scan for retry until a note ID comes back", async () => {
+    const received = [];
+    installFetchMock([{
+      method: "POST",
+      match: "/notes",
+      response: ({ init }) => {
+        received.push(JSON.parse(init.body));
+        return received.length === 1 ? apiResponse({}) : apiResponse({ note_id: "note-1" });
+      },
+    }]);
+    renderKiosk();
+    scan("ABC");
+    const retry = await screen.findByRole("button", { name: "Retry scan ABC" });
+    expect(recentScans()[0]).toHaveTextContent("Failed");
+    fireEvent.click(retry);
+    await waitFor(() => expect(recentScans()[0]).toHaveTextContent("Saved"));
+    expect(received[1]).toEqual(received[0]);
+  });
+
   it("queues scans while offline and shows them synced once the queue drains", async () => {
     const created = [];
     const offline = { value: true };
@@ -151,17 +170,20 @@ describe("KioskCaptureCard", () => {
     expect(await queue.pendingCount()).toBe(0);
   });
 
-  it("marks a scan the server refused as failed and retries it under the same capture id", async () => {
+  it("retries a refused scan in its original session and records new scans in the selected session", async () => {
     const created = [];
     const reject = { value: true };
     const fetchMock = installNotesRoute({ created, reject });
     renderKiosk();
 
+    const session = screen.getByLabelText("Session");
+    fireEvent.change(session, { target: { value: SESSION.session_id } });
     scan("PLATE-9");
 
     await waitFor(() => expect(within(recentScans()[0]).getByText("Failed")).toBeInTheDocument());
     expect(screen.getByText(/Project is archived/)).toBeInTheDocument();
 
+    fireEvent.change(session, { target: { value: OTHER_SESSION.session_id } });
     reject.value = false;
     fireEvent.click(screen.getByRole("button", { name: "Retry scan PLATE-9" }));
 
@@ -169,22 +191,37 @@ describe("KioskCaptureCard", () => {
     const ids = fetchMock.mock.calls.map(([, init]) => JSON.parse(init.body).client_capture_id);
     expect(ids).toHaveLength(2);
     expect(ids[0]).toBe(ids[1]);
+
+    scan("PLATE-10");
+    await waitFor(() => expect(created).toHaveLength(2));
+    expect(created.map(note => [
+      note.metadata.bench_scan_value,
+      note.targets.map(target => target.entity_id),
+    ])).toEqual([
+      ["PLATE-9", [SESSION.session_id]],
+      ["PLATE-10", [OTHER_SESSION.session_id]],
+    ]);
   });
 
-  it(`keeps only the last ${KIOSK_SCAN_HISTORY} scans on screen`, async () => {
+  it("saves every scan and shows the last 20 newest first", async () => {
     const created = [];
     installNotesRoute({ created });
     renderKiosk();
 
-    for (let index = 1; index <= KIOSK_SCAN_HISTORY + 3; index += 1) {
-      scan(`CODE-${index}`);
-    }
+    const codes = Array.from({ length: 23 }, (_, index) => `CODE-${index + 1}`);
+    codes.forEach(scan);
 
-    await waitFor(() => expect(created).toHaveLength(KIOSK_SCAN_HISTORY + 3));
-    const items = recentScans();
-    expect(items).toHaveLength(KIOSK_SCAN_HISTORY);
-    expect(items[0]).toHaveTextContent(`CODE-${KIOSK_SCAN_HISTORY + 3}`);
-    expect(screen.queryByText("CODE-1")).not.toBeInTheDocument();
+    // Unconfirmed scans stay on screen even when the history is full.
+    const saved = await waitFor(() => {
+      const items = recentScans();
+      expect(items).toHaveLength(20);
+      items.forEach((item) => expect(item).toHaveTextContent("Saved"));
+      return items;
+    });
+    codes.slice(-20).reverse().forEach((code, index) => {
+      expect(within(saved[index]).getByText(code)).toBeVisible();
+    });
+    expect(created.map((note) => note.metadata.bench_scan_value).sort()).toEqual([...codes].sort());
   });
 
   it("bounds the recorded scan value", async () => {
@@ -289,6 +326,48 @@ describe("KioskCaptureCard", () => {
     });
     expect(created).toHaveLength(2);
     expect(scanInput()).toHaveFocus();
+  });
+
+  it("delivers a full batch scanned while waiting for access, including older codes", async () => {
+    const created = [];
+    installNotesRoute({ created });
+    const view = renderKiosk({ canWrite: false, accessStatus: "loading" });
+    const codes = Array.from({ length: 25 }, (_, i) => `HELD-${i + 1}`);
+    codes.forEach(scan);
+    expect(created).toHaveLength(0);
+
+    view.rerender(<KioskCaptureCard {...view.props} canWrite accessStatus="ready" />);
+
+    await waitFor(() =>
+      expect(created.map((note) => note.metadata.bench_scan_value).sort()).toEqual([...codes].sort())
+    );
+  });
+
+  it("keeps a scan queued through a login page and syncs it on the next real response", async () => {
+    const created = [];
+    const offline = { value: true };
+    installNotesRoute({ created, offline });
+    let login = true;
+    const queue = createUploadQueue({
+      storage: createMemoryStorage(),
+      fetch: (...args) => login
+        ? new Response("<html>Sign in</html>", { headers: { "Content-Type": "text/html" } })
+        : globalThis.fetch(...args),
+    });
+    renderKiosk({ queue });
+    scan("OFFLINE-1");
+    await screen.findByText(/OFFLINE-1 · Queued offline/);
+
+    offline.value = false;
+    const session = { token: "token-1", ownerId: "owner-1" };
+    await act(async () => { await queue.drain(session); });
+    expect(screen.getByText(/OFFLINE-1 · Queued offline/)).toBeInTheDocument();
+    expect(created).toHaveLength(0);
+
+    login = false;
+    await act(async () => { await queue.drain(session); });
+    expect(screen.getByText(/OFFLINE-1 · Synced/)).toBeInTheDocument();
+    expect(created.map((note) => note.raw_content)).toEqual(["Bench scan: OFFLINE-1"]);
   });
 
   it("takes the focus once a project is chosen", () => {

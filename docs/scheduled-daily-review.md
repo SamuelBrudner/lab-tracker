@@ -80,13 +80,25 @@ scripts/install-daily-review.sh
 
 That registers an external job (a Windows Scheduled Task, a launchd LaunchAgent,
 or a `cron` entry) that nudges the server every 15 minutes. Re-running it just
-updates the existing job. Both \*nix installers take the same optional arguments
-(`[interval_minutes] [base_url]`); when auth is enabled they persist
-`LAB_TRACKER_API_KEY` or the fallback `LAB_TRACKER_ADMIN_USER` /
-`LAB_TRACKER_ADMIN_PASS` from the installation environment in a `0600` JSON file
-(`~/.config/lab-tracker/daily-review.secrets.json`). The scheduled process reads
-that file structurally at run time; it is never sourced or shell-evaluated, and
-secret values never appear in the crontab or launchd plist.
+updates the existing job. Both Unix installers accept
+`[interval_minutes] [base_url]`. Cron starts counting minutes again at each
+hour. To keep the same gap between runs, choose 1, 2, 3, 4, 5, 6, 10, 12, 15,
+20 or 30 minutes. The installer refuses other cron intervals before changing
+any jobs.
+
+The installers save `LAB_TRACKER_API_KEY` or the fallback `LAB_TRACKER_ADMIN_USER`
+and `LAB_TRACKER_ADMIN_PASS` in a private JSON file (mode `0600`) under
+`~/.config/lab-tracker/`. The scheduled process reads this file at run time.
+The crontab and launchd plist hold only the file path and settings.
+
+- **Cron** uses a separate file for each base URL, named
+  `daily-review.cron.<hash>.json`. The installer prints the exact path. When
+  you switch servers, export the credentials for the new server. If cron
+  refuses the update, the previous job keeps its original key. On upgrade,
+  cron copies older credentials only if the saved job names the same URL.
+  The old file stays in place in case launchd still needs it.
+- **Launchd** uses `daily-review.secrets.json`.
+
 Re-running an installer from a shell where none of those credentials is
 exported keeps the existing secrets file (and resets its mode to `0600`);
 export a new credential to replace it, or delete the file to clear it.
@@ -170,7 +182,9 @@ signed-in reviewer's assignment.
 
 - **Windows:** `Unregister-ScheduledTask -TaskName LabTrackerDailyReview -Confirm:$false; Remove-Item "$env:LOCALAPPDATA\LabTracker\daily-review.secrets.json"`
 - **macOS (launchd):** `launchctl bootout gui/$(id -u)/com.lab-tracker.daily-review; rm -f ~/Library/LaunchAgents/com.lab-tracker.daily-review.plist ~/.config/lab-tracker/daily-review.secrets.json`
-- **Linux / cron:** `crontab -l | grep -v '# lab-tracker-daily-review' | crontab -; rm -f ~/.config/lab-tracker/daily-review.secrets.json`
+- **Linux / cron** — Run `crontab -e`, note the value of `LAB_TRACKER_SECRETS_FILE`,
+  and delete only the job ending in `# lab-tracker-daily-review`. After saving,
+  remove its credentials file and any files from earlier servers you no longer use.
 
 ---
 

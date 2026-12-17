@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator, Mapping
+from contextlib import contextmanager
 from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Any, BinaryIO
 from uuid import UUID, uuid4
@@ -89,11 +90,26 @@ def _canonical_raw_asset(asset: NoteRawAsset | None) -> tuple[str, str, int, str
     return (asset.filename, asset.content_type, asset.size_bytes, asset.checksum)
 
 
+def validate_note_creation(
+    status: NoteStatus,
+    metadata: Mapping[str, object] | None,
+    *,
+    allow_member_onboarding_reserved: bool = False,
+) -> None:
+    """Apply the same status and metadata rules to previews and saved notes."""
+    _ensure_note_status_transition(NOTE_CREATION_START_STATUS, status)
+    if not allow_member_onboarding_reserved and has_reserved_note_metadata(metadata):
+        raise ValidationError("Member-onboarding metadata is reserved for the guided workflow.")
+    validate_scheduled_draft_policy(metadata)
+
+
+def _unique_targets(targets: Iterable[EntityRef]) -> list[EntityRef]:
+    """Each note links to a given record once, including on a capture retry."""
+    return list({(target.entity_type, target.entity_id): target for target in targets}.values())
+
+
 def _canonical_targets(targets: Iterable[EntityRef]) -> list[tuple[str, str]]:
-    return sorted(
-        (target.entity_type.value, str(target.entity_id))
-        for target in targets
-    )
+    return sorted((target.entity_type.value, str(target.entity_id)) for target in targets)
 
 
 def _canonical_capture_metadata(
@@ -235,25 +251,19 @@ class NoteService(BaseService):
     ) -> IdempotentCreateResult[Note]:
         self.authorization.require_contributor(project_id, actor=actor)
         self.projects.get_project(project_id)
-        _ensure_note_status_transition(NOTE_CREATION_START_STATUS, status)
+        validate_note_creation(
+            status, metadata, allow_member_onboarding_reserved=allow_member_onboarding_reserved
+        )
         raw_text = raw_content.strip() if raw_content else ""
         if not raw_text and raw_asset is None:
             raise ValidationError("raw_content or raw_asset must be provided.")
         resolved_transcribed_text = transcribed_text.strip() if transcribed_text else None
-        resolved_targets = list(targets or [])
-        for target in resolved_targets:
-            self.validate_target(target, project_id)
-        if not allow_member_onboarding_reserved:
-            if has_reserved_note_metadata(metadata):
-                raise ValidationError(
-                    "Member-onboarding metadata is reserved for the guided workflow."
-                )
-            if has_reserved_capture_key(client_capture_id):
-                raise ValidationError(
-                    f"client_capture_id values beginning {CHECKPOINT_CLIENT_KEY_PREFIX!r} "
-                    "are reserved for the guided workflow."
-                )
-        validate_scheduled_draft_policy(metadata)
+        resolved_targets = _unique_targets(targets or [])
+        if not allow_member_onboarding_reserved and has_reserved_capture_key(client_capture_id):
+            raise ValidationError(
+                f"client_capture_id values beginning {CHECKPOINT_CLIENT_KEY_PREFIX!r} "
+                "are reserved for the guided workflow."
+            )
         resolved_metadata = normalize_note_metadata(metadata)
         resolved_client_capture_id = _normalize_client_capture_id(client_capture_id)
         if resolved_client_capture_id is not None:
@@ -303,6 +313,11 @@ class NoteService(BaseService):
             origin_prompt_version=origin_prompt_version,
         )
         with self.application_transaction():
+            if resolved_targets:
+                # Validate after waiting for any target deletion to finish.
+                self.repository.lock_project_references(project_id)
+                for target in resolved_targets:
+                    self.validate_target(target, project_id)
             try:
                 unit_of_work = (
                     self.recoverable_unit_of_work
@@ -457,6 +472,15 @@ class NoteService(BaseService):
             self.run_after_rollback(lambda asset=asset: self._delete_raw_asset(asset))
         return result
 
+    def find_booking_notes(
+        self, project_id: UUID, uids: list[str], *, actor: AuthContext
+    ) -> list[Note]:
+        """Include reviewed bookings so a feed update cannot recreate one."""
+        self.authorization.require_contributor(project_id, actor=actor)
+        return self.repository.provenance_links.list_metadata_value_carriers(
+            project_id, ("booking_uid",), uids
+        )
+
     def find_note_by_client_capture_id(
         self,
         project_id: UUID,
@@ -535,6 +559,15 @@ class NoteService(BaseService):
             "origin_prompt_version": existing.origin_prompt_version,
         }
         conflicts = [field for field, value in supplied.items() if stored[field] != value]
+        # A delayed upload acknowledgement can arrive after human review.
+        # A staged replay may read the reviewed file, never undo its review.
+        if (
+            raw_asset is not None
+            and status == NoteStatus.STAGED
+            and existing.status in {NoteStatus.COMMITTED, NoteStatus.ARCHIVED}
+            and conflicts == ["status"]
+        ):
+            return
         if conflicts:
             error = ConflictError(
                 "Note client_capture_id "
@@ -549,7 +582,7 @@ class NoteService(BaseService):
         self,
         note_id: UUID,
         *,
-        transcription_client: Any,
+        transcription_client: object,
         actor: AuthContext | None = None,
         on_provider_call: Callable[[Note], None] | None = None,
     ) -> tuple[Note, bool]:
@@ -564,8 +597,7 @@ class NoteService(BaseService):
         self.authorization.require_contributor(note.project_id, actor=actor)
         if is_member_checkpoint(note):
             raise ValidationError(
-                "Member onboarding checkpoints cannot be transcribed outside "
-                "the guided workflow."
+                "Member onboarding checkpoints cannot be transcribed outside the guided workflow."
             )
         claimed_at = utc_now()
         claim_id = uuid4()
@@ -582,13 +614,11 @@ class NoteService(BaseService):
         capture_hint = claimed.metadata.get("capture_hint")
         prompt = str(capture_hint).strip() if capture_hint is not None else ""
         try:
-            text, transcript_metadata, completed_at = (
-                self._request_voice_transcript(
-                    note=claimed,
-                    transcription_client=transcription_client,
-                    prompt=prompt or None,
-                    on_provider_call=on_provider_call,
-                )
+            text, transcript_metadata, completed_at = self._request_voice_transcript(
+                note=claimed,
+                transcription_client=transcription_client,
+                prompt=prompt or None,
+                on_provider_call=on_provider_call,
             )
             with self.unit_of_work() as repository:
                 current = repository.notes.apply_auto_transcription_result(
@@ -621,7 +651,7 @@ class NoteService(BaseService):
         self,
         note_id: UUID,
         *,
-        transcription_client: Any,
+        transcription_client: object,
         prompt: str | None = None,
         actor: AuthContext | None = None,
     ) -> Note:
@@ -631,8 +661,7 @@ class NoteService(BaseService):
         self.authorization.require_contributor(note.project_id, actor=actor)
         if is_member_checkpoint(note):
             raise ValidationError(
-                "Member onboarding checkpoints cannot be transcribed outside "
-                "the guided workflow."
+                "Member onboarding checkpoints cannot be transcribed outside the guided workflow."
             )
         text, transcript_metadata, completed_at = self._request_voice_transcript(
             note=note,
@@ -654,7 +683,7 @@ class NoteService(BaseService):
         self,
         *,
         note: Note,
-        transcription_client: Any,
+        transcription_client: object,
         prompt: str | None,
         on_provider_call: Callable[[Note], None] | None = None,
     ) -> tuple[str, dict[str, NoteMetadataScalar], datetime]:
@@ -748,6 +777,18 @@ class NoteService(BaseService):
             ),
         )
 
+    @contextmanager
+    def _locked_note(self, note_id: UUID, *, actor: AuthContext | None) -> Iterator[Note]:
+        # Every save replaces all targets, even when only editing text or archiving.
+        # Read them after acquiring the same lock used by target deletion.
+        located = self.get_note(note_id)
+        self.authorization.require_contributor(located.project_id, actor=actor)
+        with self.application_transaction():
+            self.repository.lock_project_references(located.project_id)
+            note = self.get_note(note_id)
+            self.authorization.require_contributor(note.project_id, actor=actor)
+            yield note
+
     def update_note(
         self,
         note_id: UUID,
@@ -763,90 +804,99 @@ class NoteService(BaseService):
         origin_model: str | None = None,
         origin_prompt_version: str | None = None,
         allow_member_onboarding_checkpoint: bool = False,
+        expected_targets: Iterable[EntityRef] | None = None,
     ) -> Note:
-        note = self.get_note(note_id)
-        self.authorization.require_contributor(note.project_id, actor=actor)
-        designated_checkpoint = self._member_onboarding_checkpoint_for_capture(note)
-        reserved_update = is_provided(metadata) and has_reserved_note_metadata(metadata)
-        if not allow_member_onboarding_checkpoint and (
-            is_member_checkpoint(note)
-            or has_reserved_note_metadata(note.metadata)
-            or reserved_update
-        ):
-            raise ValidationError(
-                "Member-onboarding metadata and checkpoints are immutable outside "
-                "the guided workflow."
-            )
-        if is_provided(metadata):
-            validate_scheduled_draft_policy(metadata)
-        before = note.model_copy(deep=True)
-        if designated_checkpoint is not None:
-            if is_provided(targets):
-                proposed_targets = list(targets or [])
-                if not any(
-                    target.entity_type == EntityType.NOTE
-                    and target.entity_id == designated_checkpoint.note_id
-                    for target in proposed_targets
-                ):
-                    raise ValidationError(
-                        "The designated first capture must remain attached to its "
-                        "member onboarding checkpoint."
-                    )
-                targets = proposed_targets
-            if is_provided(status) and status not in {
-                NoteStatus.STAGED,
-                NoteStatus.COMMITTED,
-            }:
-                raise ValidationError(
-                    "The designated first capture must remain staged or committed."
-                )
-            if (
-                origin not in {None, EntityOrigin.USER}
-                or change_set_id is not None
+        with self._locked_note(note_id, actor=actor) as note:
+            designated_checkpoint = self._member_onboarding_checkpoint_for_capture(note)
+            reserved_update = is_provided(metadata) and has_reserved_note_metadata(metadata)
+            if not allow_member_onboarding_checkpoint and (
+                is_member_checkpoint(note)
+                or has_reserved_note_metadata(note.metadata)
+                or reserved_update
             ):
                 raise ValidationError(
-                    "The designated first capture must remain a direct human record."
+                    "Member-onboarding metadata and checkpoints are immutable outside "
+                    "the guided workflow."
                 )
-        if is_provided(transcribed_text):
-            note.transcribed_text = transcribed_text.strip() if transcribed_text else None
-        if is_provided(targets):
-            if targets is None:
-                raise ValidationError("targets must not be null.")
-            resolved_targets = list(targets)
-            for target in resolved_targets:
-                self.validate_target(target, note.project_id)
-            note.targets = resolved_targets
-        if is_provided(metadata):
-            if metadata is None:
-                raise ValidationError("metadata must not be null.")
-            note.metadata = normalize_note_metadata(metadata)
-        if is_provided(status):
-            if status is None:
-                raise ValidationError("status must not be null.")
-            _ensure_note_status_transition(note.status, status)
-            if note.status == NoteStatus.ARCHIVED and status != NoteStatus.ARCHIVED:
-                # Restoring a capture must not leave it reporting a stale archive.
-                note.archived_reason = None
-                note.archived_at = None
-                note.archived_by = None
-                note.archived_by_user_id = None
-            note.status = status
-        if origin is not None:
-            note.origin = origin
-        if change_set_id is not None:
-            note.change_set_id = change_set_id
-        if origin_provider is not None:
-            note.origin_provider = origin_provider
-        if origin_model is not None:
-            note.origin_model = origin_model
-        if origin_prompt_version is not None:
-            note.origin_prompt_version = origin_prompt_version
-        if note == before:
+            if is_provided(metadata):
+                validate_scheduled_draft_policy(metadata)
+            before = note.model_copy(deep=True)
+            if designated_checkpoint is not None:
+                if is_provided(targets):
+                    proposed_targets = list(targets or [])
+                    if not any(
+                        target.entity_type == EntityType.NOTE
+                        and target.entity_id == designated_checkpoint.note_id
+                        for target in proposed_targets
+                    ):
+                        raise ValidationError(
+                            "The designated first capture must remain attached to its "
+                            "member onboarding checkpoint."
+                        )
+                    targets = proposed_targets
+                if is_provided(status) and status not in {
+                    NoteStatus.STAGED,
+                    NoteStatus.COMMITTED,
+                }:
+                    raise ValidationError(
+                        "The designated first capture must remain staged or committed."
+                    )
+                if origin not in {None, EntityOrigin.USER} or change_set_id is not None:
+                    raise ValidationError(
+                        "The designated first capture must remain a direct human record."
+                    )
+            if is_provided(transcribed_text):
+                note.transcribed_text = transcribed_text.strip() if transcribed_text else None
+            if is_provided(targets):
+                if targets is None:
+                    raise ValidationError("targets must not be null.")
+                resolved_targets = _unique_targets(targets)
+                if expected_targets is not None:
+                    # Persistence may reorder the links. A second reviewed edit
+                    # with the same combined targets is already satisfied.
+                    current = _canonical_targets(note.targets)
+                    if current not in (
+                        _canonical_targets(expected_targets),
+                        _canonical_targets(resolved_targets),
+                    ):
+                        raise ValidationError(
+                            "Note links changed since this draft was prepared. "
+                            "Review the current links before replacing them."
+                        )
+                for target in resolved_targets:
+                    self.validate_target(target, note.project_id)
+                note.targets = resolved_targets
+            if is_provided(metadata):
+                if metadata is None:
+                    raise ValidationError("metadata must not be null.")
+                note.metadata = normalize_note_metadata(metadata)
+            if is_provided(status):
+                if status is None:
+                    raise ValidationError("status must not be null.")
+                _ensure_note_status_transition(note.status, status)
+                if note.status == NoteStatus.ARCHIVED and status != NoteStatus.ARCHIVED:
+                    # Restoring a capture must not leave it reporting a stale archive.
+                    note.archived_reason = None
+                    note.archived_at = None
+                    note.archived_by = None
+                    note.archived_by_user_id = None
+                note.status = status
+            if origin is not None:
+                note.origin = origin
+            if change_set_id is not None:
+                note.change_set_id = change_set_id
+            if origin_provider is not None:
+                note.origin_provider = origin_provider
+            if origin_model is not None:
+                note.origin_model = origin_model
+            if origin_prompt_version is not None:
+                note.origin_prompt_version = origin_prompt_version
+            if note == before:
+                return note
+            note.updated_at = utc_now()
+            with self.unit_of_work() as repository:
+                repository.notes.save(note)
             return note
-        note.updated_at = utc_now()
-        with self.unit_of_work() as repository:
-            repository.notes.save(note)
-        return note
 
     def archive_note(
         self,
@@ -864,25 +914,24 @@ class NoteService(BaseService):
         rather than silent trust.
         """
 
-        note = self.get_note(note_id)
-        self.authorization.require_contributor(note.project_id, actor=actor)
-        if is_member_checkpoint(note) and not allow_member_onboarding_checkpoint:
-            raise ValidationError(
-                "Member onboarding checkpoints cannot be archived outside the guided workflow."
-            )
-        if self._member_onboarding_checkpoint_for_capture(note) is not None:
-            raise ValidationError(
-                "The designated first member-onboarding capture cannot be archived."
-            )
-        note.status = NoteStatus.ARCHIVED
-        note.archived_reason = reason
-        note.archived_at = utc_now()
-        note.archived_by = actor_user_id(actor)
-        note.archived_by_user_id = actor_user_fk(actor, self.repository)
-        note.updated_at = note.archived_at
-        with self.unit_of_work() as repository:
-            repository.notes.save(note)
-        return note
+        with self._locked_note(note_id, actor=actor) as note:
+            if is_member_checkpoint(note) and not allow_member_onboarding_checkpoint:
+                raise ValidationError(
+                    "Member onboarding checkpoints cannot be archived outside the guided workflow."
+                )
+            if self._member_onboarding_checkpoint_for_capture(note) is not None:
+                raise ValidationError(
+                    "The designated first member-onboarding capture cannot be archived."
+                )
+            note.status = NoteStatus.ARCHIVED
+            note.archived_reason = reason
+            note.archived_at = utc_now()
+            note.archived_by = actor_user_id(actor)
+            note.archived_by_user_id = actor_user_fk(actor, self.repository)
+            note.updated_at = note.archived_at
+            with self.unit_of_work() as repository:
+                repository.notes.save(note)
+            return note
 
     def download_note_raw(self, note_id: UUID) -> tuple[NoteRawAsset, bytes]:
         note = self.get_note(note_id)
@@ -951,17 +1000,9 @@ class NoteService(BaseService):
         actor: AuthContext | None = None,
         allow_member_onboarding_checkpoint: bool = False,
     ) -> Note:
-        note = self.get_note(note_id)
-        self.authorization.require_contributor(note.project_id, actor=actor)
-        with self.application_transaction(), self.unit_of_work() as repository:
-            repository.lock_project_references(note.project_id)
-            # Re-read and re-check under the lock so every guard, including
-            # the onboarding markers, sees the newest committed state.
-            note = self.get_note(note_id)
+        with self._locked_note(note_id, actor=actor) as note, self.unit_of_work() as repository:
             if is_member_checkpoint(note) and not allow_member_onboarding_checkpoint:
-                raise ValidationError(
-                    "Member onboarding checkpoints cannot be deleted."
-                )
+                raise ValidationError("Member onboarding checkpoints cannot be deleted.")
             if self._member_onboarding_checkpoint_for_capture(note) is not None:
                 raise ValidationError(
                     "The designated first member-onboarding capture cannot be deleted."

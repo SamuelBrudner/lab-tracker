@@ -1,5 +1,8 @@
 import * as React from "react";
 
+import { useCaptureSession } from "../../hooks/useCaptureSession.js";
+import { LinkedSessionNotice } from "./LinkedSessionNotice.jsx";
+
 import {
   OFFLINE_QUEUED,
   buildCaptureMetadata,
@@ -22,9 +25,20 @@ import {
 
 const { useCallback, useEffect, useMemo, useRef, useState } = React;
 
-// The running list shows this many scans; older ones are already saved or
-// queued and simply scroll off.
 const KIOSK_SCAN_HISTORY = 20;
+
+// Only saved or durably queued scans may scroll off. Keep every unsent
+// scan until access is granted and every failed scan available for retry.
+function recentAndUnsent(scans) {
+  return scans.filter(
+    (scan, index) =>
+      index < KIOSK_SCAN_HISTORY ||
+      scan.state === "waiting" ||
+      scan.state === "sending" ||
+      scan.state === "failed"
+  );
+}
+
 const SCAN_STATE_LABELS = {
   failed: "Failed",
   queued: "Queued offline",
@@ -52,6 +66,12 @@ function isKioskSearch(search = window.location.search) {
   } catch {
     return false;
   }
+}
+
+function scanStateLabel(scan) {
+  return scan.state === "waiting" && scan.sessionId === null
+    ? "Waiting for session"
+    : SCAN_STATE_LABELS[scan.state] || scan.state;
 }
 
 function scanTime(at) {
@@ -89,6 +109,7 @@ function KioskCaptureCard({
   selectedProjectId,
   onSelectedProjectChange,
   sessions = NO_SESSIONS,
+  sessionsLoading = false,
   navigate,
   queue: queueOverride = undefined,
   now = Date.now,
@@ -97,14 +118,14 @@ function KioskCaptureCard({
     () => (queueOverride === undefined ? getUploadQueue() : queueOverride),
     [queueOverride]
   );
-  const launchSessionId = useMemo(() => readCaptureLaunchContext().sessionId, []);
-  const [sessionId, setSessionId] = useState("");
+  const launchSessionId = readCaptureLaunchContext().sessionId;
+  const { sessionId, setSessionId, needsSession } =
+    useCaptureSession(selectedProjectId, sessions, launchSessionId);
   const [scanValue, setScanValue] = useState("");
   const [scans, setScans] = useState([]);
   const [online, setOnline] = useState(onlineNow);
   const inputRef = useRef(null);
   const mountedRef = useRef(false);
-  const sessionChoiceRef = useRef({ projectId: null, candidate: "", applied: true });
   const project = projects.find((item) => item.project_id === selectedProjectId) || null;
   const session = sessions.find((item) => item.session_id === sessionId) || null;
 
@@ -114,26 +135,6 @@ function KioskCaptureCard({
       mountedRef.current = false;
     };
   }, []);
-
-  // Preselect the session a capture link named, else the one this device last
-  // captured into for the project, once the active-session list confirms it.
-  useEffect(() => {
-    if (sessionChoiceRef.current.projectId !== selectedProjectId) {
-      const candidate =
-        launchSessionId || readRememberedCaptureContext(selectedProjectId).sessionId;
-      sessionChoiceRef.current = {
-        projectId: selectedProjectId,
-        candidate,
-        applied: !candidate,
-      };
-      setSessionId("");
-    }
-    const choice = sessionChoiceRef.current;
-    if (!choice.applied && sessions.some((item) => item.session_id === choice.candidate)) {
-      choice.applied = true;
-      setSessionId(choice.candidate);
-    }
-  }, [launchSessionId, selectedProjectId, sessions]);
 
   const focusInput = useCallback(() => {
     inputRef.current?.focus();
@@ -159,7 +160,9 @@ function KioskCaptureCard({
     if (!mountedRef.current) {
       return;
     }
-    setScans((current) => current.map((scan) => (scan.id === id ? { ...scan, ...patch } : scan)));
+    setScans((current) =>
+      recentAndUnsent(current.map((scan) => (scan.id === id ? { ...scan, ...patch } : scan)))
+    );
   }, []);
 
   // Sync state follows the drain's own results: an uploaded job is Synced, a
@@ -221,7 +224,7 @@ function KioskCaptureCard({
   }, [drainQueued]);
 
   async function sendScan(scan) {
-    updateScan(scan.id, { error: "", state: "sending" });
+    updateScan(scan.id, { error: "", sessionId: scan.sessionId, state: "sending" });
     let result;
     try {
       result = await createOrQueueTextCapture({
@@ -259,7 +262,8 @@ function KioskCaptureCard({
     }
   }
 
-  // Scans held while write access was being confirmed go out once it is.
+  // Keep listening while session or access checks are in flight. An empty
+  // string means no session was chosen. Only null awaits the link result.
   const sendScanRef = useRef(sendScan);
   const scansRef = useRef(scans);
   useEffect(() => {
@@ -267,15 +271,17 @@ function KioskCaptureCard({
     scansRef.current = scans;
   });
   useEffect(() => {
-    if (!canWrite) {
-      return;
-    }
-    for (const scan of scansRef.current) {
-      if (scan.state === "waiting") {
-        sendScanRef.current(scan);
+    for (const scan of [...scansRef.current].reverse()) {
+      if (scan.state !== "waiting" || scan.projectId !== selectedProjectId || needsSession) {
+        continue;
+      }
+      if (canWrite) {
+        sendScanRef.current({ ...scan, sessionId: scan.sessionId ?? sessionId });
+      } else if (scan.sessionId === null) {
+        updateScan(scan.id, { sessionId });
       }
     }
-  }, [canWrite]);
+  }, [canWrite, needsSession, selectedProjectId, sessionId, updateScan]);
 
   function handleSubmit(event) {
     event.preventDefault();
@@ -307,18 +313,17 @@ function KioskCaptureCard({
       metadata,
       noteId: "",
       projectId: selectedProjectId,
-      sessionId,
-      state: canWrite ? "sending" : "waiting",
+      sessionId: needsSession ? null : sessionId,
+      state: canWrite && !needsSession ? "sending" : "waiting",
       value: scanned,
     };
-    setScans((current) => [scan, ...current].slice(0, KIOSK_SCAN_HISTORY));
-    if (canWrite) {
+    setScans((current) => recentAndUnsent([scan, ...current]));
+    if (scan.state === "sending") {
       sendScan(scan);
     }
   }
 
-  function handleSessionChange(event) {
-    const nextSessionId = event.target.value;
+  function handleSessionChange(nextSessionId) {
     setSessionId(nextSessionId);
     if (selectedProjectId) {
       const remembered = readRememberedCaptureContext(selectedProjectId);
@@ -394,7 +399,7 @@ function KioskCaptureCard({
         ) : null}
         <label>
           Session
-          <select value={sessionId} onChange={handleSessionChange} disabled={!selectedProjectId}>
+          <select value={sessionId} onChange={(event) => handleSessionChange(event.target.value)} disabled={!selectedProjectId}>
             <option value="">No session link</option>
             {sessions.map((item) => (
               <option key={item.session_id} value={item.session_id}>
@@ -404,6 +409,13 @@ function KioskCaptureCard({
           </select>
         </label>
       </div>
+
+      {needsSession ? (
+        <LinkedSessionNotice
+          loading={sessionsLoading}
+          onContinue={() => handleSessionChange("")}
+        />
+      ) : null}
 
       <form className="form" onSubmit={handleSubmit}>
         <label htmlFor="kiosk-scan-input">Scan a barcode, or type a code and press Enter</label>
@@ -426,7 +438,7 @@ function KioskCaptureCard({
 
       <p className="subtle" role="status" aria-live="polite">
         {latest
-          ? `${latest.value} · ${SCAN_STATE_LABELS[latest.state] || latest.state}`
+          ? `${latest.value} · ${scanStateLabel(latest)}`
           : "Each scan is saved for review with the time and session."}
       </p>
 
@@ -447,7 +459,7 @@ function KioskCaptureCard({
                 </div>
               </div>
               <div className="inline">
-                <span className="pill">{SCAN_STATE_LABELS[scan.state] || scan.state}</span>
+                <span className="pill">{scanStateLabel(scan)}</span>
                 {scan.state === "failed" ? (
                   <button
                     type="button"

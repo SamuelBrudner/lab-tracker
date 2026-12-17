@@ -34,8 +34,10 @@ from lab_tracker.models import (
     utc_now,
 )
 from lab_tracker.patching import NOT_PROVIDED, PatchValue, is_provided
+from lab_tracker.reference_registry import DeletableEntity
 from lab_tracker.services.base import BaseService, ServiceContext
 from lab_tracker.services.dataset_service import DatasetService
+from lab_tracker.services.deletion_references import prepare_entity_deletion
 from lab_tracker.services.project_authorization import ProjectAuthorizationPolicy
 from lab_tracker.services.project_service import ProjectService
 from lab_tracker.services.question_service import QuestionService
@@ -421,6 +423,11 @@ class GoalService(BaseService):
             self._ensure_goal_scope_locked(goal, locked_project_ids)
             self._require_goal_owner(goal, actor=actor)
             with self.unit_of_work() as repository:
+                # A note can only target a goal in its own project.
+                if goal.project_id is not None:
+                    prepare_entity_deletion(
+                        repository, DeletableEntity.GOAL, goal_id, project_id=goal.project_id
+                    )
                 repository.goals.delete(goal_id)
         return goal
 
@@ -430,7 +437,7 @@ class GoalService(BaseService):
         *,
         target: EntityRef,
         relation: GoalRelation,
-        link_status: GoalLinkStatus = GoalLinkStatus.CANDIDATE,
+        link_status: GoalLinkStatus | None = None,
         slot: str | None = None,
         actor: AuthContext | None = None,
     ) -> GoalLink:
@@ -756,7 +763,6 @@ class GoalService(BaseService):
         actor: AuthContext | None,
     ) -> GoalLink:
         cleaned_slot = self._clean_slot(slot)
-        status = link_status or GoalLinkStatus.CANDIDATE
         for link in goal.links:
             if self._link_key(link) == (
                 target.entity_type,
@@ -764,14 +770,15 @@ class GoalService(BaseService):
                 relation,
                 cleaned_slot,
             ):
-                link.link_status = status
+                if link_status is not None:
+                    link.link_status = link_status
                 return link
         link = GoalLink(
             link_id=uuid4(),
             goal_id=goal.goal_id,
             target=target,
             relation=relation,
-            link_status=status,
+            link_status=link_status or GoalLinkStatus.CANDIDATE,
             slot=cleaned_slot,
             created_by=actor_user_id(actor),
             created_by_user_id=actor_user_fk(actor, self.repository),

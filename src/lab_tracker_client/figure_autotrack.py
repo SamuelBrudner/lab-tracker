@@ -40,7 +40,7 @@ from typing import Any
 
 from lab_tracker.models import NoteMetadataScalar
 from lab_tracker_client import figure as _figure
-from lab_tracker_client.client import LabTracker
+from lab_tracker_client.client import LabTracker, LTValidationError
 
 AUTOTRACK_ENV = "LAB_TRACKER_AUTOTRACK"
 IPYTHON_STARTUP_FILENAME = "50-lab-tracker-autotrack.py"
@@ -286,9 +286,15 @@ def ipython_startup_status() -> dict[str, Any]:
     path = ipython_startup_path()
     installed = False
     current = False
-    if path.exists():
-        content = path.read_text(encoding="utf-8")
-        installed = IPYTHON_STARTUP_BEGIN in content
+    if not path.is_symlink() and path.is_file():
+        content = path.read_text(encoding="utf-8", errors="replace")
+        lines = content.splitlines()
+        installed = bool(
+            lines
+            and lines[0] == IPYTHON_STARTUP_BEGIN
+            and lines[-1] == IPYTHON_STARTUP_END
+            and lines.count(IPYTHON_STARTUP_BEGIN) == lines.count(IPYTHON_STARTUP_END) == 1
+        )
         current = content == ipython_startup_source()
     return {
         "startup_file": str(path),
@@ -307,6 +313,11 @@ def install_ipython_startup(*, dry_run: bool = False, uninstall: bool = False) -
 
     path = ipython_startup_path()
     status = ipython_startup_status()
+    if path.is_symlink() or (path.exists() and not status["installed"]):
+        raise LTValidationError(
+            f"Refusing to change {path}. Lab Tracker cannot manage this existing "
+            "file or symbolic link."
+        )
     payload: dict[str, Any] = {
         "command": "setup-autotrack",
         "startup_file": str(path),
@@ -331,7 +342,8 @@ def install_ipython_startup(*, dry_run: bool = False, uninstall: bool = False) -
     )
     if not dry_run:
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(ipython_startup_source(), encoding="utf-8")
+        with path.open("w" if status["installed"] else "x", encoding="utf-8") as startup:
+            startup.write(ipython_startup_source())
     return payload
 
 

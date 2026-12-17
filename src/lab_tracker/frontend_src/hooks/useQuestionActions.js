@@ -1,5 +1,6 @@
 import { apiRequest } from "../shared/api.js";
 import { flashAfterRefresh } from "./flashAfterRefresh.js";
+import { useCreateRecord } from "./useCreateRecord.js";
 
 function useQuestionActions({
   token,
@@ -9,14 +10,14 @@ function useQuestionActions({
   setBusy,
   setFlash,
   questionText,
-  setQuestionText,
+  clearSavedQuestion,
   questionType,
   questionHypothesis,
-  setQuestionHypothesis,
   questionParentIds = [],
-  setQuestionParentIds = () => {},
 }) {
-  async function handleCreateQuestion(event) {
+  const createQuestion = useCreateRecord("/questions", "question", token);
+
+  async function handleCreateQuestion(event, draftId) {
     event.preventDefault();
     if (!selectedProjectId || !canWrite) {
       return;
@@ -30,29 +31,24 @@ function useQuestionActions({
     setFlash("", "");
     try {
       try {
-        await apiRequest("/questions", {
-          body: {
-            hypothesis: questionHypothesis.trim() || null,
-            project_id: selectedProjectId,
-            question_type: questionType,
-            parent_question_ids: questionParentIds,
-            text: questionText.trim(),
-          },
-          method: "POST",
-          token,
-        });
+        await createQuestion({
+          hypothesis: questionHypothesis.trim() || null,
+          project_id: selectedProjectId,
+          question_type: questionType,
+          parent_question_ids: questionParentIds,
+          text: questionText.trim(),
+        }, draftId);
       } catch (err) {
         setFlash("", err.message || "Failed to create question.");
         return;
       }
-      setQuestionText("");
-      setQuestionHypothesis("");
-      setQuestionParentIds([]);
+      clearSavedQuestion();
       await flashAfterRefresh({
         refresh: () => refreshProjectData(selectedProjectId),
         setFlash,
         success: "Question staged.",
       });
+      return true;
     } finally {
       setBusy(false);
     }

@@ -26,7 +26,7 @@ function SessionDetailCard({
 }) {
   const [actionError, setActionError] = useState("");
   const [promotionQuestionId, setPromotionQuestionId] = useState("");
-  const [promotionBusy, setPromotionBusy] = useState(false);
+  const [actionBusy, setActionBusy] = useState(false);
   // "closed" right after this page closed the session, "manual" from the
   // Debrief button; either way the debrief is optional and never blocks.
   const [debriefMode, setDebriefMode] = useState("");
@@ -36,6 +36,7 @@ function SessionDetailCard({
     loadError,
     loading,
     noteState,
+    refreshNotes,
     outputsState,
     primaryQuestion,
     project,
@@ -79,9 +80,10 @@ function SessionDetailCard({
   }, [promotionOptions, session]);
 
   async function handleCloseSession() {
-    if (!session || !canWrite) {
+    if (!session || !canWrite || actionBusy) {
       return;
     }
+    setActionBusy(true);
     setActionError("");
     try {
       const updated = await onCloseSession(session.session_id, session.project_id);
@@ -94,18 +96,20 @@ function SessionDetailCard({
       setDebriefMode("closed");
     } catch (err) {
       setActionError(err.message || "Failed to close session.");
+    } finally {
+      setActionBusy(false);
     }
   }
 
   async function handlePromoteSession() {
-    if (!session || !canWrite || !onPromoteSession) {
+    if (!session || !canWrite || actionBusy || !onPromoteSession) {
       return;
     }
     if (!promotionQuestionId) {
       setActionError("Pick a primary question to promote this session.");
       return;
     }
-    setPromotionBusy(true);
+    setActionBusy(true);
     setActionError("");
     try {
       const updated = await onPromoteSession(
@@ -121,7 +125,7 @@ function SessionDetailCard({
     } catch (err) {
       setActionError(err.message || "Failed to promote session.");
     } finally {
-      setPromotionBusy(false);
+      setActionBusy(false);
     }
   }
 
@@ -149,6 +153,7 @@ function SessionDetailCard({
               : "Session debrief"
           }
           onDone={() => setDebriefMode("")}
+          onSaved={refreshNotes}
         />
       ) : null}
 
@@ -202,7 +207,7 @@ function SessionDetailCard({
                   onChange={(event) => setPromotionQuestionId(event.target.value)}
                   disabled={
                     !canWrite ||
-                    promotionBusy ||
+                    actionBusy ||
                     activeQuestionState.loading ||
                     promotionOptions.length === 0
                   }
@@ -224,7 +229,7 @@ function SessionDetailCard({
               <button
                 type="button"
                 className="btn-primary"
-                disabled={!canWrite || promotionBusy || promotionOptions.length === 0 || !promotionQuestionId}
+                disabled={!canWrite || actionBusy || promotionOptions.length === 0 || !promotionQuestionId}
                 onClick={handlePromoteSession}
               >
                 Promote to scientific
@@ -239,6 +244,7 @@ function SessionDetailCard({
           {canWrite ? (
             <PhotoImportPanel
               token={token}
+              onFinished={refreshNotes}
               ownerId={ownerId}
               projectId={session.project_id}
               session={session}
@@ -277,7 +283,7 @@ function SessionDetailCard({
           <button
             type="button"
             className="btn-danger"
-            disabled={!canWrite}
+            disabled={!canWrite || actionBusy}
             onClick={handleCloseSession}
           >
             Close session

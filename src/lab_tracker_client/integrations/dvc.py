@@ -183,20 +183,25 @@ def pipeline_run_from_lock(
     raw = path.read_bytes()
     stages = parse_dvc_lock(raw.decode("utf-8"))
     root = path.parent
-    produced = {entry.path for stage in stages for entry in stage.outs}
-    declared_outputs: list[str | Mapping[str, Any]] = [
-        entry_pointer(entry, root=root, stage=stage.name, role="output")
-        for stage in stages
-        for entry in stage.outs
-    ]
+    # Compare local paths by the location recorded in the note, not the
+    # spelling in each stage. Remote object keys retain their own semantics.
+    produced: set[str] = set()
+    declared_outputs: list[str | Mapping[str, Any]] = []
+    for stage in stages:
+        for entry in stage.outs:
+            pointer = entry_pointer(entry, root=root, stage=stage.name, role="output")
+            produced.add(entry.path if pointer["kind"] == "remote" else pointer["uri"])
+            declared_outputs.append(pointer)
     free_inputs: list[str | Mapping[str, Any]] = []
     seen: set[str] = set()
     for stage in stages:
         for entry in stage.deps:
-            if entry.path in produced or entry.path in seen:
+            pointer = entry_pointer(entry, root=root, stage=stage.name, role="input")
+            key = entry.path if pointer["kind"] == "remote" else pointer["uri"]
+            if key in produced or key in seen:
                 continue
-            seen.add(entry.path)
-            free_inputs.append(entry_pointer(entry, root=root, stage=stage.name, role="input"))
+            seen.add(key)
+            free_inputs.append(pointer)
     lock_hash = hashlib.sha256(raw).hexdigest()
     return PipelineRun(
         engine="dvc",

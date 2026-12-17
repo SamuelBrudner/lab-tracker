@@ -76,8 +76,18 @@ The note body is capped at 60,000 characters. Note metadata carries
 `git_branch` (so a run links to an analysis at that commit through the
 existing exact-id proposals) and `watch_*` capture keys.
 
-One run is one event: reporting the same engine and run id again in the same
-checkout is a no-op (`"action": "already_captured"`).
+Reporting the same engine and run ID again in the same checkout and project
+returns `"action": "already_captured"`. Another project gets its own report.
+Extra fields that would replace a recorded value get a separate name. For
+example, `pipeline_extra_status` leaves `pipeline_status` intact.
+Without a Git remote, Lab Tracker uses the full folder path to tell local
+runs apart. For example, `a/results` and `b/results` can both report `batch-1`.
+Lab Tracker uses the full run ID to tell runs apart. For IDs longer than
+500 characters, the saved note shows a shortened value with a hash suffix.
+Use a plain file path or a file URI for local artifacts. A literal percent
+sign in a file name is written as `%25` in a URI.
+A URI such as `file://cluster/results/table.csv` stays a remote pointer.
+The client skips local hashing and strips URL parameters from Kedro titles.
 
 ## Generic: `lt pipeline report`
 
@@ -101,7 +111,7 @@ lt pipeline report --engine generic --status success \
 | `--project` / `--session` / `--question` | declared project, session (UUID or `LT-` link code; default: the checkout's active session) and question target |
 | `--label`, `--summary`, `--tag` | human context |
 | `--cwd` | pipeline working directory; relative paths resolve here |
-| `--hash-max-bytes`, `--max-artifacts` | the caps described above |
+| `--hash-max-bytes`, `--max-artifacts` | the caps described above. Use `--hash-max-bytes 0` to skip hashing nonempty files. |
 | `--no-drain` | queue only; skip the best-effort sync |
 | `--request-draft` | ask for a graph draft for this run's note when it syncs |
 | `--fail-silent` | exit 0 with no output on any error — use it in hooks |
@@ -133,9 +143,11 @@ onerror:
 
 Snakemake hands these handlers `log`, the run's log file
 (`.snakemake/log/<start>.snakemake.log`). `report` derives the declared
-inputs and outputs from it: outputs are the outputs of jobs that finished;
-inputs are the executed jobs' inputs that no executed job produced
-(aggregate target rules without outputs, like `rule all`, are ignored). When
+inputs and outputs from it. It records the outputs of finished jobs.
+Only files that came from outside the run count as inputs. For example, if
+one step writes `stage.csv` and the next reads `./stage.csv`, the report counts
+that file once as an output. It skips target rules without outputs, such as
+`rule all`. When
 the log names no jobs (`--quiet`), it falls back to the `.snakemake/metadata`
 records whose end time is after the run started. Explicit `inputs=` and
 `outputs=` arguments override both. The run id and start time come from the
@@ -190,11 +202,13 @@ lt pipeline nextflow --trace results/pipeline_info/trace.txt \
 exit "$status"
 ```
 
-`lt pipeline nextflow` reads the tab-separated trace (any column order; it
-needs `name` and `status`), uses each task's **last** attempt (a retried
+`lt pipeline nextflow` reads the full tab-separated trace (any column order; it
+needs `name` and `status`), groups attempts by process and task name, uses
+each task's **last** attempt (a retried
 failure counts as its retry's outcome), counts completed, cached, failed and
 aborted tasks per process, names the failed tasks, and takes the first
-`submit` and last `complete` times when those columns exist. Without
+`submit` and last `complete` times when those columns exist. It accounts for
+UTC offsets when a run crosses a clock change. Without
 `--status` the status is `error` if any task's last attempt failed; a
 workflow using `errorStrategy 'ignore'` can succeed anyway, so pass the real
 status when you have it. The trace does not list published files — pass them
@@ -241,6 +255,8 @@ every stage's `outs`; declared inputs are the `deps` no stage produces. The
 default run id is derived from the lock file's content, so reporting an
 unchanged lock twice records one run. Paths resolve relative to the lock
 file's directory (a stage `wdir` from `dvc.yaml` is not in the lock).
+An output named `stage.csv` consumed later as `./stage.csv` is an
+intermediate file. It stays out of the external input count.
 
 `dvc.lock` is YAML and PyYAML is not a Lab Tracker dependency: the client
 uses PyYAML when it is installed and otherwise a built-in reader for the

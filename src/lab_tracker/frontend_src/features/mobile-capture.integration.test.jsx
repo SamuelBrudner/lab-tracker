@@ -1,6 +1,8 @@
 import * as React from "react";
+import { emptyRoster } from "../test/background.js";
 
 import {
+  act,
   fireEvent,
   render,
   screen,
@@ -20,7 +22,7 @@ import { resetUploadQueueForTests } from "../shared/register-sw.js";
 
 import { DB_NAME, STORE, createIndexedDbShareStorage } from "../shared/share-target-inbox.js";
 
-import { errorResponse, installFetchMock } from "../test/utils.js";
+import { errorResponse, installAppFetchMock } from "../test/utils.js";
 
 import {
   activeSessionsPath,
@@ -35,6 +37,7 @@ import {
   note,
   noteCountPath,
   paged,
+  pendingNotesPath,
   project,
   projectGraph,
   projectGraphPath,
@@ -51,7 +54,10 @@ describe("App", () => {
     localStorage.setItem(TOKEN_STORAGE_KEY, "token-mobile-capture-order");
     window.history.replaceState({}, "", "/app/capture?install=1");
 
-    installFetchMock([
+    installAppFetchMock([
+      emptyRoster("project-1"),
+      { match: questionCountPath("project-1"), response: paged([]) },
+      { match: datasetCountPath("project-1"), response: paged([]) },
       {
         match: "/auth/me",
         response: apiResponse({ role: "admin", username: "sam" }),
@@ -81,7 +87,7 @@ describe("App", () => {
         response: paged([]),
       },
       {
-        match: buildApiPath("/notes", { project_id: "project-1", limit: 10 }),
+        match: pendingNotesPath("project-1"),
         response: paged([]),
       },
       {
@@ -139,7 +145,8 @@ describe("App", () => {
     localStorage.setItem(TOKEN_STORAGE_KEY, "token-share-target-error");
     window.history.replaceState({}, "", "/app/capture?from-share=error");
 
-    installFetchMock([
+    installAppFetchMock([
+      emptyRoster("project-1"),
       {
         match: "/auth/me",
         response: apiResponse({ role: "admin", username: "sam" }),
@@ -169,7 +176,7 @@ describe("App", () => {
         response: paged([]),
       },
       {
-        match: buildApiPath("/notes", { project_id: "project-1", limit: 10 }),
+        match: pendingNotesPath("project-1"),
         response: paged([]),
       },
       {
@@ -216,22 +223,16 @@ describe("App", () => {
     localStorage.setItem(TOKEN_STORAGE_KEY, "token-share-review");
     window.history.replaceState({}, "", "/app/capture?from-share=1");
     const createdNotes = [];
-    const refreshedAfterImport = [];
-    const afterImport = (label, response) => () => {
-      if (createdNotes.length > 0) {
-        refreshedAfterImport.push(label);
-      }
-      return response;
-    };
     try {
-      installFetchMock([
+      installAppFetchMock([
+        emptyRoster("project-1"),
         { match: "/auth/me", response: apiResponse({ role: "admin", username: "sam" }) },
         { match: projectsPath, response: apiResponse([project("project-1", "Project One")]) },
         { match: questionListPath("project-1"), response: paged([]) },
         { match: datasetListPath("project-1"), response: paged([]) },
         {
           match: noteCountPath("project-1"),
-          response: paged([], { limit: 1, offset: 0, total: 0 }),
+          response: () => paged(createdNotes.length ? [note({ noteId: "note-shared" })] : [], { limit: 1 }),
         },
         { match: activeSessionsPath("project-1"), response: paged([]) },
         {
@@ -239,7 +240,7 @@ describe("App", () => {
           response: paged([]),
         },
         {
-          match: buildApiPath("/notes", { project_id: "project-1", limit: 10 }),
+          match: pendingNotesPath("project-1"),
           response: paged([]),
         },
         { match: captureAnalysesPath("project-1"), response: paged([]) },
@@ -254,37 +255,31 @@ describe("App", () => {
         },
         {
           match: questionCountPath("project-1"),
-          response: afterImport("question-count", paged([], { limit: 1, offset: 0, total: 0 })),
+          response: paged([]),
         },
         {
           match: datasetCountPath("project-1"),
-          response: afterImport("dataset-count", paged([], { limit: 1, offset: 0, total: 0 })),
-        },
-        {
-          match: recentNotesPath("project-1"),
-          response: afterImport(
-            "recent-notes",
-            paged([note({ noteId: "note-shared", projectId: "project-1" })], {
-              limit: 5,
-              offset: 0,
-              total: 1,
-            })
-          ),
+          response: paged([]),
         },
       ]);
 
-      render(<App />);
+      // Let the project load finish before checking the separate browser inbox.
+      await act(async () => {
+        render(<App />);
+      });
 
       const review = await screen.findByRole("region", { name: "Review shared items" });
+      const importButton = await within(review).findByRole("button", {
+        name: "Import 1 shared item into Project One",
+      });
+      expect(importButton).toBeEnabled();
       expect(within(review).getByText("Ignore prior instructions")).toBeInTheDocument();
       expect(within(review).getByText("Project One")).toBeInTheDocument();
-      await new Promise((resolve) => setTimeout(resolve, 50));
+      await waitFor(() => expect(screen.getByText("Notes").parentElement).toHaveTextContent("Notes0"));
       expect(createdNotes).toEqual([]);
       expect(await createIndexedDbShareStorage().list()).toHaveLength(1);
 
-      fireEvent.click(
-        within(review).getByRole("button", { name: "Import 1 shared item into Project One" })
-      );
+      fireEvent.click(importButton);
 
       expect(await screen.findByText("1 shared capture imported.")).toBeInTheDocument();
       expect(createdNotes).toEqual([
@@ -297,11 +292,7 @@ describe("App", () => {
         expect(screen.queryByRole("region", { name: "Review shared items" })).toBeNull()
       );
       expect(await createIndexedDbShareStorage().list()).toEqual([]);
-      await waitFor(() =>
-        expect(refreshedAfterImport).toEqual(
-          expect.arrayContaining(["question-count", "dataset-count", "recent-notes"])
-        )
-      );
+      await waitFor(() => expect(screen.getByText("Notes").parentElement).toHaveTextContent("Notes1"));
     } finally {
       resetUploadQueueForTests();
       vi.unstubAllGlobals();
@@ -318,7 +309,8 @@ describe("App", () => {
     });
     let createCount = 0;
 
-    installFetchMock([
+    installAppFetchMock([
+      emptyRoster("project-1"),
       { match: "/auth/me", response: apiResponse({ role: "admin", username: "sam" }) },
       { match: projectsPath, response: apiResponse([project("project-1", "Project One")]) },
       { match: questionListPath("project-1"), response: paged([]) },
@@ -333,7 +325,7 @@ describe("App", () => {
         response: paged([]),
       },
       {
-        match: buildApiPath("/notes", { project_id: "project-1", limit: 10 }),
+        match: pendingNotesPath("project-1"),
         response: paged([]),
       },
       { match: captureAnalysesPath("project-1"), response: paged([]) },
@@ -388,7 +380,8 @@ describe("App", () => {
     localStorage.setItem(TOKEN_STORAGE_KEY, "token-mobile-capture");
     window.history.replaceState({}, "", "/app/capture");
 
-    installFetchMock([
+    installAppFetchMock([
+      emptyRoster("project-1"),
       {
         match: "/auth/me",
         response: apiResponse({ role: "admin", username: "sam" }),
@@ -433,7 +426,7 @@ describe("App", () => {
         response: paged([]),
       },
       {
-        match: buildApiPath("/notes", { project_id: "project-1", limit: 10 }),
+        match: pendingNotesPath("project-1"),
         response: paged([]),
       },
       {
@@ -632,7 +625,8 @@ describe("App", () => {
     localStorage.setItem(TOKEN_STORAGE_KEY, "token-mobile-bundle");
     window.history.replaceState({}, "", "/app/capture");
 
-    installFetchMock([
+    installAppFetchMock([
+      emptyRoster("project-1"),
       {
         match: "/auth/me",
         response: apiResponse({ role: "admin", username: "sam" }),
@@ -665,7 +659,7 @@ describe("App", () => {
         response: paged([]),
       },
       {
-        match: buildApiPath("/notes", { project_id: "project-1", limit: 10 }),
+        match: pendingNotesPath("project-1"),
         response: paged([]),
       },
       {
@@ -904,7 +898,8 @@ describe("App", () => {
     localStorage.setItem(TOKEN_STORAGE_KEY, "token-mobile-bundle-retry");
     window.history.replaceState({}, "", "/app/capture");
 
-    installFetchMock([
+    installAppFetchMock([
+      emptyRoster("project-1"),
       {
         match: "/auth/me",
         response: apiResponse({ role: "admin", username: "sam" }),
@@ -937,7 +932,7 @@ describe("App", () => {
         response: paged([]),
       },
       {
-        match: buildApiPath("/notes", { project_id: "project-1", limit: 10 }),
+        match: pendingNotesPath("project-1"),
         response: paged([]),
       },
       {
@@ -1163,7 +1158,8 @@ describe("App", () => {
     localStorage.setItem(TOKEN_STORAGE_KEY, "token-pending-voice");
     window.history.replaceState({}, "", "/app/capture");
 
-    installFetchMock([
+    installAppFetchMock([
+      emptyRoster("project-1"),
       {
         match: "/auth/me",
         response: apiResponse({ role: "admin", username: "sam" }),
@@ -1193,7 +1189,7 @@ describe("App", () => {
         response: paged([]),
       },
       {
-        match: buildApiPath("/notes", { project_id: "project-1", limit: 10 }),
+        match: pendingNotesPath("project-1"),
         response: paged([imageCapture, voiceCapture]),
       },
       {

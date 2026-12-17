@@ -9,6 +9,7 @@ function Dashboard({
   datasetCount,
   noteCount,
   selectedProjectId,
+  projectLocked = false,
   onSelectedProjectChange,
   canWrite,
   busy,
@@ -21,6 +22,7 @@ function Dashboard({
   onOpenGraph = () => {},
   onOpenBatches = () => {},
   projectMembers = [],
+  membersError = "",
   canManageProjectMembers = false,
   memberUsername = "",
   memberRole = "contributor",
@@ -60,7 +62,7 @@ function Dashboard({
 
       <label>
         Active project
-        <select value={selectedProjectId} onChange={onSelectedProjectChange}>
+        <select disabled={projectLocked} value={selectedProjectId} onChange={onSelectedProjectChange}>
           <option value="">Select a project</option>
           {projects.map((project) => (
             <option key={project.project_id} value={project.project_id}>
@@ -83,7 +85,7 @@ function Dashboard({
         </button>
       </div>
 
-      <form className="form" onSubmit={onCreateProject}>
+      <form className="form" onSubmit={descriptionDraft.onSubmit(onCreateProject)}>
         <h3>New Project</h3>
         <label>
           Name
@@ -128,7 +130,9 @@ function Dashboard({
 
       <section className="form">
         <h3>Project Members</h3>
-        {projectMembers.length > 0 ? (
+        {membersError ? (
+          <p className="flash error">{membersError}</p>
+        ) : projectMembers.length > 0 ? (
           <div className="stack">
             {projectMembers.map((member) => (
               <article className="item" key={member.membership_id}>

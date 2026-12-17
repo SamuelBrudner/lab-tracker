@@ -24,6 +24,18 @@ All three follow the rules of the original figure autotrack:
   (`.lab-tracker/outbox/watch`), which `lt watch run` or `lt outbox sync`
   drains later.
 
+For a file you already saved, `lt capture file plot.png --output result.json`
+puts the capture result in a separate file. The command rejects an output
+path that points to the original file. In Python, `capture()` accepts a list
+or an iterator of patterns for the files to collect.
+
+`capture()` and `capture_figures()` skip links that lead outside the chosen
+folder. They detect a replacement even when the size and timestamp stay the
+same. By default, the resolved file URI identifies the file, so two folders
+can each contain a distinct `plot.png`. To continue using older relative
+IDs, pass `logical_prefix=""`. Use the same named prefix across checkouts
+to group matching relative paths. Existing notes stay in place.
+
 ## Setup
 
 | Piece | Command | Writes |
@@ -38,6 +50,10 @@ fails. Without `--jupyter` or `--scripts`, `lt setup autotrack` manages only
 the IPython startup file, exactly as before; with them it manages only the
 named pieces. `lt setup status` reports all three under `autotrack`
 (`installed`, `up_to_date`, and for the new pieces `jupyter` and `scripts`).
+
+Setup leaves symbolic links and shared files alone, even during uninstall.
+If you added a personal script, a line in the Python `.pth` file or an extra
+Jupyter setting, move your additions to a separate file before running setup.
 
 Two installation details matter:
 
@@ -72,6 +88,9 @@ JPEG) bytes the kernel sent to the notebook; nothing is rendered twice.
   the SHA-256 of its source), and the figure's order in the cell. A re-run
   lands on the same staged note; changed bytes mark it
   `figure_review_bytes_stale`, exactly like re-saving a file to the same path.
+  Restoring the original bytes clears that warning. Saved files outside the
+  working folder use their full paths, so two plots named `plot.png` in
+  separate folders get separate notes.
   (The server refuses a capture-id replay whose fields differ, and every
   capture has a new observed-at time, so the client looks up the note that
   capture id made, first in a per-process cache, then among the project's
@@ -85,7 +104,11 @@ JPEG) bytes the kernel sent to the notebook; nothing is rendered twice.
   `supersedes_capture_note_id` and `supersedes_capture_note_status`, so the
   new version enters review next to the curated record. A later identical
   save coalesces onto that new note. This applies to every automatic capture
-  path (file saves, inline displays, `plt.show()`, `lt capture file`).
+  path (file saves, inline displays, `plt.show()`, `lt capture file`),
+  including captures that sync after an outage.
+- **Resaving a display.** The first capture keeps its session label and
+  link. If you restore an earlier image while offline, syncing that save
+  updates the current hash even when those bytes were uploaded before.
 - **Notebook path.** From `JPY_SESSION_NAME` (set by Jupyter Server), else VS
   Code's `__vsc_ipynb_file__`, else `unknown` (the kernel's folder anchors the
   project binding).
@@ -95,9 +118,10 @@ JPEG) bytes the kernel sent to the notebook; nothing is rendered twice.
   `notebook_cell_id` (when known), and `notebook_figure_index`, plus the usual
   evidence, host, run, and session keys. The source URI is the notebook's
   `file://` URI with a `#display=<cell>/figure-<n>` fragment.
-- **No files on a live capture.** The bytes go straight to the server. Only
-  when the server is unreachable are they written, once per distinct content,
-  to the outbox's private `blobs/` folder so the queued event can deliver them.
+- **No files on a live capture.** The bytes go straight to the server. If
+  the server is unreachable, the outbox keeps the same upload in `blobs/`.
+  For a figure above the 2 MB limit, it keeps a smaller preview or a text
+  pointer. Both keep the original figure's hash in the note metadata.
 
 Not captured: SVG-only or PDF-only inline formats (the server refuses SVG),
 interactive widget backends (`ipympl`), and GUI windows from a terminal
@@ -106,7 +130,7 @@ IPython session (saves are still captured there).
 ## Notebook saves as daily pages
 
 The Jupyter save hook (`lab_tracker_client.notebook_capture.post_save_hook`)
-turns a day of saves of one notebook into **one** staged note, a lab-notebook
+turns a day of saves of one notebook into **one** staged note per project, a lab-notebook
 page. For a `.ipynb` saved in a bound checkout it writes a staged-note event
 to the checkout's watch outbox whose markdown body holds:
 
@@ -130,7 +154,9 @@ stalls the server; their page is the pointer alone. Note metadata carries
 `notebook_local_day`, `notebook_saved_at`, and `notebook_page=True`; the
 evidence capture kind is `notebook` and the provider `jupyter-notebook`.
 
-**Coalescing.** There is at most one pending page per notebook per local day.
+**Coalescing.** Each project has at most one pending page per notebook per local day.
+Switching projects leaves the first project's pending page in place.
+Two notebooks with the same name in different folders get separate pages.
 Each save replaces the pending page (a save with unchanged bytes writes
 nothing). The page carries `payload.deliver_after`, the next local midnight,
 and the watch sync (`lt watch run`, `lt watch sync`, `lt outbox sync`) leaves

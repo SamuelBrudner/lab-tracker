@@ -24,6 +24,9 @@ attempt count. Every lease counts as an attempt, so a delivery whose worker
 keeps dying before it reports a result is marked `failed` once its lease
 expires with `LAB_TRACKER_REVIEW_EMAIL_MAX_ATTEMPTS` attempts used. The next
 claim logs a warning naming each delivery it marks failed this way.
+Workers use their current attempt limit for new mail and queued retries. If
+the limit drops, the next poll marks exhausted retries failed and leaves
+active attempts alone.
 
 `accepted` means the provider accepted the submission. It does not prove inbox
 delivery; that would require provider delivery webhooks.
@@ -35,7 +38,9 @@ mailbox, and enable **Email me when my review is ready**. Project-level default
 rows cannot receive email because they have no recipient identity. The app
 rechecks the preference and address immediately before each provider attempt,
 so opting out or changing the address cancels an already queued stale
-delivery.
+delivery. The worker also checks that the review is still assigned to the
+recipient and that they can still read its project. If either check fails,
+the worker marks the alert failed and continues to the next message.
 
 ## Signed links
 

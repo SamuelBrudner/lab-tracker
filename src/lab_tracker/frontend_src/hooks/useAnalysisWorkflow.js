@@ -2,9 +2,19 @@ import * as React from "react";
 
 import { apiRequest, buildApiPath, fetchAllPages } from "../shared/api.js";
 
+import { useCreateRecord } from "./useCreateRecord.js";
+import { useProjectRequest } from "./useProjectRequest.js";
+import { useProjectDraft } from "./useProjectWorkspaceForms.js";
+
 const { useCallback, useEffect, useRef, useState } = React;
 
 const RECENT_COMMITTED_LIMIT = 5;
+const EMPTY_ANALYSIS = {
+  analysisDatasetIds: [],
+  analysisCodeVersion: "",
+  analysisMethodHash: "",
+  analysisEnvironmentHash: "",
+};
 
 function timestampValue(item) {
   return Date.parse(item?.updated_at || item?.created_at || "") || 0;
@@ -23,25 +33,19 @@ function useAnalysisWorkflow({ token, canWrite, selectedProjectId, setBusy, setF
   const [analysisError, setAnalysisError] = useState("");
   const [visualizationStates, setVisualizationStates] = useState({});
 
-  const [analysisDatasetIds, setAnalysisDatasetIds] = useState([]);
-  const [analysisCodeVersion, setAnalysisCodeVersion] = useState("");
-  const [analysisMethodHash, setAnalysisMethodHash] = useState("");
-  const [analysisEnvironmentHash, setAnalysisEnvironmentHash] = useState("");
+  const createAnalysis = useCreateRecord("/analyses", "analysis", token);
+  const { draft, edit, clearSaved } = useProjectDraft(selectedProjectId, EMPTY_ANALYSIS);
+  const { analysisDatasetIds, analysisCodeVersion, analysisMethodHash, analysisEnvironmentHash } = draft;
 
-  const analysisRequestRef = useRef(0);
+  const startRequest = useProjectRequest(selectedProjectId, token, enabled);
   const visualizationRequestRef = useRef({});
 
   const refreshAnalysisData = useCallback(
     async (projectId = selectedProjectId) => {
-      if (!projectId) {
-        setAnalysisError("");
-        setStagedAnalyses([]);
-        setRecentCommittedAnalyses([]);
+      const isCurrent = startRequest(projectId);
+      if (!isCurrent) {
         return { recentCommitted: [], staged: [] };
       }
-
-      const requestId = analysisRequestRef.current + 1;
-      analysisRequestRef.current = requestId;
       setAnalysisLoading(true);
       setAnalysisError("");
       try {
@@ -68,7 +72,7 @@ function useAnalysisWorkflow({ token, canWrite, selectedProjectId, setBusy, setF
           RECENT_COMMITTED_LIMIT
         );
 
-        if (analysisRequestRef.current !== requestId) {
+        if (!isCurrent()) {
           return {
             recentCommitted: nextCommittedAnalyses,
             staged: nextStagedAnalyses,
@@ -82,7 +86,7 @@ function useAnalysisWorkflow({ token, canWrite, selectedProjectId, setBusy, setF
           staged: nextStagedAnalyses,
         };
       } catch (err) {
-        if (analysisRequestRef.current === requestId) {
+        if (isCurrent()) {
           const nextError = err.message || "Unable to load analysis work.";
           setAnalysisError(nextError);
           setStagedAnalyses([]);
@@ -94,12 +98,12 @@ function useAnalysisWorkflow({ token, canWrite, selectedProjectId, setBusy, setF
           staged: [],
         };
       } finally {
-        if (analysisRequestRef.current === requestId) {
+        if (isCurrent()) {
           setAnalysisLoading(false);
         }
       }
     },
-    [selectedProjectId, setFlash, token]
+    [selectedProjectId, setFlash, startRequest, token]
   );
 
   const loadVisualizations = useCallback(
@@ -169,17 +173,14 @@ function useAnalysisWorkflow({ token, canWrite, selectedProjectId, setBusy, setF
   );
 
   useEffect(() => {
-    setAnalysisDatasetIds([]);
-    setAnalysisCodeVersion("");
-    setAnalysisMethodHash("");
-    setAnalysisEnvironmentHash("");
+    setStagedAnalyses([]);
+    setRecentCommittedAnalyses([]);
     visualizationRequestRef.current = {};
     setVisualizationStates({});
   }, [selectedProjectId, token]);
 
   useEffect(() => {
     if (!enabled || !selectedProjectId) {
-      analysisRequestRef.current += 1;
       setAnalysisLoading(false);
       setAnalysisError("");
       setStagedAnalyses([]);
@@ -211,21 +212,14 @@ function useAnalysisWorkflow({ token, canWrite, selectedProjectId, setBusy, setF
     setBusy(true);
     setFlash("", "");
     try {
-      await apiRequest("/analyses", {
-        body: {
-          code_version: analysisCodeVersion.trim(),
-          dataset_ids: analysisDatasetIds,
-          environment_hash: analysisEnvironmentHash.trim() || null,
-          method_hash: analysisMethodHash.trim(),
-          project_id: selectedProjectId,
-        },
-        method: "POST",
-        token,
+      await createAnalysis({
+        code_version: analysisCodeVersion.trim(),
+        dataset_ids: analysisDatasetIds,
+        environment_hash: analysisEnvironmentHash.trim() || null,
+        method_hash: analysisMethodHash.trim(),
+        project_id: selectedProjectId,
       });
-      setAnalysisDatasetIds([]);
-      setAnalysisCodeVersion("");
-      setAnalysisMethodHash("");
-      setAnalysisEnvironmentHash("");
+      clearSaved();
       await refreshAnalysisData(selectedProjectId);
       setFlash("Analysis staged.");
     } catch (err) {
@@ -290,10 +284,10 @@ function useAnalysisWorkflow({ token, canWrite, selectedProjectId, setBusy, setF
     loadVisualizations,
     recentCommittedAnalyses,
     refreshAnalysisData,
-    setAnalysisCodeVersion,
-    setAnalysisDatasetIds,
-    setAnalysisEnvironmentHash,
-    setAnalysisMethodHash,
+    setAnalysisCodeVersion: edit("analysisCodeVersion"),
+    setAnalysisDatasetIds: edit("analysisDatasetIds"),
+    setAnalysisEnvironmentHash: edit("analysisEnvironmentHash"),
+    setAnalysisMethodHash: edit("analysisMethodHash"),
     stagedAnalyses,
     visualizationStates,
   };

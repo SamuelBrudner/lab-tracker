@@ -36,9 +36,7 @@ def _write_tool(
         payload = call(client)
         return with_next_action(payload, hint) if hint is not None else payload
     except (LabTrackerAPIUnavailableError, httpx.HTTPError) as exc:
-        return lab_tracker_unavailable(
-            tool_name, detail=str(exc), **connection_error_metadata(exc)
-        )
+        return lab_tracker_unavailable(tool_name, detail=str(exc), **connection_error_metadata(exc))
     except LabTrackerAPIError as exc:
         return lab_tracker_api_error(tool_name, exc)
     finally:
@@ -460,10 +458,13 @@ def lab_tracker_link_node_to_goal(
     entity_type: str,
     entity_id: str,
     relation: str,
-    link_status: str | None = "candidate",
+    link_status: str | None = None,
     slot: str | None = None,
 ) -> JsonObject:
-    """Tag an existing graph node in relation to a goal/output."""
+    """Tag an existing graph node in relation to a goal/output.
+
+    Omit link_status to keep any prior decision. New links start as candidates.
+    """
     return _write_tool(
         "lab_tracker_link_node_to_goal",
         lambda client: client.link_node_to_goal(
@@ -521,8 +522,7 @@ def lab_tracker_request_graph_draft(
         ),
         hint=next_action(
             "lab_tracker_list_my_drafts",
-            "The proposal lands in the human review queue; list it, never accept or "
-            "commit it.",
+            "The proposal lands in the human review queue; list it, never accept or commit it.",
         ),
     )
 
@@ -616,8 +616,28 @@ def _accept_each(client: Any, change_set_id: str, operation_ids: list[str]) -> J
                 }
             )
             continue
-        accepted.append(operation_id)
-        change_set = payload.get("data") if isinstance(payload, dict) else None
+        # A successful PATCH can save a validation error and leave the proposal open.
+        change_set = payload.get("data")
+        operation = next(
+            (
+                item
+                for item in (change_set or {}).get("operations", [])
+                if item["operation_id"] == operation_id.lower()
+            ),
+            None,
+        )
+        if operation and operation["status"] == "accepted":
+            accepted.append(operation_id)
+            continue
+        error = (operation or {}).get("error_metadata") or {}
+        refused.append(
+            {
+                "operation_id": operation_id,
+                "code": "validation_error" if error.get("message") else "acceptance_unconfirmed",
+                "message": error.get("message") or "The draft did not confirm acceptance.",
+                "status_code": None,
+            }
+        )
     return {"data": {"accepted": accepted, "refused": refused, "change_set": change_set}}
 
 
@@ -811,9 +831,7 @@ def register_hosted_write_tools(server: Any) -> None:
         if tool in LOCAL_FILE_WRITE_TOOLS:
             continue
         implementation = (
-            _hosted_record_evidence_bundle
-            if tool is lab_tracker_record_evidence_bundle
-            else tool
+            _hosted_record_evidence_bundle if tool is lab_tracker_record_evidence_bundle else tool
         )
         server.tool(
             name=tool.__name__,

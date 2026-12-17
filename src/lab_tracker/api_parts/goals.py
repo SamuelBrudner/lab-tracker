@@ -1,122 +1,68 @@
-"""Per-domain delegation mixins for LabTrackerAPI.
-
-Split out of api.py to keep the facade file cohesive and give each domain
-its own edit locality. These are mixins: LabTrackerAPI inherits them, so
-``self`` exposes the composed services and the usage-telemetry helpers
-(``_with_usage_event``, ``record_usage_event``) defined on the facade.
-"""
+"""Goals on the public LabTrackerAPI."""
 
 from __future__ import annotations
 
-from collections.abc import Callable
-from typing import TYPE_CHECKING, Any, TypeVar
-from uuid import UUID
-
-from lab_tracker.api_parts._base import _first_uuid
-from lab_tracker.auth import AuthContext
-from lab_tracker.models import (
-    Goal,
-    UsageEventResourceType,
-    UsageEventVerb,
-)
-
-if TYPE_CHECKING:
-    from lab_tracker.services import GoalService
-
-UsageResultT = TypeVar("UsageResultT")
+from lab_tracker.api_parts._base import expose, tracked
+from lab_tracker.models import UsageEventResourceType, UsageEventVerb
+from lab_tracker.services import GoalService
 
 
 class GoalsApiMixin:
-    if TYPE_CHECKING:
-        goals: GoalService
+    create_goal = tracked(
+        lambda api: api.goals,
+        GoalService.create_goal,
+        verb=UsageEventVerb.CREATE,
+        resource_type=UsageEventResourceType.GOAL,
+        resource_id_attr="goal_id",
+    )
 
-        def _with_usage_event(
-            self,
-            action: Callable[[], UsageResultT],
-            *,
-            verb: UsageEventVerb,
-            resource_type: UsageEventResourceType,
-            actor: AuthContext | None = None,
-            resource_id: UUID | None = None,
-            project_id: UUID | None = None,
-            resource_id_attr: str | None = None,
-            project_id_attr: str | None = "project_id",
-        ) -> UsageResultT: ...
+    get_goal = expose(lambda api: api.goals, GoalService.get_goal)
 
-    def create_goal(self, *args: Any, **kwargs: Any) -> Any:
-        return self._with_usage_event(
-            lambda: self.goals.create_goal(*args, **kwargs),
-            verb=UsageEventVerb.CREATE,
-            resource_type=UsageEventResourceType.GOAL,
-            actor=kwargs.get("actor"),
-            resource_id_attr="goal_id",
-        )
+    require_goal_read = expose(lambda api: api.goals, GoalService.require_goal_read)
 
-    def get_goal(self, goal_id: UUID) -> Goal:
-        return self.goals.get_goal(goal_id)
+    list_goals = expose(lambda api: api.goals, GoalService.list_goals)
 
-    def require_goal_read(
-        self,
-        goal: Goal,
-        *,
-        actor: AuthContext | None = None,
-    ) -> set[UUID]:
-        return self.goals.require_goal_read(goal, actor=actor)
+    update_goal = tracked(
+        lambda api: api.goals,
+        GoalService.update_goal,
+        verb=UsageEventVerb.UPDATE,
+        resource_type=UsageEventResourceType.GOAL,
+        resource_id_arg="goal_id",
+    )
 
-    def list_goals(self, *args: Any, **kwargs: Any) -> Any:
-        return self.goals.list_goals(*args, **kwargs)
+    delete_goal = tracked(
+        lambda api: api.goals,
+        GoalService.delete_goal,
+        verb=UsageEventVerb.DELETE,
+        resource_type=UsageEventResourceType.GOAL,
+        resource_id_arg="goal_id",
+    )
 
-    def update_goal(self, *args: Any, **kwargs: Any) -> Any:
-        return self._with_usage_event(
-            lambda: self.goals.update_goal(*args, **kwargs),
-            verb=UsageEventVerb.UPDATE,
-            resource_type=UsageEventResourceType.GOAL,
-            actor=kwargs.get("actor"),
-            resource_id=_first_uuid(args),
-            resource_id_attr="goal_id",
-        )
+    link_node_to_goal = tracked(
+        lambda api: api.goals,
+        GoalService.link_node_to_goal,
+        verb=UsageEventVerb.CREATE,
+        resource_type=UsageEventResourceType.GOAL_LINK,
+        resource_id_attr="link_id",
+        project_id_attr=None,
+    )
 
-    def delete_goal(self, *args: Any, **kwargs: Any) -> Any:
-        return self._with_usage_event(
-            lambda: self.goals.delete_goal(*args, **kwargs),
-            verb=UsageEventVerb.DELETE,
-            resource_type=UsageEventResourceType.GOAL,
-            actor=kwargs.get("actor"),
-            resource_id=_first_uuid(args),
-            resource_id_attr="goal_id",
-        )
+    update_goal_link = tracked(
+        lambda api: api.goals,
+        GoalService.update_goal_link,
+        verb=UsageEventVerb.UPDATE,
+        resource_type=UsageEventResourceType.GOAL_LINK,
+        resource_id_arg="link_id",
+        project_id_attr=None,
+    )
 
-    def link_node_to_goal(self, *args: Any, **kwargs: Any) -> Any:
-        return self._with_usage_event(
-            lambda: self.goals.link_node_to_goal(*args, **kwargs),
-            verb=UsageEventVerb.CREATE,
-            resource_type=UsageEventResourceType.GOAL_LINK,
-            actor=kwargs.get("actor"),
-            resource_id_attr="link_id",
-            project_id_attr=None,
-        )
+    delete_goal_link = tracked(
+        lambda api: api.goals,
+        GoalService.delete_goal_link,
+        verb=UsageEventVerb.DELETE,
+        resource_type=UsageEventResourceType.GOAL_LINK,
+        resource_id_arg="link_id",
+        project_id_attr=None,
+    )
 
-    def update_goal_link(self, *args: Any, **kwargs: Any) -> Any:
-        return self._with_usage_event(
-            lambda: self.goals.update_goal_link(*args, **kwargs),
-            verb=UsageEventVerb.UPDATE,
-            resource_type=UsageEventResourceType.GOAL_LINK,
-            actor=kwargs.get("actor"),
-            resource_id=_first_uuid(args),
-            resource_id_attr="link_id",
-            project_id_attr=None,
-        )
-
-    def delete_goal_link(self, *args: Any, **kwargs: Any) -> Any:
-        return self._with_usage_event(
-            lambda: self.goals.delete_goal_link(*args, **kwargs),
-            verb=UsageEventVerb.DELETE,
-            resource_type=UsageEventResourceType.GOAL_LINK,
-            actor=kwargs.get("actor"),
-            resource_id=_first_uuid(args),
-            resource_id_attr="link_id",
-            project_id_attr=None,
-        )
-
-    def list_node_goals(self, *args: Any, **kwargs: Any) -> Any:
-        return self.goals.list_node_goals(*args, **kwargs)
+    list_node_goals = expose(lambda api: api.goals, GoalService.list_node_goals)

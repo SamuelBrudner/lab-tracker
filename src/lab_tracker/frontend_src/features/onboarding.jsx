@@ -1,6 +1,6 @@
 import * as React from "react";
 
-import { apiRequest } from "../shared/api.js";
+import { useProjectActions } from "../hooks/useProjectActions.js";
 import { auth as authGateway } from "../shared/gateways/index.js";
 import { matchingClientSetup } from "./client-setup.js";
 import { DailyReviewScheduleForm } from "./daily-review-schedule.jsx";
@@ -118,9 +118,6 @@ function OnboardingPage({
   setBusy,
   setFlash,
 }) {
-  const [projectName, setProjectName] = useState("");
-  const [projectDescription, setProjectDescription] = useState("");
-  const [creatingProject, setCreatingProject] = useState(false);
   const [scheduleSaved, setScheduleSaved] = useState(false);
   const [readiness, setReadiness] = useState(null);
   const [readinessError, setReadinessError] = useState("");
@@ -155,41 +152,19 @@ function OnboardingPage({
     };
   }, [token]);
 
-  async function createProject(event) {
-    event.preventDefault();
-    if (!canWrite) {
-      return;
-    }
-    if (!projectName.trim()) {
-      setFlash("", "Project name is required.");
-      return;
-    }
-
-    setCreatingProject(true);
-    setBusy(true);
-    setFlash("", "");
-    try {
-      const created = await apiRequest("/projects", {
-        body: {
-          description: projectDescription.trim() || null,
-          name: projectName.trim(),
-        },
-        method: "POST",
-        token,
-      });
-      await refreshProjects();
-      setSelectedProjectId(created.project_id);
-      setProjectName("");
-      setProjectDescription("");
-      setScheduleSaved(false);
-      setFlash("Project created. Next, choose your daily review time.");
-    } catch (err) {
-      setFlash("", err.message || "Failed to create project.");
-    } finally {
-      setCreatingProject(false);
-      setBusy(false);
-    }
-  }
+  const {
+    creatingProject, handleCreateProject, projectName, setProjectName,
+    projectDescription, setProjectDescription,
+  } = useProjectActions({
+    token,
+    canWrite,
+    refreshProjects,
+    setBusy,
+    setFlash,
+    setSelectedProjectId,
+    onCreated: () => setScheduleSaved(false),
+    success: "Project created. Next, choose your daily review time.",
+  });
 
   return (
     <>
@@ -249,7 +224,7 @@ function OnboardingPage({
           {canWrite ? (
             <details open={projects.length === 0}>
               <summary>{projects.length === 0 ? "Create the first project" : "Create another project"}</summary>
-              <form className="form setup-project-form" onSubmit={createProject}>
+              <form className="form setup-project-form" onSubmit={handleCreateProject}>
                 <label>
                   Project name
                   <input

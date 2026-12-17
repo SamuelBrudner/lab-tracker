@@ -67,14 +67,6 @@ describe("service worker source", () => {
     expect(serviceWorkerSource).toContain('redirectStatus = "error"');
   });
 
-  it("caches the canonical app shell and falls back for failed navigations", () => {
-    expect(serviceWorkerSource).toContain('"/app/"');
-    expect(serviceWorkerSource).toContain('caches.match("/app/")');
-    expect(serviceWorkerSource).toContain("response.status >= 500");
-    expect(serviceWorkerSource).toContain("cached || response");
-    expect(serviceWorkerSource).toContain("cached || Response.error()");
-  });
-
   it("prompts capable clients while preserving automatic legacy rollout", () => {
     expect(serviceWorkerSource).toContain("UPDATE_PROMPT_HANDSHAKE_MS");
     expect(serviceWorkerSource).toContain(

@@ -15,7 +15,7 @@
 # This one file is the whole implementation. The Python package ships an
 # identical copy (lab_tracker_client/r_labtracker/labtracker.R) that
 # `lt setup autotrack --r` points ~/.Rprofile at when the R package itself is
-# not installed; tests/test_r_autotrack.py keeps the two copies identical. It
+# not installed; tests/capture/test_r_autotrack.py keeps the two copies identical. It
 # therefore uses only base R plus `grDevices::` calls, and works both as a
 # package namespace and when sys.source()d into a plain environment.
 
@@ -399,27 +399,28 @@ autotrack_status <- function() {
   .lt_abs_path(file)
 }
 
-# The files a closed device wrote: a page pattern ("plot%03d.png") expands to
-# each page saved since the device opened; otherwise the file itself.
+# Numbered plots can leave extra pages from an earlier, longer run. Compare
+# the matching files at open and close, even when both saves are recent.
+.lt_pages <- function(path) {
+  if (!grepl("%", basename(path), fixed = TRUE)) return(NULL)
+  names <- tryCatch(sprintf(basename(path), seq_len(.LT_MAX_PAGES)),
+                    error = function(e) character())
+  if (!length(names)) return(NULL)
+  folder <- dirname(path)
+  files <- file.path(folder, intersect(names, list.files(folder, all.files = TRUE)))
+  file.info(files, extra_cols = FALSE)
+}
+
 .lt_device_files <- function(record) {
-  since <- record$opened - 2
-  fresh <- function(candidate) {
-    file.exists(candidate) && !dir.exists(candidate) &&
-      isTRUE(file.mtime(candidate) >= since)
-  }
   path <- record$path
-  if (grepl("%", path, fixed = TRUE)) {
-    pages <- character()
-    for (page in seq_len(.LT_MAX_PAGES)) {
-      candidate <- tryCatch(sprintf(path, page), error = function(e) NA_character_)
-      if (is.na(candidate) || identical(candidate, path) || !file.exists(candidate)) break
-      if (fresh(candidate)) pages <- c(pages, candidate)
-    }
-    if (length(pages)) {
-      return(pages)
-    }
+  if (!is.null(record$pages)) {
+    after <- .lt_pages(path)
+    before <- record$pages[match(rownames(after), rownames(record$pages)), ]
+    changed <- is.na(before$size) | before$size != after$size |
+      before$mtime != after$mtime | before$ctime != after$ctime
+    return(rownames(after)[which(!after$isdir & changed)])
   }
-  if (fresh(path)) path else character()
+  if (!dir.exists(path) && isTRUE(file.mtime(path) >= record$opened - 2)) path else character()
 }
 
 # --- graphics devices ----------------------------------------------------------
@@ -451,6 +452,7 @@ autotrack_status <- function() {
         .lt_state$devices[[key]] <- NULL
       } else {
         .lt_state$devices[[key]] <- list(path = path, device = device, opened = Sys.time(),
+                                          pages = .lt_pages(path),
                                           suppressed = .lt_state$suppress > 0L)
       }
     }

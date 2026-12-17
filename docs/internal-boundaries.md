@@ -83,28 +83,24 @@ Reading the diagram:
   creating a claim), and those internal calls intentionally do **not** emit
   usage events. The scope machinery that owns both boundaries is described
   under [Request Context Lifecycle](#request-context-lifecycle).
-- **The facade is composed, not monolithic.** `api.py` holds only the
-  composition root (`_compose_services`) and the request-scope lifecycle. The
-  ~150 delegation methods live in per-domain mixins under
-  [`src/lab_tracker/api_parts`](../src/lab_tracker/api_parts) (`projects.py`,
-  `notes.py`, `graph_drafts.py`, …), which `LabTrackerAPI` inherits. A change to
-  one domain's surface touches that domain's mixin, not a single 1300-line file.
-  The usage-telemetry helpers (`_with_usage_event`, `record_usage_event`) and the
-  UUID/timing helpers in `api_parts/_base.py` are shared by all mixins.
-- **Graph drafting has lifecycle owners behind a compatibility façade.**
-  `GraphDraftService` preserves the flat method surface used by
-  `api_parts/graph_drafts.py`, but every method is an explicit one-hop delegate:
-  `GraphDraftGenerationCoordinator` builds and validates proposals,
-  `GraphDraftReviewCoordinator` owns editing and human review,
-  `TransactionalDraftCommitCoordinator` alone owns `GraphPatchApplier` and the
-  atomic canonical commit, and `BatchSchedulingCoordinator` owns settings,
-  workers, and due-run dispatch. `GraphDraftRecords` supplies their shared
-  change-set/run record operations, while `graph_draft_batch_policy.py` contains
-  deterministic batch identity, window, reviewer, and schedule rules. All five
-  owners receive the exact same `ServiceContext`; scheduling calls generation
-  directly, review calls a non-persisting generation seam for revisions, and no
-  coordinator calls `GraphDraftService` or `LabTrackerAPI`. Usage telemetry
-  therefore remains at the outer API façade and fires once.
+- **The API groups related calls by domain.** `api.py` connects the services
+  and manages the request scope. In [`api_parts/`](../src/lab_tracker/api_parts),
+  `expose` uses the service method's argument and return types. It looks up
+  the service on the current API instance when the call runs. Use `tracked`
+  for calls that also need a transaction and a usage event. Keep a separate
+  method when the API has extra work, such as reporting transcription only
+  when the provider ran.
+- **Graph drafting has six owners.** `GraphDraftService` gives callers one
+  entry point. Most calls use the owner's signature directly. A few methods
+  keep a narrower public interface, for example to hide worker claim tokens.
+  `GraphDraftGenerationCoordinator` builds and checks proposals.
+  `GraphDraftReviewCoordinator` handles edits and human review.
+  `TransactionalDraftCommitCoordinator` alone owns `GraphPatchApplier` and
+  applies accepted changes in one transaction. `DelegatedCurationCoordinator`
+  calls review and commit for delegated operations. `BatchSchedulingCoordinator`
+  runs scheduled work. `GraphDraftRecords` handles the shared change sets
+  and batch runs. All six use the same `ServiceContext`. They call each
+  other directly so that only the outer API records usage.
 - **The mapper + domain-model seam (blue) is the largest structural multiplier.**
   Each retained entity exists as a Pydantic domain type (`models.py`) and a
   SQLAlchemy row (`db_models.py`), joined by hand-written translators in
@@ -190,7 +186,7 @@ personal access tokens. The browser app, the `lt` SDK (`LTPermissionDeniedError`
 and the MCP client (`LabTrackerAPIPermissionError`, next action
 `request_access`, or `use_capable_credential` for the two middleware codes)
 only treat `401` as credential rejection. The executable
-contract is `tests/test_authorization_status_codes.py`.
+contract is `tests/access/test_authorization_status_codes.py`.
 
 Known scope-adjacent exceptions:
 
@@ -224,7 +220,7 @@ The request-scoped handlers live under
 This layer is intentionally allowed to use the optimized SQLAlchemy read models
 and repository query surface. HTTP route modules are not. The architecture
 guard in
-[`tests/test_route_application_boundary.py`](../tests/test_route_application_boundary.py)
+[`tests/architecture/test_route_application_boundary.py`](../tests/architecture/test_route_application_boundary.py)
 enforces that routes import neither SQLAlchemy nor persistence implementations,
 cannot recover raw request session/repository state, and use the typed boundary
 for the migrated surfaces.
@@ -309,7 +305,10 @@ edges to questions and claims in Lab Tracker.
 The retained-v1 ingestion helpers include thin DataLad and DVC import adapters in
 `provenance_ingestion.py`. They accept exported manifests or `.dvc` pointer
 content, create `DatasetCommitManifestInput` values, and do not require DataLad
-or DVC as runtime dependencies.
+or DVC as runtime dependencies. The DataLad adapter accepts a JSON object,
+an array, or JSON Lines with one file per line. Each file in either format
+needs a path and checksum. Sizes are optional and must be whole, nonnegative
+byte counts. An incomplete file or invalid size stops the import.
 
 ## Database Artifacts
 

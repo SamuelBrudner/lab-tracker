@@ -1091,6 +1091,11 @@ authorization; serve it only through TLS on a VPN or tailnet.
 - `LAB_TRACKER_DOLT_MIRROR_PATH`: local mirror directory (default:
   `.lab-tracker-dolt`)
 
+The mirror uses `__LAB_TRACKER_NULL__` for missing values in CSV files. If a
+text field contains exactly that value, the export stops before publishing a
+snapshot and names the table and column. Empty text remains distinct from
+missing text. A failed table listing or status check also stops the export.
+
 ### Client, script, and deploy variables
 
 These variables are read straight from the environment by the `lt` client, the

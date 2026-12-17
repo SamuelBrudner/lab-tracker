@@ -17,6 +17,7 @@ from lab_tracker.db import Base
 # Importing the model module registers every mapped table on Base.registry,
 # which the reassignment targets below are derived from.
 from lab_tracker.db_models import (
+    ClaimEdgeModel,
     OwnershipReassignmentModel,
     RecordExportEventModel,
 )
@@ -41,7 +42,7 @@ _REVIEW_ROUTING = "Review routing assignment; reassigned through review assignme
 # Every other column that names a user (a users FK or an attribution id) and
 # that reassignment deliberately leaves unchanged, with the reason. A new
 # user-reference column must be added either to an attribution pair above or
-# here; tests/test_ownership_reassignments.py enforces the classification.
+# here; tests/access/test_ownership_reassignments.py enforces the classification.
 USER_COLUMNS_NOT_REASSIGNED: Mapping[tuple[str, str], str] = {
     ("acquisition_collection_captures", "capture_actor_user_id"): _AUDIT_OF_ACTION,
     ("acquisition_collection_snapshots", "capture_actor_user_id"): _AUDIT_OF_ACTION,
@@ -380,6 +381,14 @@ class SQLAlchemyOwnershipReassignmentRepository(EntityRepository[OwnershipReassi
         to_user = uuid_to_db(to_user_id)
         counts: dict[str, int] = {}
         for target in ATTRIBUTION_REASSIGNMENT_TARGETS:
+            values: dict[str, object] = {
+                target.text_column.key: to_user,
+                target.user_id_column.key: to_user,
+            }
+            # Links have no general updated_at. Preserve the original creation
+            # date while distinguishing a later transfer from an older export.
+            if target.model is ClaimEdgeModel:
+                values["reassigned_at"] = created_at
             result = self._session.execute(
                 update(target.model)
                 .where(
@@ -388,12 +397,7 @@ class SQLAlchemyOwnershipReassignmentRepository(EntityRepository[OwnershipReassi
                         target.user_id_column == from_user,
                     )
                 )
-                .values(
-                    {
-                        target.text_column.key: to_user,
-                        target.user_id_column.key: to_user,
-                    }
-                )
+                .values(values)
             )
             counts[target.label] = int(result.rowcount or 0)
 

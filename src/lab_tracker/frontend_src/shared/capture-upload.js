@@ -2,7 +2,8 @@
 // network and the offline queue, extracted from the component so it can be
 // tested without rendering. Every function takes its inputs explicitly (no
 // closure over component state), and the online/offline decision lives here.
-import { NetworkError, apiRequest } from "./api.js";
+import { NetworkError } from "./api.js";
+import { saveNote } from "./gateways/notes.js";
 import { getUploadQueue } from "./register-sw.js";
 import { TEXT_NOTE_PATH, UPLOAD_FILE_PATH } from "./upload-queue.js";
 
@@ -113,11 +114,7 @@ async function uploadRawFileNote({
   if (targets.length > 0) {
     payload.append("targets", JSON.stringify(targets));
   }
-  return apiRequest("/notes/upload-file", {
-    body: payload,
-    method: "POST",
-    token,
-  });
+  return saveNote(UPLOAD_FILE_PATH, payload, { token });
 }
 
 async function queueRawFileNoteOffline({
@@ -213,11 +210,8 @@ async function createTextCapture({
   metadata,
   clientCaptureId = "",
 }) {
-  return apiRequest(TEXT_NOTE_PATH, {
-    body: textCaptureBody({ projectId, rawContent, targets, metadata, clientCaptureId }),
-    method: "POST",
-    token,
-  });
+  const body = textCaptureBody({ projectId, rawContent, targets, metadata, clientCaptureId });
+  return saveNote(TEXT_NOTE_PATH, body, { token });
 }
 
 // Text captures follow the same online/offline rule as files: a server answer

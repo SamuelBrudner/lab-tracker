@@ -13,7 +13,11 @@ xlabel('radians');
 ylabel('sin(x)');
 title('Lab Tracker MATLAB capture smoke');
 
-outputPath = fullfile(tempdir, 'lab-tracker-matlab-smoke.png');
+outputDir = getenv('LAB_TRACKER_SMOKE_DIR');
+if isempty(outputDir)
+    outputDir = tempdir;
+end
+outputPath = fullfile(outputDir, 'lab-tracker-matlab-smoke.png');
 result = labtracker.savefig(fig, outputPath, ...
     'Metadata', struct('smoke_test', true, 'source', 'matlab-example'));
 disp(result);

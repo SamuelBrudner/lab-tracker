@@ -1,77 +1,88 @@
 import * as React from "react";
 
-const { useEffect, useState } = React;
+import { QUESTION_TYPES } from "../shared/constants.js";
 
-function useProjectWorkspaceForms({ questions }) {
-  const [projectName, setProjectName] = useState("");
-  const [projectDescription, setProjectDescription] = useState("");
+const { useCallback, useEffect, useState } = React;
+const EMPTY_QUESTION = {
+  questionText: "",
+  questionType: "descriptive",
+  questionHypothesis: "",
+  questionParentIds: [],
+};
 
-  const [questionText, setQuestionText] = useState("");
-  const [questionType, setQuestionType] = useState("descriptive");
-  const [questionHypothesis, setQuestionHypothesis] = useState("");
-  const [questionParentIds, setQuestionParentIds] = useState([]);
-
-  const [noteText, setNoteText] = useState("");
-  const [uploadFile, setUploadFile] = useState(null);
-  const [uploadTranscript, setUploadTranscript] = useState("");
-  const [uploadTargetQuestionId, setUploadTargetQuestionId] = useState("");
-
-  const [sessionType, setSessionType] = useState("scientific");
-  const [sessionPrimaryQuestionId, setSessionPrimaryQuestionId] = useState("");
-
-  useEffect(() => {
-    if (sessionType !== "scientific") {
-      return;
-    }
-    const nextActiveQuestions = questions.filter((item) => item.status === "active");
-    if (nextActiveQuestions.length === 0) {
-      if (!questions.some((item) => item.question_id === sessionPrimaryQuestionId)) {
-        setSessionPrimaryQuestionId("");
-      }
-      return;
-    }
-    const hasCurrent = nextActiveQuestions.some(
-      (item) => item.question_id === sessionPrimaryQuestionId
-    );
-    if (!hasCurrent) {
-      setSessionPrimaryQuestionId(nextActiveQuestions[0].question_id);
-    }
-  }, [questions, sessionPrimaryQuestionId, sessionType]);
-
-  useEffect(() => {
-    const validQuestionIds = new Set(questions.map((item) => item.question_id));
-    setQuestionParentIds((current) => {
-      const next = current.filter((questionId) => validQuestionIds.has(questionId));
-      return next.length === current.length ? current : next;
+// Keep unfinished text and its edits in the project where they were made.
+// A late save also updates only its own project, even after a switch.
+function useProjectValue(projectId, initial) {
+  const [values, setValues] = useState({});
+  const update = useCallback((change) => {
+    setValues((current) => {
+      const before = current[projectId] ?? initial;
+      const next = typeof change === "function" ? change(before) : change;
+      return before === next ? current : { ...current, [projectId]: next };
     });
-  }, [questions]);
+  }, [initial, projectId]);
+  return [values[projectId] ?? initial, update];
+}
+
+// Keep a whole entry together. If a user edits even one field during the
+// request, its successful reply must leave the next draft ready to submit.
+function useProjectDraft(projectId, initial) {
+  const [draft, setDraft] = useProjectValue(projectId, initial);
+  function edit(field) {
+    return (value) => setDraft((current) => ({ ...current, [field]: value }));
+  }
+  function clearSaved(next = initial) {
+    setDraft((current) => current === draft ? next : current);
+  }
+  return { draft, edit, clearSaved, setDraft };
+}
+
+function useProjectWorkspaceForms({ collectionsLoaded, questions, selectedProjectId }) {
+  const { draft, edit, clearSaved, setDraft } = useProjectDraft(selectedProjectId, EMPTY_QUESTION);
+  const [noteText, setNoteText] = useProjectValue(selectedProjectId, "");
+  const [sessionType, setSessionType] = useProjectValue(selectedProjectId, "scientific");
+  const [primary, setSessionPrimaryQuestionId] = useProjectValue(selectedProjectId, "");
+  // Empty lists during a project switch must not erase the previous selection.
+  const active = questions.filter((question) => question.status === "active");
+  const sessionPrimaryQuestionId = active.some((question) => question.question_id === primary)
+    ? primary
+    : active[0]?.question_id || "";
+
+  useEffect(() => {
+    if (!collectionsLoaded) return;
+    const validQuestionIds = new Set(questions.map((item) => item.question_id));
+    setDraft((current) => {
+      const ids = current.questionParentIds.filter((id) => validQuestionIds.has(id));
+      return ids.length === current.questionParentIds.length
+        ? current
+        : { ...current, questionParentIds: ids };
+    });
+  }, [collectionsLoaded, questions, setDraft, draft.questionParentIds]);
 
   return {
+    ...draft,
+    restoreQuestion(questionText, fields) {
+      setDraft({
+        questionText,
+        questionType: QUESTION_TYPES.includes(fields?.questionType)
+          ? fields.questionType
+          : EMPTY_QUESTION.questionType,
+        questionHypothesis: typeof fields?.questionHypothesis === "string" ? fields.questionHypothesis : "",
+        questionParentIds: Array.isArray(fields?.questionParentIds) ? fields.questionParentIds : [],
+      });
+    },
+    clearSavedQuestion: () => clearSaved({ ...EMPTY_QUESTION, questionType: draft.questionType }),
     noteText,
-    projectDescription,
-    projectName,
-    questionHypothesis,
-    questionParentIds,
-    questionText,
-    questionType,
     sessionPrimaryQuestionId,
     sessionType,
     setNoteText,
-    setProjectDescription,
-    setProjectName,
-    setQuestionHypothesis,
-    setQuestionParentIds,
-    setQuestionText,
-    setQuestionType,
+    setQuestionHypothesis: edit("questionHypothesis"),
+    setQuestionParentIds: edit("questionParentIds"),
+    setQuestionText: edit("questionText"),
+    setQuestionType: edit("questionType"),
     setSessionPrimaryQuestionId,
     setSessionType,
-    setUploadFile,
-    setUploadTargetQuestionId,
-    setUploadTranscript,
-    uploadFile,
-    uploadTargetQuestionId,
-    uploadTranscript,
   };
 }
 
-export { useProjectWorkspaceForms };
+export { useProjectDraft, useProjectWorkspaceForms };

@@ -117,15 +117,33 @@ def _watch_root(config: watch_capture.WatchConfig, watch: Mapping[str, Any]) -> 
     raw_root = str(watch.get("root") or "").strip()
     if not raw_root:
         return None
-    root = Path(raw_root).expanduser()
-    if not root.is_absolute():
-        # Relative roots are anchored at the checkout the config belongs to.
-        root = config.checkout_root() / root
+    root = config.watch_root(raw_root)
     # A root that is a symlink is refused here as a scan refuses it (the
     # scan reports the error; touch stays a quiet no-op for that watch).
     with suppress(OSError, RuntimeError, LTValidationError):
         return watch_capture.watch_root_path(root)
     return None
+
+
+def _manifest_matches(relative: Path, pattern: str) -> bool:
+    """Match rglob's implicit leading ** and any inner ** without a folder scan."""
+
+    parts = Path(pattern).parts
+    if not parts or pattern.endswith(("/", os.sep)):
+        return False
+    if "**" not in parts:
+        return relative.match(pattern)
+    # Work back from the file. A ** may consume zero or more components.
+    names = relative.parts
+    ends = {len(names)}
+    for part in reversed(parts):
+        if part == "**":
+            ends = set(range(max(ends) + 1))
+        else:
+            ends = {i - 1 for i in ends if i and fnmatch.fnmatch(names[i - 1], part)}
+        if not ends:
+            return False
+    return True
 
 
 def _watch_would_capture(
@@ -138,7 +156,7 @@ def _watch_would_capture(
         pattern = str(watch.get("pattern") or watch_capture.DEFAULT_MANIFEST_PATTERN)
         if raw is not None and raw.is_symlink():
             return False
-        return _is_within(path, root) and fnmatch.fnmatch(path.name, pattern)
+        return _is_within(path, root) and _manifest_matches(path.relative_to(root), pattern)
     if path == root:
         base = root.parent
     elif _is_within(path, root):
@@ -149,10 +167,10 @@ def _watch_would_capture(
         return False
     if watch_capture.is_hidden_relative(path, relative_to=base):
         return False
-    include = _strings(watch.get("include")) or ["*"]
+    include = watch.get("include") or ["*"]
     if not watch_capture.matches_any(path, root=base, patterns=include):
         return False
-    return not watch_capture.matches_any(path, root=base, patterns=_strings(watch.get("exclude")))
+    return not watch_capture.matches_any(path, root=base, patterns=watch.get("exclude") or [])
 
 
 def _is_within(path: Path, root: Path) -> bool:
@@ -242,7 +260,7 @@ def _queue_match(config: watch_capture.WatchConfig, match: WatchMatch) -> JsonOb
     except Exception as exc:  # noqa: BLE001 - a vanished or still-changing file is not a failure.
         result.update({"action": "not-captured", "detail": str(exc)})
         return result
-    if event["sink"] == watch_capture.SINK_STAGED_NOTE and not _declared_project(config, event):
+    if event["sink"] == watch_capture.SINK_STAGED_NOTE and not event["context"]["project_id"]:
         _notice(
             f"watch touch skipped {match.path}: no project is declared for it "
             "(watch.json, lt_ids.json, or LAB_TRACKER_PROJECT_ID). Nothing was queued; "
@@ -271,8 +289,8 @@ def _event_for_match(config: watch_capture.WatchConfig, match: WatchMatch) -> Js
         "sink": sink,
         "project_id": _optional(watch.get("project_id")),
         "question_id": _optional(watch.get("question_id")),
-        "dataset_ids": _strings(watch.get("dataset_ids")),
-        "tags": _strings(watch.get("tags")),
+        "dataset_ids": watch.get("dataset_ids"),
+        "tags": watch.get("tags"),
         "session_id": _optional(watch.get("session_id")),
     }
     if str(watch.get("mode") or watch_capture.MODE_FILES) == watch_capture.MODE_MANIFEST:
@@ -286,15 +304,6 @@ def _event_for_match(config: watch_capture.WatchConfig, match: WatchMatch) -> Js
         source_provider=_optional(watch.get("source_provider")) or "local-folder",
         adapter=_optional(watch.get("adapter")) or default_adapter,
         **common,
-    )
-
-
-def _declared_project(config: watch_capture.WatchConfig, event: Mapping[str, Any]) -> str | None:
-    context = event.get("context") if isinstance(event.get("context"), Mapping) else {}
-    configured = _optional(context.get("project_id")) if isinstance(context, Mapping) else None
-    # client=None: a connection profile's default project never counts here.
-    return watch_capture.resolve_default_project_id(
-        config.checkout_root(), None, configured=configured
     )
 
 
@@ -336,14 +345,6 @@ def _notice(message: str) -> None:
 def _optional(value: Any) -> str | None:
     text = str(value or "").strip()
     return text or None
-
-
-def _strings(value: Any) -> list[str]:
-    if isinstance(value, str):
-        return [value] if value.strip() else []
-    if isinstance(value, (list, tuple)):
-        return [str(item) for item in value if str(item).strip()]
-    return []
 
 
 __all__ = [

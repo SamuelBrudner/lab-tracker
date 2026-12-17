@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -49,13 +50,20 @@ def task_name(config_path: Path) -> str:
     return f"{_TASK_NAME_PREFIX}-{digest}"
 
 
-def watch_run_command(lt_path: str, config_path: Path, *, request_draft: bool = False) -> str:
+def watch_run_command(
+    lt_path: str, config_path: Path, *, request_draft: bool = False, platform: str | None = None
+) -> str:
     """The scheduled command: scan + watch sync + repo/hpc outbox drain, fail-silent."""
 
-    lt = lt_path.replace("\\", "/") if sys.platform != "win32" else lt_path
-    command = f'"{lt}" watch run --config "{config_path}" --fail-silent'
-    if request_draft:
-        command += " --request-draft"
+    argv = watch_run_argv(lt_path, config_path, request_draft=request_draft)
+    target = platform or sys.platform
+    if target == "win32":
+        return subprocess.list2cmdline(argv)
+    # Cron splits on newlines and treats % as a stdin delimiter before the
+    # shell sees the command, even inside shell quotes.
+    command = shlex.join(argv)
+    if target != "darwin" and any(char in command for char in "\r\n%"):
+        raise LTValidationError("Cron paths cannot contain a newline or a percent sign.")
     return command
 
 
@@ -106,12 +114,11 @@ def install_schedule(
             raise LTValidationError(
                 "--interval-minutes must be 1439 or less for the OS scheduler."
             )
-    elif interval_minutes > 59:
-        # cron's minute field cannot express step values above 59: Vixie cron
-        # silently degrades */90 to hourly and stricter crons reject the line.
+    elif interval_minutes > 59 or 60 % interval_minutes:
+        # A minute step restarts at each hour, even when the previous gap is shorter.
         raise LTValidationError(
-            "--interval-minutes must be 59 or less for the crontab backend; "
-            "an hourly-or-slower cadence needs a hand-written cron entry."
+            "For cron, --interval-minutes must divide an hour evenly. "
+            "Choose 1, 2, 3, 4, 5, 6, 10, 12, 15, 20 or 30 minutes."
         )
     resolved_config = Path(config_path).expanduser().resolve()
     if not resolved_config.exists():
@@ -121,7 +128,9 @@ def install_schedule(
         )
     resolved_runner = runner or subprocess.run
     resolved_lt = lt_path or _default_lt_path()
-    command = watch_run_command(resolved_lt, resolved_config, request_draft=request_draft)
+    command = watch_run_command(
+        resolved_lt, resolved_config, request_draft=request_draft, platform=resolved_platform
+    )
     name = task_name(resolved_config)
     payload: JsonObject = {
         "command": "setup-schedule",
@@ -141,21 +150,33 @@ def install_schedule(
         payload["plist_path"] = str(plist_path)
         if dry_run:
             return payload
-        # A crontab line from an earlier install must not keep firing beside
-        # the agent; removing it is best effort (no crontab is fine).
-        _remove_cron_line(resolved_runner, name, strict=False)
-        plist_path.parent.mkdir(parents=True, exist_ok=True)
-        if plist_path.exists():
-            _launchctl(resolved_runner, "unload", plist_path, strict=False)
-        plist_path.write_text(
-            _launchd_plist(
-                label,
-                watch_run_argv(resolved_lt, resolved_config, request_draft=request_draft),
-                interval_minutes,
-            ),
-            encoding="utf-8",
+        plist = _launchd_plist(
+            label,
+            watch_run_argv(resolved_lt, resolved_config, request_draft=request_draft),
+            interval_minutes,
         )
-        _launchctl(resolved_runner, "load", plist_path, strict=True)
+        # A denied read leaves us unable to rule out a second watch job.
+        existing = _read_crontab(resolved_runner)
+        plist_path.parent.mkdir(parents=True, exist_ok=True)
+        previous = plist_path.read_bytes() if plist_path.exists() else None
+        if previous is not None:
+            _launchctl(resolved_runner, "unload", plist_path)
+        loaded = False
+        try:
+            plist_path.write_text(plist, encoding="utf-8")
+            _launchctl(resolved_runner, "load", plist_path)
+            loaded = True
+            # Retire the old job only once the new agent is running.
+            _remove_cron_line(resolved_runner, name, existing)
+        except (LTValidationError, OSError, subprocess.SubprocessError):
+            if loaded:
+                _launchctl(resolved_runner, "unload", plist_path)
+            if previous is None:
+                plist_path.unlink(missing_ok=True)
+            else:
+                plist_path.write_bytes(previous)
+                _launchctl(resolved_runner, "load", plist_path)
+            raise
         return payload
     if resolved_platform == "win32":
         if len(command) > _SCHTASKS_COMMAND_LIMIT:
@@ -198,11 +219,7 @@ def install_schedule(
     if dry_run:
         return payload
     existing = _read_crontab(resolved_runner)
-    kept = [
-        line
-        for line in existing.splitlines()
-        if f"{_CRON_MARKER_PREFIX} {name}" not in line
-    ]
+    kept = _other_cron_lines(existing, name)
     kept.append(cron_line)
     # Preserve the user's crontab lines verbatim — only our marked line is
     # managed; no whole-file strip.
@@ -234,11 +251,11 @@ def uninstall_schedule(
     if resolved_platform == "darwin":
         plist_path = launchd_plist_path(resolved_config)
         payload["plist_path"] = str(plist_path)
-        removed_cron = _remove_cron_line(resolved_runner, name, strict=False)
+        removed_cron = _remove_cron_line(resolved_runner, name, _read_crontab(resolved_runner))
         if not plist_path.exists():
             payload["action"] = "removed" if removed_cron else "absent"
             return payload
-        _launchctl(resolved_runner, "unload", plist_path, strict=False)
+        _launchctl(resolved_runner, "unload", plist_path)
         plist_path.unlink()
         return payload
     if resolved_platform == "win32":
@@ -261,7 +278,7 @@ def uninstall_schedule(
                 f"{(completed.stderr or completed.stdout).strip()}"
             )
         return payload
-    if not _remove_cron_line(resolved_runner, name, strict=True):
+    if not _remove_cron_line(resolved_runner, name, _read_crontab(resolved_runner)):
         payload["action"] = "absent"
     return payload
 
@@ -274,32 +291,22 @@ def _scheduler_name(platform: str) -> str:
     return "crontab"
 
 
-def _remove_cron_line(runner: Runner, name: str, *, strict: bool) -> bool:
-    """Drop the managed crontab line for ``name``; True when one was removed.
+def _other_cron_lines(existing: str, name: str) -> list[str]:
+    marker = f" {_CRON_MARKER_PREFIX} {name}"
+    return [line for line in existing.splitlines() if not line.rstrip().endswith(marker)]
 
-    ``strict`` raises on an unreadable crontab (an explicit uninstall must not
-    report success from an unknown state); a non-strict call, used while
-    installing a launchd agent, treats any failure as "nothing to remove".
-    """
 
-    try:
-        existing = _read_crontab(runner)
-    except LTValidationError:
-        if strict:
-            raise
-        return False
-    kept = [
-        line
-        for line in existing.splitlines()
-        if f"{_CRON_MARKER_PREFIX} {name}" not in line
-    ]
+def _remove_cron_line(runner: Runner, name: str, existing: str) -> bool:
+    """Drop only the marked job, returning whether the crontab changed."""
+
+    kept = _other_cron_lines(existing, name)
     if len(kept) == len(existing.splitlines()):
         return False
     _write_crontab(runner, ("\n".join(kept) + "\n") if kept else "")
     return True
 
 
-def _launchctl(runner: Runner, verb: str, plist_path: Path, *, strict: bool) -> None:
+def _launchctl(runner: Runner, verb: str, plist_path: Path) -> None:
     completed = runner(  # noqa: S603 - fixed executable, no shell.
         ["launchctl", verb, str(plist_path)],
         capture_output=True,
@@ -307,7 +314,7 @@ def _launchctl(runner: Runner, verb: str, plist_path: Path, *, strict: bool) -> 
         timeout=30,
         check=False,
     )
-    if completed.returncode != 0 and strict:
+    if completed.returncode != 0:
         raise LTValidationError(
             f"launchctl {verb} failed: {(completed.stderr or completed.stdout).strip()}"
         )
@@ -326,7 +333,7 @@ def _read_crontab(runner: Runner) -> str:
     # Only a definite "no crontab for this user" may be treated as empty:
     # writing back on any OTHER failure would replace the user's real
     # crontab with just our line.
-    if "no crontab" in (completed.stderr or "").lower():
+    if "no crontab for " in (completed.stderr or "").lower():
         return ""
     raise LTValidationError(
         f"crontab -l failed: {(completed.stderr or completed.stdout).strip()!r}; "

@@ -96,8 +96,10 @@ class DataStore(_DomainModel):
     # provenance/audit fields mirror other entities (created_by, created_at, ...)
 ```
 
-A project's **effective store set** = its own stores plus inherited group stores;
-at most one is the **default** (a scope may have none). Registration validates
+A project's **effective store set** includes its own stores and inherited group
+stores. The project's own **default** takes priority over the group default.
+Changing the group default affects only projects without a default of their own.
+A project can have no default. Registration validates
 stored configuration without initiating backend I/O or invoking a health
 adapter. Operators can run the separate, read-only health endpoint for a bounded
 advisory check of a remote prefix or configured credentials; local-store health

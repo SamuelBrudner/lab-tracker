@@ -19,7 +19,7 @@ Contract:
   its project comes from ``--project``, ``LAB_TRACKER_PROJECT_ID`` or the
   file's checkout binding (``lt_ids.json``); otherwise nothing is sent or
   queued and the result is ``skipped`` with reason ``project_unbound``;
-* ``--output PATH`` also writes the same JSON to ``PATH`` atomically, so a
+* ``--output PATH`` also writes the same JSON to a separate file atomically, so a
   caller that ran the command in the background knows when it finished.
 """
 
@@ -28,6 +28,7 @@ from __future__ import annotations
 import argparse
 import io
 import json
+import os
 import re
 import sys
 from contextlib import redirect_stderr
@@ -81,7 +82,10 @@ def add_capture_parsers(
     file_parser.add_argument(
         "--logical-id",
         default=None,
-        help="Stable logical id for the capture (default: the path relative to the cwd).",
+        help=(
+            "Stable logical id for the capture. Defaults to the path under the current "
+            "folder or the full file URI for files outside it."
+        ),
     )
     file_parser.add_argument(
         "--metadata",
@@ -106,7 +110,7 @@ def add_capture_parsers(
     file_parser.add_argument(
         "--output",
         default=None,
-        help="Also write the JSON result to this file atomically (for background callers).",
+        help="Also write the JSON result atomically to a separate file.",
     )
     file_parser.set_defaults(func=_cmd_capture_file, needs_client=False)
 
@@ -148,11 +152,22 @@ def _kind(text: str) -> str:
 
 
 def _cmd_capture_file(args: argparse.Namespace) -> dict[str, Any]:
+    source = Path(args.path).expanduser()
+    if args.output:
+        output = Path(args.output).expanduser()
+        try:
+            same_file = source.samefile(output)
+        except OSError:
+            # The result file often does not exist yet.
+            same_file = os.path.realpath(source) == os.path.realpath(output)
+        if same_file:
+            print("lt capture file: --output must differ from the input file", file=sys.stderr)
+            raise SystemExit(2)
     notices = io.StringIO()
     with redirect_stderr(notices):
         result = _figure._capture_saved_figure(
             fig=None,
-            path=Path(args.path),
+            path=source,
             client=None,
             project_id=args.project,
             logical_id=args.logical_id,

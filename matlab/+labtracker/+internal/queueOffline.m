@@ -1,7 +1,7 @@
-function eventPath = queueOffline(filePath, capture, projectId, session, reason)
+function eventPath = queueOffline(filePath, capture, projectId, session, reason, previewMaxBytes)
 %QUEUEOFFLINE Queue a capture the server never received as a watch-outbox event.
 %
-%   eventPath = queueOffline(filePath, capture, projectId, session, reason)
+%   eventPath = queueOffline(filePath, capture, projectId, session, reason, previewMaxBytes)
 %   writes the event `lt outbox sync` (or a scheduled `lt watch run`) delivers
 %   exactly like a figure the Python client queued: the same schema as
 %   lab_tracker_client.figure._queue_capture_offline, into the checkout's
@@ -30,7 +30,11 @@ try
     info = dir(path);
     contentHash = capture.content_hash;
     captureId = capture.client_capture_id;
-    eventId = ['figure-', contentHash(1:16)];
+    % A checkout can send the same figure to more than one project.
+    % Include the original ID too, before filename sanitization.
+    destination = labtracker.internal.textOf(projectId);
+    scope = labtracker.internal.sha256Text([destination, '|', captureId]);
+    eventId = ['figure-', contentHash(1:16), '-', scope(1:16)];
 
     source = struct( ...
         'provider', 'local-figure', ...
@@ -42,7 +46,7 @@ try
         'relative_path', relativePath(path, root, [name, ext]), ...
         'content_hash', contentHash, ...
         'size_bytes', info.bytes);
-    context = struct('project_id', labtracker.internal.textOf(projectId), ...
+    context = struct('project_id', destination, ...
         'dataset_ids', {{}}, 'tags', {{}});
     if ~isempty(session)
         % The sync re-checks the session against the project the event is
@@ -61,6 +65,7 @@ try
         'status', 'staged', ...
         'metadata', scalarMetadata(capture.metadata), ...
         'client_capture_id', captureId, ...
+        'preview_max_bytes', previewMaxBytes, ...
         'queue_reason', reasonText(1:min(500, numel(reasonText))));
     event = struct( ...
         'version', 1, ...
@@ -118,6 +123,9 @@ names = fieldnames(values);
 for index = 1:numel(names)
     key = names{index};
     value = values.(key);
+    if isa(value, 'string') && isscalar(value) && ~ismissing(value)
+        value = char(value);
+    end
     scalar = (ischar(value) && (isempty(value) || isrow(value))) || ...
         ((islogical(value) || isnumeric(value)) && isscalar(value));
     owned = strncmp(key, 'evidence_', numel('evidence_')) || ...

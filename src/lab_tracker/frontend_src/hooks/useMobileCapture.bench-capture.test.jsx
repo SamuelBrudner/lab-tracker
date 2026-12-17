@@ -2,7 +2,7 @@ import { act, renderHook, waitFor } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 
 import { buildApiPath } from "../shared/api.js";
-import { apiResponse, note, paged } from "../test/fixtures.js";
+import { apiResponse, note, paged, pendingNotesPath } from "../test/fixtures.js";
 import { installFetchMock } from "../test/utils.js";
 
 import { useMobileCapture } from "./useMobileCapture.js";
@@ -15,7 +15,7 @@ function installCaptureRoutes(created) {
       match: buildApiPath("/graph-drafts", { project_id: PROJECT_ID, limit: 10 }),
       response: paged([]),
     },
-    { match: buildApiPath("/notes", { project_id: PROJECT_ID, limit: 10 }), response: paged([]) },
+    { match: pendingNotesPath(PROJECT_ID), response: paged([]) },
     {
       match: buildApiPath("/analyses", { project_id: PROJECT_ID, limit: 50 }),
       response: paged([]),
@@ -43,7 +43,6 @@ function renderCaptureHook(overrides = {}) {
     setBusy: vi.fn(),
     setFlash: vi.fn(),
     refreshProjectCounts: vi.fn(async () => undefined),
-    refreshRecentNotes: vi.fn(async () => undefined),
     ...overrides,
   };
   return { props, ...renderHook(() => useMobileCapture(props)) };

@@ -30,13 +30,13 @@ from lab_tracker.models import (
     QuestionStatus,
     SessionStatus,
     external_artifact_uri_validation_error,
+    normalize_scalar_metadata,
 )
 from lab_tracker.patching import NOT_PROVIDED, NotProvided, PatchValue, is_provided
 from lab_tracker.provenance_ingestion import external_artifacts_from_metadata
 
 WRITE_ROLES = {Role.ADMIN, Role.EDITOR}
 StatusT = TypeVar("StatusT", bound=Enum)
-EntityT = TypeVar("EntityT")
 
 # Free-form note metadata convention for marking a captured note as a meeting.
 # Stored under the existing notes.metadata JSON column, so this needs no schema
@@ -163,22 +163,11 @@ def terminal_reason_for_patch(
     return cleaned_reason
 
 
-def _is_note_metadata_scalar(value: object) -> bool:
-    return isinstance(value, (str, bool, int, float))
-
-
-def normalize_note_metadata(metadata: dict[str, NoteMetadataScalar] | None) -> dict[str, str]:
-    if not metadata:
-        return {}
-    cleaned: dict[str, str] = {}
-    for key, value in metadata.items():
-        ensure_non_empty(key, "metadata key")
-        if not _is_note_metadata_scalar(value):
-            raise ValidationError("metadata values must be strings, numbers, or booleans.")
-        cleaned_key = str(key).strip()
-        cleaned_value = value.strip() if isinstance(value, str) else str(value)
-        cleaned[cleaned_key] = cleaned_value
-    return cleaned
+def normalize_note_metadata(metadata: Mapping[str, NoteMetadataScalar] | None) -> dict[str, str]:
+    try:
+        return normalize_scalar_metadata(metadata or {}, preserve_evidence_id=True)
+    except ValueError as exc:
+        raise ValidationError(str(exc)) from exc
 
 
 def is_meeting_note(note: Note) -> bool:
@@ -212,17 +201,6 @@ def note_matches_substring(note: Note, query: str) -> bool:
     if needle in note.raw_content.casefold():
         return True
     return note.transcribed_text is not None and needle in note.transcribed_text.casefold()
-
-
-def _get_or_raise(
-    store: Mapping[UUID, EntityT],
-    entity_id: UUID,
-    label: str,
-) -> EntityT:
-    try:
-        return store[entity_id]
-    except KeyError as exc:
-        raise NotFoundError(f"{label} does not exist.") from exc
 
 
 def unique_ids(values: Iterable[UUID] | None) -> list[UUID]:
@@ -486,6 +464,26 @@ def _normalize_dataset_files(files: Iterable[DatasetFile]) -> list[DatasetFile]:
     return normalized
 
 
+def _merge_manifest_files_with_attached_files(
+    manifest_files: Iterable[DatasetFile],
+    attached_files: Iterable[DatasetFile] | None,
+) -> list[DatasetFile]:
+    merged = _normalize_dataset_files(manifest_files)
+    if not attached_files:
+        return merged
+    file_indexes = {file.path: index for index, file in enumerate(merged)}
+    for file in attached_files:
+        candidate = _normalize_dataset_file(file)
+        _merge_normalized_dataset_file(
+            merged,
+            file_indexes,
+            candidate,
+            checksum_conflict_message="Attached file checksum conflict for file path.",
+            size_conflict_message="Attached file size conflict for file path.",
+        )
+    return merged
+
+
 def _merge_normalized_dataset_file(
     merged_files: list[DatasetFile],
     file_indexes: dict[str, int],
@@ -567,18 +565,6 @@ def _merge_acquisition_outputs(
         note_ids=manifest_input.note_ids,
         source_session_id=manifest_input.source_session_id,
     )
-
-
-def _normalize_commit_metadata(metadata: dict[str, str] | None) -> dict[str, str]:
-    if not metadata:
-        return {}
-    cleaned: dict[str, str] = {}
-    for key, value in metadata.items():
-        ensure_non_empty(key, "metadata key")
-        cleaned_key = str(key).strip()
-        cleaned_value = value.strip() if isinstance(value, str) else str(value)
-        cleaned[cleaned_key] = cleaned_value
-    return cleaned
 
 
 def _legacy_external_artifacts(metadata: dict[str, str]) -> list[ExternalArtifactReference]:
@@ -676,14 +662,19 @@ def _manifest_input_with_source(
 def build_commit_manifest(
     manifest: DatasetCommitManifestInput | DatasetCommitManifest | None,
     question_links: list[QuestionLink],
+    *,
+    attached_files: Iterable[DatasetFile] | None = None,
 ) -> DatasetCommitManifest:
     if isinstance(manifest, DatasetCommitManifest):
         manifest_input = _manifest_input_from_commit(manifest)
     else:
         manifest_input = manifest or DatasetCommitManifestInput()
-    base_metadata = _normalize_commit_metadata(manifest_input.metadata)
-    nwb_metadata = _normalize_commit_metadata(manifest_input.nwb_metadata)
-    bids_metadata = _normalize_commit_metadata(manifest_input.bids_metadata)
+    try:
+        base_metadata = normalize_scalar_metadata(manifest_input.metadata)
+        nwb_metadata = normalize_scalar_metadata(manifest_input.nwb_metadata)
+        bids_metadata = normalize_scalar_metadata(manifest_input.bids_metadata)
+    except ValueError as exc:
+        raise ValidationError(str(exc)) from exc
     legacy_external_artifacts = _legacy_external_artifacts(base_metadata)
     explicit_external_artifacts = _normalize_external_artifacts(
         manifest_input.external_artifacts
@@ -693,7 +684,7 @@ def build_commit_manifest(
         legacy_external_artifacts,
     )
     return DatasetCommitManifest(
-        files=_normalize_dataset_files(manifest_input.files),
+        files=_merge_manifest_files_with_attached_files(manifest_input.files, attached_files),
         external_artifacts=external_artifacts,
         metadata=base_metadata,
         nwb_metadata=nwb_metadata,

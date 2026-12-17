@@ -1,4 +1,5 @@
 import * as React from "react";
+import { draftReviewPanels } from "../test/background.js";
 
 import {
   fireEvent,
@@ -11,7 +12,7 @@ import { App } from "../app-shell.jsx";
 
 import { TOKEN_STORAGE_KEY } from "../shared/constants.js";
 
-import { binaryResponse, installFetchMock } from "../test/utils.js";
+import { binaryResponse, installAppFetchMock, readFileBytes } from "../test/utils.js";
 
 import {
   apiResponse,
@@ -31,7 +32,7 @@ describe("App", () => {
     localStorage.setItem(TOKEN_STORAGE_KEY, "token-checkpoint-detail");
     window.history.replaceState({}, "", `/app/notes/${noteId}`);
 
-    installFetchMock([
+    installAppFetchMock([
       {
         match: "/auth/me",
         response: apiResponse({ role: "admin", username: "sam" }),
@@ -71,7 +72,8 @@ describe("App", () => {
     localStorage.setItem(TOKEN_STORAGE_KEY, "token-note-draft");
     window.history.replaceState({}, "", `/app/notes/${noteId}`);
 
-    installFetchMock([
+    installAppFetchMock([
+      ...draftReviewPanels("project-1"),
       {
         match: "/auth/me",
         response: apiResponse({ role: "admin", username: "sam" }),
@@ -186,7 +188,8 @@ describe("App", () => {
     localStorage.setItem(TOKEN_STORAGE_KEY, "token-commit-draft");
     window.history.replaceState({}, "", `/app/notes/${noteId}`);
 
-    installFetchMock([
+    installAppFetchMock([
+      ...draftReviewPanels("project-1"),
       {
         match: "/auth/me",
         response: apiResponse({ role: "admin", username: "sam" }),
@@ -325,7 +328,8 @@ describe("App", () => {
     localStorage.setItem(TOKEN_STORAGE_KEY, "token-graph-draft");
     window.history.replaceState({}, "", `/app/graph-drafts/${draftId}`);
 
-    installFetchMock([
+    installAppFetchMock([
+      ...draftReviewPanels("project-1"),
       {
         match: "/auth/me",
         response: apiResponse({ role: "admin", username: "sam" }),
@@ -462,7 +466,8 @@ describe("App", () => {
     window.history.replaceState({}, "", `/app/graph-drafts/${draftId}`);
 
     let revisePayload = null;
-    installFetchMock([
+    installAppFetchMock([
+      ...draftReviewPanels("project-1"),
       { match: "/auth/me", response: apiResponse({ role: "admin", username: "sam" }) },
       { match: projectsPath, response: apiResponse([]) },
       { match: `/graph-drafts/${draftId}`, response: apiResponse(draftBase) },
@@ -496,7 +501,8 @@ describe("App", () => {
     fireEvent.change(await screen.findByPlaceholderText(/Tell the AI how to revise/), {
       target: { value: "Use the corrected schematic." },
     });
-    const file = new File(["png-bytes"], "schematic.png", { type: "image/png" });
+    const image = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10, 0, 255]);
+    const file = new File([image], "schematic.png", { type: "image/png" });
     fireEvent.change(screen.getByLabelText("Attach image"), {
       target: { files: [file] },
     });
@@ -504,11 +510,11 @@ describe("App", () => {
     fireEvent.click(screen.getByRole("button", { name: "Revise with AI" }));
 
     expect(await screen.findByText("Revised from feedback and attached schematic.")).toBeInTheDocument();
-    expect(revisePayload).toBeInstanceOf(FormData);
     expect(revisePayload.get("feedback")).toBe("Use the corrected schematic.");
     const attached = revisePayload.getAll("attachments");
     expect(attached).toHaveLength(1);
-    expect(attached[0].name).toBe("schematic.png");
+    expect(attached[0]).toMatchObject({ name: file.name, type: file.type });
+    expect(await readFileBytes(attached[0])).toEqual(image);
   });
 
   it("uses the draft project membership for graph-draft commit controls", async () => {
@@ -553,7 +559,8 @@ describe("App", () => {
     localStorage.setItem(TOKEN_STORAGE_KEY, "token-graph-draft-project-access");
     window.history.replaceState({}, "", `/app/graph-drafts/${draftId}`);
 
-    installFetchMock([
+    installAppFetchMock([
+      ...draftReviewPanels("project-2"),
       {
         match: "/auth/me",
         response: apiResponse({
@@ -582,6 +589,10 @@ describe("App", () => {
         response: paged([], { limit: 1, offset: 0, total: 0 }),
       },
       {
+        match: "/projects/project-1/access",
+        response: apiResponse({ role: "viewer", project_id: "project-1" }),
+      },
+      {
         match: projectMembersPath("project-1"),
         response: paged([
           {
@@ -597,15 +608,8 @@ describe("App", () => {
         response: apiResponse(draftBase),
       },
       {
-        match: projectMembersPath("project-2"),
-        response: paged([
-          {
-            membership_id: "membership-draft",
-            role: "owner",
-            user_id: "user-1",
-            username: "sam",
-          },
-        ]),
+        match: "/projects/project-2/access",
+        response: apiResponse({ role: "owner", project_id: "project-2" }),
       },
       {
         match: `/graph-drafts/${draftId}/commit`,

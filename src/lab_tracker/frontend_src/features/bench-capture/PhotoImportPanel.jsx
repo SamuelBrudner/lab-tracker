@@ -30,14 +30,26 @@ function photoCapturedAt(file, fallbackMs) {
   return Number.isFinite(lastModified) && lastModified > 0 ? lastModified : fallbackMs;
 }
 
-function summaryText(batch) {
-  const names = batch.items.map((item) => item.name);
+function summaryText(batch, outcomes) {
+  const saved = outcomes.filter((state) => state === "saved").length;
+  const queued = outcomes.filter((state) => state === "queued").length;
+  const failed = outcomes.length - saved - queued;
+  const complete = saved === batch.total;
+  const names = batch.items.map((item, index) =>
+    complete ? item.name : `${item.name} (${ITEM_STATE_LABELS[outcomes[index]]})`
+  );
   const listed = names.slice(0, SUMMARY_LISTED_FILES).join(", ");
   const more =
     names.length > SUMMARY_LISTED_FILES ? `, and ${names.length - SUMMARY_LISTED_FILES} more` : "";
   const noun = batch.total === 1 ? "photo" : "photos";
   const where = batch.sessionLabel ? ` from ${batch.sessionLabel}` : "";
-  return `Imported ${batch.total} ${noun}${where}: ${listed}${more}.`;
+  if (complete) {
+    return `Imported ${batch.total} ${noun}${where}: ${listed}${more}.`;
+  }
+  return (
+    `Selected ${batch.total} ${noun}${where}. On the first attempt, ${saved} uploaded, ` +
+    `${queued} queued offline and ${failed} failed. ${listed}${more}.`
+  );
 }
 
 /**
@@ -54,6 +66,7 @@ function PhotoImportPanel({
   projectId,
   session,
   canWrite,
+  onFinished,
   queue: queueOverride = undefined,
   now = Date.now,
 }) {
@@ -116,20 +129,25 @@ function PhotoImportPanel({
         queue,
         clientCaptureId: item.clientCaptureId,
       });
-      updateItem(item.id, { state: result === OFFLINE_QUEUED ? "queued" : "saved" });
+      const state = result === OFFLINE_QUEUED ? "queued" : "saved";
+      updateItem(item.id, { state });
+      return state;
     } catch (error) {
       updateItem(item.id, { error: errorMessage(error, "Upload failed."), state: "failed" });
+      return "failed";
     }
   }
 
-  async function sendSummary(context) {
-    updateSummary({ error: "", state: "uploading" });
+  async function sendSummary(context, text = context.summary.text) {
+    // Keep the first report unchanged if the server received it but the
+    // reply was lost. The same capture ID must replay the same content.
+    updateSummary({ error: "", state: "uploading", text });
     try {
       const result = await createOrQueueTextCapture({
         token,
         projectId: context.projectId,
         ownerId,
-        rawContent: summaryText(context),
+        rawContent: text,
         targets: sessionTargets(context.sessionId),
         metadata: {
           ...buildCaptureMetadata({
@@ -163,6 +181,8 @@ function PhotoImportPanel({
       runningRef.current = false;
       if (mountedRef.current) {
         setRunning(false);
+        // Include partial successes, even if one photo or the summary failed.
+        onFinished?.();
       }
     }
   }
@@ -197,10 +217,11 @@ function PhotoImportPanel({
     };
     setBatch(context);
     await runExclusive(async () => {
+      const outcomes = [];
       for (const item of context.items) {
-        await uploadItem(context, item);
+        outcomes.push(await uploadItem(context, item));
       }
-      await sendSummary(context);
+      await sendSummary(context, summaryText(context, outcomes));
     });
   }
 
@@ -289,9 +310,8 @@ function PhotoImportPanel({
             {counts.saved ? ` · ${counts.saved} uploaded` : ""}
             {counts.queued ? ` · ${counts.queued} queued offline` : ""}
             {counts.failed ? ` · ${counts.failed} failed` : ""}
-            {batch.summary.state === "saved" || batch.summary.state === "queued"
-              ? " · summary note saved"
-              : ""}
+            {batch.summary.state === "saved" ? " · summary note saved" : ""}
+            {batch.summary.state === "queued" ? " · summary note queued offline" : ""}
             {batch.summary.state === "failed" ? ` · summary note failed` : ""}
           </p>
           <ul className="list-clean" aria-label="Imported photos">
@@ -323,4 +343,4 @@ function PhotoImportPanel({
   );
 }
 
-export { PhotoImportPanel, summaryText };
+export { PhotoImportPanel };

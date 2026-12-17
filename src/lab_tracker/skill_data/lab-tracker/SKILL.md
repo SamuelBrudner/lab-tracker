@@ -70,12 +70,35 @@ reasoning layer; concrete execution tasks stay in the repository's issue tracker
 
 ## Capture Surfaces
 
+Use `lt outbox sync --dry-run` to check the watch, repo and HPC queues.
+It may read the server. It reports unreadable events without moving files
+or uploading anything. Each project watching the same file gets its own
+note. Repeated `lt watch run --limit 10` runs advance past unchanged captures.
+The watch, repo and HPC queues share the sync limit. Within each queue,
+limited syncs try pending uploads before retrying failed ones.
+Saved relative watch folders start at the checkout. Manifest uploads
+always start staged. A manifest cannot request a draft. Use `--request-draft`
+only with consent. Queued agent files and notebook pages keep the project
+selected at capture. Agent writes follow the same file exclusions as scans.
+Check the project and question before submitting an HPC job. The finish
+uses the choices saved at submission unless you override them.
+Keep secrets out of command arguments and artifact URLs.
+Changing the saved server clears the previous token and default project.
+MATLAB queues a separate save per project and keeps its preview limit
+through sync. Python's `capture()` and
+`capture_figures()` stay inside the chosen folder. Set `logical_prefix=""`
+to keep older relative file IDs across folders.
+Give `lt capture file` a separate `--output` path
+for its JSON result. Offline displays use the same preview limit as live ones.
+Check the top-level `errors` for failed files even if other notes arrived.
+
 `lt doctor` and `lt setup status` explain missing optional Claude Code session
 capture and show `lt setup agent-hooks --dry-run` followed by the person's choice
 of `lt setup agent-hooks --yes`. Offer that preview when capture is wanted;
 diagnostics never install the hooks. They stage redacted session summaries and
 watched-file captures for human review, with a bound project and a Read + stage
 evidence connection required for delivery. The full transcript stays local.
+Refreshing shared hooks keeps just the ones the team enabled.
 See [capture and integration](references/capture.md) for every capture path.
 
 For upkeep, doctor and MCP update notices prescribe a server-pinned

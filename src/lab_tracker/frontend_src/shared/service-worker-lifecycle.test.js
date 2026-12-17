@@ -137,3 +137,34 @@ describe("service worker update lifecycle", () => {
     expect(worker.skipWaiting).not.toHaveBeenCalled();
   });
 });
+
+describe("service worker navigation", () => {
+  it.each([
+    [503, true, 200, "Cached Lab Tracker"],
+    [503, false, 503, "Service unavailable"],
+    ["offline", true, 200, "Cached Lab Tracker"],
+    ["offline", false, 0, ""],
+    [404, true, 404, "Page missing"],
+    [200, true, 200, "Live Lab Tracker"],
+  ])("returns the right page for %s with a cached shell = %s", async (
+    network, cached, expectedStatus, expectedBody
+  ) => {
+    const { cacheStorage, listeners } = await loadServiceWorker();
+    cacheStorage.match = async (url) =>
+      cached && url === "/app/" ? new Response("Cached Lab Tracker") : undefined;
+    vi.stubGlobal("fetch", async () => {
+      if (network === "offline") throw new TypeError("Offline");
+      const pages = { 200: "Live Lab Tracker", 404: "Page missing", 503: "Service unavailable" };
+      return new Response(pages[network], { status: network });
+    });
+
+    let result;
+    listeners.fetch({
+      request: { method: "GET", mode: "navigate", url: "https://lab.example.org/app/capture" },
+      respondWith: (response) => { result = response; },
+    });
+    const page = await result;
+    expect(page.status).toBe(expectedStatus);
+    expect(await page.text()).toBe(expectedBody);
+  });
+});

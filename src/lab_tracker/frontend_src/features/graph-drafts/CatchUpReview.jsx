@@ -10,7 +10,9 @@ const RANK = { judgment: 0, confirmations: 1, later: 2 };
 
 function CatchUpReview({ token, projectId, onClose, ...reviewProps }) {
   const [reviews, setReviews] = React.useState([]);
-  const [offset, setOffset] = React.useState(0);
+  // /batches?mine=true shrinks when a review is submitted or committed.
+  // Only count reviews still in the queue from successfully loaded pages.
+  const pagedIds = React.useRef(new Set());
   const [hasMore, setHasMore] = React.useState(true);
   const [loading, setLoading] = React.useState(false);
   const [error, setError] = React.useState("");
@@ -19,12 +21,15 @@ function CatchUpReview({ token, projectId, onClose, ...reviewProps }) {
   const pending = React.useRef(false);
   const epoch = React.useRef(0);
 
-  const loadPage = React.useCallback(async (pageOffset) => {
+  const loadPage = React.useCallback(async () => {
     if (pending.current) {
       return;
     }
     pending.current = true;
     const generation = epoch.current;
+    const pageOffset = pagedIds.current.size;
+    const isCurrent = () => live.current && generation === epoch.current &&
+      pageOffset === pagedIds.current.size;
     setLoading(true);
     setError("");
     try {
@@ -32,11 +37,11 @@ function CatchUpReview({ token, projectId, onClose, ...reviewProps }) {
         limit: PAGE_SIZE, mine: true, offset: pageOffset,
         ...(projectId ? { project_id: projectId } : {}),
       }), { token });
-      if (!live.current || generation !== epoch.current) {
+      if (!isCurrent()) {
         return;
       }
       const details = await Promise.allSettled(page.data.map((item) => graphDrafts.getChangeSet(item.change_set_id, { token }, true)));
-      if (!live.current || generation !== epoch.current) {
+      if (!isCurrent()) {
         return;
       }
       const failed = details.filter((result) => result.status === "rejected");
@@ -47,7 +52,11 @@ function CatchUpReview({ token, projectId, onClose, ...reviewProps }) {
         // never silently shrinks the outstanding count or claims completion.
         setError(`${failed.length} reviews could not be loaded. Retry to include them.`);
       } else {
-        setOffset(pageOffset + page.data.length);
+        for (const review of loaded) {
+          if (ACTIVE.has(review.status)) {
+            pagedIds.current.add(review.change_set_id);
+          }
+        }
         setHasMore(pageOffset + page.data.length < (page.meta?.total ?? pageOffset + PAGE_SIZE + 1));
       }
     } catch (err) {
@@ -69,16 +78,19 @@ function CatchUpReview({ token, projectId, onClose, ...reviewProps }) {
     epoch.current += 1;
     pending.current = false;
     setReviews([]);
-    setOffset(0);
+    pagedIds.current.clear();
     setHasMore(true);
     setSelectedId("");
     setError("");
-    loadPage(0);
+    loadPage();
     return () => { live.current = false; epoch.current += 1; };
   }, [loadPage]);
 
   const onReviewChange = React.useCallback((next) => {
     const generation = epoch.current;
+    if (!ACTIVE.has(next.status)) {
+      pagedIds.current.delete(next.change_set_id);
+    }
     setReviews((current) => current.map((review) => review.change_set_id === next.change_set_id ? next : review));
     const carryover = next.review_metadata?.review_triage_carryover_to;
     if (carryover) {
@@ -111,7 +123,7 @@ function CatchUpReview({ token, projectId, onClose, ...reviewProps }) {
       <div className="item-head"><h3>Catch up on your decisions</h3><button type="button" className="btn-link" onClick={onClose}>Back to review queue</button></div>
       <p>{decisions.length} unresolved decisions across {reviews.length} loaded reviews.{finishing.length ? ` ${finishing.length} ${finishing.length === 1 ? "review is" : "reviews are"} ready to finish.` : ""}{hasMore ? " More reviews may be waiting." : ""}</p>
       {error ? <p className="flash error" role="alert">{error}</p> : null}
-      {hasMore || error ? <button type="button" className="btn-secondary" disabled={loading} onClick={() => loadPage(offset)}>{loading ? "Loading reviews…" : error ? "Retry loading reviews" : "Include more reviews"}</button> : null}
+      {hasMore || error ? <button type="button" className="btn-secondary" disabled={loading} onClick={loadPage}>{loading ? "Loading reviews…" : error ? "Retry loading reviews" : "Include more reviews"}</button> : null}
       {selected ? <>
         <label>Choose a pending decision<select value={selected.id} onChange={(event) => setSelectedId(event.target.value)}>{queue.map((decision) => <option key={decision.id} value={decision.id}>{decision.group ? decision.group.lane === "later" ? "Can wait" : decision.group.lane === "confirmations" ? "Confirm" : "Judgment" : "Finish review"} · {String(decision.review.created_at || "").slice(0, 10)} · {decision.group?.statement || decision.group?.question || "Submit or commit saved decisions"}</option>)}</select></label>
         <GraphDraftDetailCard key={selected.id} {...reviewProps} token={token} changeSetId={selected.review.change_set_id} initialTriageGroupId={selected.group?.group_id || ""} onChangeSet={onReviewChange} backPath="/app/batches" />

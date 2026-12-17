@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
+from contextlib import contextmanager
 from typing import TYPE_CHECKING
 from uuid import UUID, uuid4
 
@@ -13,7 +14,6 @@ from lab_tracker.models import (
     AnalysisStatus,
     Claim,
     ClaimInput,
-    ClaimStatus,
     DatasetStatus,
     EntityOrigin,
     ExternalArtifactReference,
@@ -142,6 +142,8 @@ class AnalysisService(BaseService):
                 origin_model=origin_model,
                 origin_prompt_version=origin_prompt_version,
             )
+            if status == AnalysisStatus.COMMITTED:
+                analysis.committed_at = analysis.created_at
             with self.unit_of_work() as repository:
                 repository.analyses.save(analysis)
         return analysis
@@ -186,15 +188,32 @@ class AnalysisService(BaseService):
             ),
         )
 
+    @contextmanager
+    def _locked_analysis(self, analysis_id: UUID, actor: AuthContext | None) -> Iterator[Analysis]:
+        # Both PATCH and commit can promote the same staged analysis. Read the
+        # winning status and timestamp after waiting for any other writer.
+        located = self.get_analysis(analysis_id)
+        self.authorization.require_contributor(located.project_id, actor=actor)
+        with self.application_transaction():
+            self.repository.lock_project_references(located.project_id)
+            analysis = self.get_analysis(analysis_id)
+            self.authorization.require_contributor(analysis.project_id, actor=actor)
+            yield analysis
+
+    def _save_analysis_update(self, analysis: Analysis) -> None:
+        analysis.updated_at = utc_now()
+        if analysis.status == AnalysisStatus.COMMITTED and analysis.committed_at is None:
+            analysis.committed_at = analysis.updated_at
+        with self.unit_of_work() as repository:
+            repository.analyses.save(analysis)
+
     def update_analysis(
         self,
         analysis_id: UUID,
         *,
         status: PatchValue[AnalysisStatus | None] = NOT_PROVIDED,
         environment_hash: PatchValue[str | None] = NOT_PROVIDED,
-        external_artifacts: PatchValue[
-            Iterable[ExternalArtifactReference] | None
-        ] = NOT_PROVIDED,
+        external_artifacts: PatchValue[Iterable[ExternalArtifactReference] | None] = NOT_PROVIDED,
         terminal_reason: PatchValue[str | None] = NOT_PROVIDED,
         actor: AuthContext | None = None,
         origin: EntityOrigin | None = None,
@@ -203,73 +222,70 @@ class AnalysisService(BaseService):
         origin_model: str | None = None,
         origin_prompt_version: str | None = None,
     ) -> Analysis:
-        analysis = self.get_analysis(analysis_id)
-        self.authorization.require_contributor(analysis.project_id, actor=actor)
-        before = analysis.model_copy(deep=True)
-        current_status = analysis.status
-        if is_provided(status):
-            if status is None:
-                raise ValidationError("status must not be null.")
-            next_status = status
-        else:
-            next_status = current_status
-        if is_provided(external_artifacts) and external_artifacts is None:
-            raise ValidationError("external_artifacts must not be null.")
-        if current_status in _IMMUTABLE_ANALYSIS_STATUSES:
+        with self._locked_analysis(analysis_id, actor) as analysis:
+            before = analysis.model_copy(deep=True)
+            current_status = analysis.status
+            if is_provided(status):
+                if status is None:
+                    raise ValidationError("status must not be null.")
+                next_status = status
+            else:
+                next_status = current_status
+            if is_provided(external_artifacts) and external_artifacts is None:
+                raise ValidationError("external_artifacts must not be null.")
+            if current_status in _IMMUTABLE_ANALYSIS_STATUSES:
+                if is_provided(environment_hash):
+                    raise ValidationError("Committed analyses are immutable.")
+                if is_provided(external_artifacts):
+                    raise ValidationError("Committed analyses are immutable.")
+            if (
+                current_status == AnalysisStatus.COMMITTED
+                and is_provided(status)
+                and status == AnalysisStatus.STAGED
+            ):
+                raise ValidationError("Committed analyses cannot return to staged.")
+            if is_provided(status):
+                _ensure_analysis_status_transition(current_status, status)
+                if (
+                    status == AnalysisStatus.COMMITTED
+                    and current_status != AnalysisStatus.COMMITTED
+                ):
+                    self._ensure_analysis_datasets_committed(analysis)
+            resolved_terminal_reason = terminal_reason_for_patch(
+                current_status,
+                next_status,
+                AnalysisStatus.ARCHIVED,
+                terminal_reason,
+                entity_name="Analysis",
+            )
+            if is_provided(status):
+                analysis.status = status
+            if is_provided(resolved_terminal_reason):
+                analysis.terminal_reason = resolved_terminal_reason
             if is_provided(environment_hash):
-                raise ValidationError("Committed analyses are immutable.")
+                analysis.environment_hash = environment_hash.strip() if environment_hash else None
             if is_provided(external_artifacts):
-                raise ValidationError("Committed analyses are immutable.")
-        if (
-            current_status == AnalysisStatus.COMMITTED
-            and is_provided(status)
-            and status == AnalysisStatus.STAGED
-        ):
-            raise ValidationError("Committed analyses cannot return to staged.")
-        if is_provided(status):
-            _ensure_analysis_status_transition(current_status, status)
-            if status == AnalysisStatus.COMMITTED and current_status != AnalysisStatus.COMMITTED:
-                self._ensure_analysis_datasets_committed(analysis)
-        resolved_terminal_reason = terminal_reason_for_patch(
-            current_status,
-            next_status,
-            AnalysisStatus.ARCHIVED,
-            terminal_reason,
-            entity_name="Analysis",
-        )
-        if is_provided(status):
-            analysis.status = status
-        if is_provided(resolved_terminal_reason):
-            analysis.terminal_reason = resolved_terminal_reason
-        if is_provided(environment_hash):
-            analysis.environment_hash = environment_hash.strip() if environment_hash else None
-        if is_provided(external_artifacts):
-            analysis.external_artifacts = _normalize_external_artifacts(external_artifacts)
-        if origin is not None:
-            analysis.origin = origin
-        if change_set_id is not None:
-            analysis.change_set_id = change_set_id
-        if origin_provider is not None:
-            analysis.origin_provider = origin_provider
-        if origin_model is not None:
-            analysis.origin_model = origin_model
-        if origin_prompt_version is not None:
-            analysis.origin_prompt_version = origin_prompt_version
-        if analysis == before:
-            return analysis
-        analysis.updated_at = utc_now()
-        with self.unit_of_work() as repository:
-            repository.analyses.save(analysis)
+                analysis.external_artifacts = _normalize_external_artifacts(external_artifacts)
+            if origin is not None:
+                analysis.origin = origin
+            if change_set_id is not None:
+                analysis.change_set_id = change_set_id
+            if origin_provider is not None:
+                analysis.origin_provider = origin_provider
+            if origin_model is not None:
+                analysis.origin_model = origin_model
+            if origin_prompt_version is not None:
+                analysis.origin_prompt_version = origin_prompt_version
+            if analysis == before:
+                return analysis
+            self._save_analysis_update(analysis)
         return analysis
 
     def delete_analysis(self, analysis_id: UUID, *, actor: AuthContext | None = None) -> Analysis:
-        located_analysis = self.get_analysis(analysis_id)
-        self.authorization.require_contributor(located_analysis.project_id, actor=actor)
-        with self.application_transaction(), self.unit_of_work() as repository:
-            repository.lock_project_references(located_analysis.project_id)
-            analysis = self.get_analysis(analysis_id)
-            self.authorization.require_contributor(analysis.project_id, actor=actor)
-            self._ensure_analysis_can_be_deleted(analysis)
+        with (
+            self._locked_analysis(analysis_id, actor) as analysis,
+            self.unit_of_work() as repository,
+        ):
             visualizations, _ = repository.query_visualizations(
                 analysis_id=analysis_id,
                 limit=None,
@@ -285,6 +301,7 @@ class AnalysisService(BaseService):
                     for visualization in visualizations
                 ),
             )
+            self.claims.detach_deleted_analysis(repository, analysis_id, actor=actor)
             repository.analyses.delete(analysis_id)
         return analysis
 
@@ -298,30 +315,25 @@ class AnalysisService(BaseService):
         visualizations: Iterable[VisualizationInput] | None = None,
         actor: AuthContext | None = None,
     ) -> tuple[Analysis, list[Claim], list[Visualization]]:
-        analysis = self.get_analysis(analysis_id)
-        self.authorization.require_contributor(analysis.project_id, actor=actor)
-        _ensure_analysis_status_transition(analysis.status, AnalysisStatus.COMMITTED)
-        if analysis.status == AnalysisStatus.COMMITTED and (
-            environment_hash is not None or external_artifacts is not None
-        ):
-            raise ValidationError("Committed analyses are immutable.")
-        if analysis.status != AnalysisStatus.COMMITTED:
-            self._ensure_analysis_datasets_committed(analysis)
-            analysis.status = AnalysisStatus.COMMITTED
-        if environment_hash is not None:
-            analysis.environment_hash = environment_hash.strip() if environment_hash else None
-        if external_artifacts is not None:
-            analysis.external_artifacts = _normalize_external_artifacts(external_artifacts)
-        analysis.updated_at = utc_now()
         created_claims: list[Claim] = []
         created_visualizations: list[Visualization] = []
-        with self.application_transaction():
-            # Claim creation below takes the project reference lock; take it
-            # before this analysis row is written so a concurrent delete that
-            # holds the lock and waits on the row cannot deadlock with us.
-            self.repository.lock_project_references(analysis.project_id)
-            with self.unit_of_work() as repository:
-                repository.analyses.save(analysis)
+        with self._locked_analysis(analysis_id, actor) as analysis:
+            _ensure_analysis_status_transition(analysis.status, AnalysisStatus.COMMITTED)
+            if analysis.status == AnalysisStatus.COMMITTED:
+                if environment_hash is not None or external_artifacts is not None:
+                    raise ValidationError("Committed analyses are immutable.")
+                if any(claims or ()) or any(visualizations or ()):
+                    raise ValidationError(
+                        "Analysis already committed. Add new claims and visualizations separately."
+                    )
+                return analysis, [], []
+            self._ensure_analysis_datasets_committed(analysis)
+            analysis.status = AnalysisStatus.COMMITTED
+            if environment_hash is not None:
+                analysis.environment_hash = environment_hash.strip() if environment_hash else None
+            if external_artifacts is not None:
+                analysis.external_artifacts = _normalize_external_artifacts(external_artifacts)
+            self._save_analysis_update(analysis)
             for claim_input in claims or []:
                 supported_by_analysis_ids = list(claim_input.supported_by_analysis_ids)
                 if analysis.analysis_id not in supported_by_analysis_ids:
@@ -361,28 +373,6 @@ class AnalysisService(BaseService):
             dataset = self.datasets.get_dataset(dataset_id)
             if dataset.status != DatasetStatus.COMMITTED:
                 raise ValidationError("Analyses can only be committed with committed datasets.")
-
-    def _ensure_analysis_can_be_deleted(self, analysis: Analysis) -> None:
-        claims = self.query_from_repository(
-            loader=lambda repository: repository.query_claims(
-                analysis_id=analysis.analysis_id,
-                limit=None,
-                offset=0,
-            ),
-        )
-        for claim in claims:
-            if claim.status in {ClaimStatus.PROPOSED, ClaimStatus.REJECTED}:
-                continue
-            remaining_analysis_ids = [
-                analysis_id
-                for analysis_id in claim.supported_by_analysis_ids
-                if analysis_id != analysis.analysis_id
-            ]
-            if not claim.supported_by_dataset_ids and not remaining_analysis_ids:
-                raise ValidationError(
-                    "Analysis cannot be deleted while it is the last support link "
-                    "for a non-proposed claim."
-                )
 
 
 def _normalize_external_artifacts(

@@ -115,7 +115,12 @@ anything, a report:
 | --- | --- | --- | --- |
 | `close_quiet_session` | An **active** session whose most recent capture (a note targeting it, or the source of a proposed/accepted link to it) is older than **4 hours** | End it at that capture's time (never before its start) | session + last capture, so new captures raise a fresh suggestion |
 | `start_session_from_captures` | A local day with **3 or more** of one person's staged captures that name no session and fall in no window of a session that person ran (bookings and onboarding checkpoints excluded) | A session spanning the first to the last of them, listing their note ids | project + local day + author, so a dismissed day stays dismissed |
-| `start_session_from_booking` | A note with `booking_start`/`booking_end` metadata (an instrument-calendar booking) that has begun within the last 14 days and whose window **no session overlaps** | A session for the booking window, listing the booking note and the sessionless captures made in it | project + hash of `booking_uid` (else the note id); a re-synced booking suggests once |
+| `start_session_from_booking` | A booking that began in the last 14 days, has no overlapping session and has not been cancelled | A session for the booking window, listing the booking note and the sessionless captures made in it | project + hash of instrument, `booking_uid` and original occurrence time (note ID if the UID is missing) |
+
+Each calendar occurrence gets a separate suggestion. A moved occurrence
+keeps its ID through its original `booking_recurrence_id`. Cancelling a
+slot keeps the booking note and makes its captures eligible for the day
+suggestion again.
 
 A session with no captures at all is never suggested for closing: there is no
 honest time to end it at. Captures inside a suggested booking belong to that

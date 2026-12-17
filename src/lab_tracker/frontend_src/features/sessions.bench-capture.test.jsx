@@ -1,6 +1,6 @@
 import * as React from "react";
 
-import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { SessionDetailCard, SessionPanel } from "./sessions.jsx";
@@ -28,8 +28,8 @@ const CAPTURE_URL = "http://lab.example/app/capture?project_id=project-1&session
 function sessionRoutes(session = ACTIVE_SESSION) {
   return [
     {
-      match: /\/projects\/project-1\/members/,
-      response: apiResponse([{ role: "contributor", user_id: "user-1" }]),
+      match: /\/projects\/project-1\/access/,
+      response: apiResponse({ role: "contributor", project_id: "project-1" }),
     },
     {
       match: "/sessions/session-1/capture-link",
@@ -71,7 +71,7 @@ function renderDetail({
       onPromoteSession={vi.fn(async () => null)}
     />
   );
-  return { onCloseSession, navigate };
+  return { navigate };
 }
 
 afterEach(() => {
@@ -79,24 +79,27 @@ afterEach(() => {
 });
 
 describe("SessionDetailCard bench capture", () => {
-  it("offers a voice debrief right after closing, without holding the close back", async () => {
+  it("offers a debrief only after closing and keeps the session closed on Skip", async () => {
     installFetchMock(sessionRoutes());
-    const { onCloseSession } = renderDetail();
+    const close = Promise.withResolvers();
+    renderDetail({ onCloseSession: () => close.promise });
 
     const closeButton = await screen.findByRole("button", { name: "Close session" });
     await waitFor(() => expect(closeButton).toBeEnabled());
     fireEvent.click(closeButton);
+    expect(screen.getByText("active")).toBeVisible();
+    expect(screen.queryByRole("region", { name: /debrief/i })).not.toBeInTheDocument();
 
+    await act(async () => close.resolve(CLOSED_SESSION));
     const debrief = await screen.findByRole("region", {
       name: "Session closed. Record a quick debrief?",
     });
-    expect(onCloseSession).toHaveBeenCalledWith("session-1", "project-1");
-    // The session is already closed while the debrief is on offer.
-    expect(screen.getByText("closed")).toBeInTheDocument();
+    expect(screen.getByText("closed")).toBeVisible();
     expect(within(debrief).getByText("What surprised you?")).toBeInTheDocument();
 
     fireEvent.click(within(debrief).getByRole("button", { name: "Skip" }));
     expect(screen.queryByRole("region", { name: /debrief/i })).not.toBeInTheDocument();
+    expect(screen.getByText("closed")).toBeVisible();
   });
 
   it("does not offer a debrief when closing failed", async () => {

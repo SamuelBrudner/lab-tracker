@@ -12,7 +12,7 @@ function ReasonChips({
   onCancel,
 }) {
   return (
-    <div className="review-reason-chips" role="group" aria-label={label}>
+    <span className="review-reason-chips" role="group" aria-label={label}>
       {reasons.map((reason) => (
         <button
           type="button"
@@ -27,7 +27,7 @@ function ReasonChips({
       <button type="button" className="btn-link" disabled={disabled} onClick={onCancel}>
         Cancel
       </button>
-    </div>
+    </span>
   );
 }
 

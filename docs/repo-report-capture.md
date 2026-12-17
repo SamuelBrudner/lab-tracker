@@ -52,6 +52,12 @@ repo's `post-commit` hook:
   since the block never exits, the foreign hook still runs.
 - The repo config is resolved at install time and pinned into the hook, so a
   missing config fails loudly at install instead of silently on every commit.
+  Reinstalling with `--lt-path` keeps the saved config and server. Use
+  `--config` or `--base-url` to change them. Run `lt hooks status` to check
+  the saved project and server.
+- Each marker must be on its own line. Marker text in a shell command is
+  left alone. If you have duplicate capture blocks, uninstall removes all
+  complete blocks and keeps your own commands.
 - The hook body is POSIX sh, which git runs on every platform (Git for Windows
   bundles one) — no separate Windows installer is needed. Disable per-repo with
   `LAB_TRACKER_REPO_HOOK_ENABLED=0`; point at a different client with
@@ -143,11 +149,11 @@ argument-wise: explicit flags win, everything else keeps its captured value.
 lt repo report --summary "Sweep over latency window" --question <uuid> --tag pilot
 ```
 
-Annotating a *pending* capture updates it in place (`action: updated`); a bare
-hook re-fire never reverts an annotation (`unchanged`); annotating an already
-*synced* capture writes a new event so the staged note is never desynced
-(`recaptured`). A recaptured annotation syncs as a note of its own next to the
-commit's note. The same happens at sync time to an annotated pending capture
+Annotating a pending capture updates it in place (`updated`). A repeated hook
+keeps the annotation (`unchanged`). If sync is running or the capture has
+already synced, the edit goes into a separate event (`recaptured`). The edit
+syncs as a note of its own next to the commit's note. Even a tag added without
+a new summary appears in that note. The same happens to an annotated pending capture
 when another clone or CI already captured the commit (see
 [One commit, one note](#one-commit-one-note)).
 
@@ -170,8 +176,9 @@ Each capture hashes whichever declared lockfiles exist at the repo root
 (`uv.lock`, `poetry.lock`, `Pipfile.lock`, `requirements.txt`,
 `pyproject.toml`, `environment.yml`) together with the capturing interpreter
 version and an optional `LAB_TRACKER_CONTAINER_REF`, into
-`repo_environment_hash`. A lockfile change at the same commit refreshes the
-pending capture. At curation the hash can populate
+`repo_environment_hash`. Running `lt repo finish` in a subfolder still
+uses the lockfiles at the checkout root. A lockfile change at the same
+commit refreshes the pending capture. At curation the hash can populate
 `Analysis.environment_hash`.
 
 ## Sync And Review
@@ -182,6 +189,9 @@ lt repo sync [--dry-run] [--request-draft] [--limit N]
 lt outbox status               # every adapter outbox of this repo (watch, repo, hpc)
 lt outbox sync
 ```
+
+Use `lt repo sync --dry-run` to preview a sync. It reports unreadable events
+and leaves them in place. A real sync moves them aside for inspection.
 
 The hook drains the repo outbox right after each commit: `lt repo report`
 performs the same best-effort post-write drain `lt git snapshot` did (pass

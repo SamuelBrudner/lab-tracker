@@ -1,56 +1,14 @@
 import { expect, test } from "@playwright/test";
 
-import {
-  authEnabledBaseURL,
-  bootstrapToken,
-} from "../playwright.config.mjs";
-
-// Every e2e spec shares one server, and only the very first account can be
-// created with the bootstrap token (register_auth allows it solely while no
-// users exist). Deliberately reuse the same admin identity as the other specs
-// so whichever spec runs first bootstraps it and the rest just log in;
-// claiming a separate admin here would 401 whichever spec ran second.
-const OWNER = {
-  password: "E2e-owner-a-password-2026!",
-  role: "admin",
-  username: "e2e-offline-owner-a",
-};
-
-function responseData(response) {
-  return response.json().then((payload) => payload.data);
-}
-
-async function registerOrLoginOwner(apiRequest) {
-  const login = await apiRequest.post(`${authEnabledBaseURL}/auth/login`, {
-    data: {
-      password: OWNER.password,
-      username: OWNER.username,
-    },
-  });
-  if (login.ok()) {
-    return responseData(login);
-  }
-  const registration = await apiRequest.post(
-    `${authEnabledBaseURL}/auth/register`,
-    {
-      data: {
-        bootstrap_token: bootstrapToken,
-        password: OWNER.password,
-        role: OWNER.role,
-        username: OWNER.username,
-      },
-    }
-  );
-  expect(registration.status()).toBe(201);
-  return responseData(registration);
-}
+import { authEnabledBaseURL } from "../playwright.config.mjs";
+import { OWNER, registerOrLogin, responseData, waitForPost } from "./auth.mjs";
 
 test("an invitation accepts one account without exposing its token in requests", async ({
   page,
   request: apiRequest,
 }, testInfo) => {
-  const owner = await registerOrLoginOwner(apiRequest);
-  const invitedEmail = `e2e-invite-${testInfo.retry}@example.org`;
+  const owner = await registerOrLogin(apiRequest, OWNER);
+  const invitedEmail = `e2e-invite-${testInfo.repeatEachIndex}-${testInfo.retry}@example.org`;
   const invitationResponse = await apiRequest.post(
     `${authEnabledBaseURL}/auth/invitations`,
     {
@@ -78,11 +36,7 @@ test("an invitation accepts one account without exposing its token in requests",
   const invitedPassword = "E2e-invited-admin-password-2026!";
   await page.getByLabel("Password", { exact: true }).fill(invitedPassword);
   await page.getByLabel("Confirm password").fill(invitedPassword);
-  const registerResponsePromise = page.waitForResponse(
-    (response) =>
-      new URL(response.url()).pathname === "/auth/register" &&
-      response.request().method() === "POST"
-  );
+  const registerResponsePromise = waitForPost(page, "/auth/register");
   await page.getByRole("button", { name: "Create account" }).click();
   const registerResponse = await registerResponsePromise;
   expect(registerResponse.status()).toBe(201);

@@ -39,7 +39,6 @@ from .shared import (
     handlers_from_request,
     list_response,
     origin_stamp,
-    paginate,
     question_default_status,
     record_usage_view,
     stamp_kwargs,
@@ -134,11 +133,12 @@ def build_questions_router(api: LabTrackerAPI) -> APIRouter:
             question_id,
             actor=actor_from_request(request),
         )
-        versions = api_from_request(request, api).list_entity_versions(
+        items, total = api_from_request(request, api).query_entity_versions(
             entity_type=EntityType.QUESTION,
             entity_id=question_id,
+            limit=limit,
+            offset=offset,
         )
-        items, total = paginate(versions, limit, offset)
         return list_response(items, limit=limit, offset=offset, total=total)
 
     @router.get(

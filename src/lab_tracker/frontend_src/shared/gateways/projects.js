@@ -4,8 +4,8 @@
 // shapes the frontend consumes; gateway functions fetch through the transport
 // layer and validate at the network boundary so a malformed 2xx payload fails
 // loudly instead of degrading to null/empty data downstream.
-import { apiFetch, buildApiPath, fetchAllPages } from "../api.js";
-import { arrayOf, object, oneOf, parseCollection, parseResource, string } from "../contract.js";
+import { apiFetch, fetchAllPages } from "../api.js";
+import { arrayOf, object, oneOf, parseResource, string } from "../contract.js";
 
 /** @typedef {import("../../generated/openapi.js").operations["list_projects_projects_get"]["responses"][200]["content"]["application/json"]["data"][number]} Project */
 /** @typedef {import("../../generated/openapi.js").operations["list_project_members_projects__project_id__members_get"]["responses"][200]["content"]["application/json"]["data"][number]} ProjectMembership */
@@ -58,15 +58,10 @@ async function listProjects(options = {}) {
   return arrayOf(projectShape)(items, "projects");
 }
 
-// List a project's members. parseCollection enforces the collection envelope,
-// so a non-array `data` (contract drift) throws rather than yielding [].
 /** @param {string} projectId */
 async function listMembers(projectId, options = {}) {
-  const envelope = await apiFetch(
-    buildApiPath(`/projects/${projectId}/members`, { limit: 200 }),
-    options
-  );
-  return parseCollection(envelope, memberShape);
+  const items = await fetchAllPages(`/projects/${projectId}/members`, options);
+  return { data: arrayOf(memberShape)(items, "members") };
 }
 
 export { addMember, getAccess, listMembers, listProjects, memberShape, projectShape };

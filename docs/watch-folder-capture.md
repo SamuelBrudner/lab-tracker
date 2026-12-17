@@ -44,6 +44,12 @@ Minimal config:
 Configured watches are optional. `lt watch scan --root ...` can scan one folder
 without adding it to the config.
 
+Saved relative roots start at the checkout that owns the watch config,
+even when you scan from a subdirectory. A one-off `--root` starts at the
+current directory. For a configured scan, flags such as `--project` and
+`--include` replace saved values for that scan alone. Extra `--exclude`
+patterns apply alongside saved exclusions.
+
 A watch root must be a real folder or file, not a symlink to one. A root that
 is a symlink is refused with `watch root is a symlink; point the watch at its
 target: <target>`; configure the target path instead. Folders above the root
@@ -64,6 +70,9 @@ lt watch scan \
 
 lt watch sync
 ```
+
+Use `lt watch sync --dry-run` to check the queue without uploading or moving
+files. It reports unreadable events and leaves them in place.
 
 Each file event records the absolute file URI, root-relative external ID,
 content hash, size, and observed mtime. Sync refuses to upload a file if it
@@ -113,8 +122,10 @@ lt watch sync
 ```
 
 Sync calls the existing session-output API with the root-relative path, SHA-256
-checksum, and size. It does not create notes, commit datasets, or choose a
-question. Dataset promotion still happens through the retained session workflow.
+checksum, and size. The `output_id` in sync results and `lt watch status`
+identifies each registered file within the session. Sync does not create notes,
+commit datasets, or choose a question. Dataset promotion still happens through
+the retained session workflow.
 
 ## Manifest-Producing Workflows
 
@@ -161,6 +172,15 @@ or where it goes:
   binding. A `project_id` in the manifest is ignored.
 - Manifest watches stage notes only. Register session outputs with
   `--mode files --sink acquisition-output`.
+- Lab Tracker ignores a manifest's `payload.request_draft` and masks
+  recognized credentials in its log excerpt. Both rules apply on retry.
+  It also cleans artifact URLs. Extra fields cannot replace the recorded
+  project or workflow status.
+- The workflow's `status` goes into `watch_manifest_status` metadata.
+  A value such as `committed` still produces a staged note. This also
+  applies to pending events queued by older clients.
+- By default two identical manifests from different source paths each
+  have their own note, even when both folders have the same name.
 - Symlinked manifests are skipped, as symlinked files are in `files` mode.
   A manifest is opened below the watch root without following any symlink,
   so a manifest or folder swapped for a link after the scan listed it is
@@ -186,7 +206,8 @@ fails the sync loudly instead of landing as metadata only.
 A capture that already names its session needs no linking in review. The
 watcher attaches a session to a file in three ways, in this order:
 
-1. `lt watch add --session <uuid-or-link-code>` on the watch entry.
+1. `lt watch add --session <uuid-or-link-code>` on the watch entry. The
+   Python helper `watch.add_watch` also accepts a link code for manifests.
 2. An `LT-`-prefixed session link code in the watched root's name or in the
    file's path under it. The app shows and copies each session's link code as
    `LT-<code>` (the code itself is 26 characters), so naming an acquisition
@@ -225,10 +246,16 @@ outbox instead of being dropped, under the same capture id and project a live
 save would use, and drain with the next `lt watch run`, `lt watch sync`, or `lt outbox
 sync` (see [repo-report-capture.md](repo-report-capture.md) for the
 all-adapter drain). Set `LAB_TRACKER_CAPTURE_OUTBOX=0` to disable the queue.
-A figure that was only displayed inline or shown (never saved) has no file to
-point at, so its queued bytes are kept under the outbox's `blobs/` folder, one
-file per distinct content; they can be deleted once `lt outbox status` shows
-the events synced.
+Inline displays use the same size limit offline as online. If an image is
+too large, the queue keeps a bounded preview or pointer and the original
+hash. The queue stores display and preview bytes in `blobs/`. You can
+delete those files once `lt outbox status` shows the events synced.
+An edit to a committed image arrives as a separate staged revision.
+If a newer save already reached the server, retrying an older save leaves
+the latest figure's hash in place.
+
+If you intentionally save the original image again while offline, the
+next sync records that new save and clears the warning about stale bytes.
 
 The same outbox holds the daily notebook pages the Jupyter save hook writes
 ([notebook-and-script-capture.md](notebook-and-script-capture.md)). Each page
@@ -265,8 +292,9 @@ lt capture file table.csv --kind table --logical-id results/table --project PROJ
 - `--metadata KEY=VALUE` (repeatable) adds scalar note metadata; `true`,
   `false`, and numbers that print back unchanged are typed, anything else is
   a string;
-- `--output PATH` also writes the result JSON to `PATH` atomically, for a
-  caller that runs the command in the background (the R hooks do).
+- `--output PATH` also writes the result JSON to `PATH` atomically. Use a
+  different file from the input. The command refuses to overwrite the
+  source, even when capture is skipped.
 
 Each invocation is a new process, so the circuit breaker that spares a
 Python session repeated connect timeouts lasts for one file only: with the
@@ -285,6 +313,17 @@ once per process.
 run so newly synced captures also ask for a graph draft; on macOS the
 schedule is a launchd agent under `~/Library/LaunchAgents`, Windows uses Task
 Scheduler, and other systems a managed crontab line.
+
+When switching from cron to launchd, setup checks that it can read the
+existing jobs. If cron refuses to remove the old job, setup rolls back the
+new agent. If macOS refuses to unload an agent, setup keeps its file so
+you can retry.
+
+Cron starts counting minutes again at each hour. Use `--interval-minutes`
+with 1, 2, 3, 4, 5, 6, 10, 12, 15, 20 or 30 for even spacing. Setup refuses
+other cron intervals. Watch paths may include spaces and dollar signs.
+Cron gives percent signs and line breaks a special meaning, so setup rejects
+those paths before changing any jobs.
 
 ## Configured Watches
 
@@ -322,6 +361,16 @@ lt watch scan
 lt watch status
 lt watch sync
 ```
+
+Each project watching the same file gets its own staged note. To work through
+a backlog in batches, use `lt watch run --limit 10`. The scan skips unchanged
+captures when counting the ten new or restored items. Sync has its own limit
+of ten attempts shared by the watch, repo and HPC queues. The same shared
+limit applies to `lt outbox sync --limit 10`. Queues take turns going first.
+Each queue tries pending uploads before retrying failures. An unreadable file or
+malformed manifest appears in the top-level `errors` list with its watch and
+source path. The other files can still sync.
+The command exits with an error unless you chose `--fail-silent`.
 
 ## Files a Coding Agent Writes
 

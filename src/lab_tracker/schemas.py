@@ -108,6 +108,7 @@ from lab_tracker.models import (
     SupervisionEdge,
     Visualization,
     VisualizationInput,
+    normalize_scalar_metadata,
 )
 from lab_tracker.store_authority_registry import MAX_STORE_AUTHORITY_GRANT_ID_LENGTH
 
@@ -230,12 +231,7 @@ def _normalize_note_metadata_for_request(
 ) -> dict[str, str] | None:
     if metadata is None:
         return None
-    cleaned: dict[str, str] = {}
-    for key, value in metadata.items():
-        cleaned_key = str(key).strip()
-        if not cleaned_key:
-            raise ValueError("metadata key must not be empty")
-        cleaned[cleaned_key] = value.strip() if isinstance(value, str) else str(value)
+    cleaned = normalize_scalar_metadata(metadata, preserve_evidence_id=True)
     content_hash = cleaned.get(EVIDENCE_CONTENT_HASH_METADATA_KEY)
     if content_hash is not None and len(content_hash) > EVIDENCE_CONTENT_HASH_MAX_LENGTH:
         # Mirrored into the indexed notes.evidence_content_hash String column,
@@ -783,6 +779,7 @@ class ExperimentUpdate(PatchRequestModel):
 
 class DatasetCreate(OriginDeclaringRequest):
     project_id: UUID
+    client_capture_id: str | None = None
     commit_manifest: DatasetCommitManifestIn | None = None
     commit_hash: str | None = None
     primary_question_id: UUID
@@ -1167,6 +1164,7 @@ class AssistantDecisionContextRequest(RequestModel):
 
 class SessionCreate(RequestModel):
     project_id: UUID
+    client_capture_id: str | None = None
     session_type: SessionType
     primary_question_id: UUID | None = None
     started_at: datetime | None = Field(
@@ -1219,6 +1217,7 @@ class AcquisitionOutputCreate(RequestModel):
 
 class AnalysisCreate(OriginDeclaringRequest):
     project_id: UUID
+    client_capture_id: str | None = None
     dataset_ids: list[UUID] = Field(..., min_length=1)
     method_hash: AnalysisMethodHashStr
     code_version: AnalysisCodeVersionStr

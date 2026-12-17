@@ -25,7 +25,7 @@ captured, limits and kill switches.
 - `R/labtracker.R` — the whole implementation, base R plus `grDevices::`
   calls, so it also works when `sys.source()`d into a plain environment. The
   Python package's copy must stay byte-identical;
-  `tests/test_r_autotrack.py::test_shipped_r_source_is_the_r_package_source`
+  `tests/capture/test_r_autotrack.py::test_shipped_r_source_is_the_r_package_source`
   fails otherwise. After editing, run
   `cp r/labtracker/R/labtracker.R src/lab_tracker_client/r_labtracker/labtracker.R`.
 - `tests/testthat/` — testthat suite against a stand-in `lt` shell script

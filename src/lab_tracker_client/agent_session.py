@@ -31,6 +31,7 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import sys
 import time
 from collections import Counter
@@ -245,16 +246,15 @@ _LOCAL_OUTPUT_PREFIXES = (
 _INTERRUPTED_MARKERS = frozenset(
     {"[Request interrupted by user]", "[Request interrupted by user for tool use]"}
 )
-_QUOTED_RE = re.compile(r"'[^']*'|\"[^\"]*\"")
 _TEST_COMMAND_RE = re.compile(
-    r"(?:^|[\s;&|(])(?:pytest|py\.test|python[0-9.]*\s+-m\s+(?:pytest|unittest)|tox|nox"
+    r"(?:pytest|py\.test|python[0-9.]*\s+-m\s+(?:pytest|unittest)|tox|nox"
     r"|(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?test[\w:.-]*|vitest|jest|playwright\s+test"
     r"|go\s+test|cargo\s+test|dotnet\s+test|ctest|make\s+(?:test|check)|R\s+CMD\s+check)"
     r"(?![\w-])",
     re.IGNORECASE,
 )
 _LINT_COMMAND_RE = re.compile(
-    r"(?:^|[\s;&|(])(?:ruff|flake8|pylint|mypy|pyright|black\s+--check|isort\s+--check"
+    r"(?:ruff|flake8|pylint|mypy|pyright|black\s+--check|isort\s+--check"
     r"|eslint|(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?(?:lint|typecheck)[\w:.-]*|tsc"
     r"|prettier\s+--check|shellcheck|golangci-lint|cargo\s+clippy)(?![\w-])",
     re.IGNORECASE,
@@ -557,12 +557,41 @@ def _command_label(command: str, description: str) -> str:
 
 
 def _check_kind(command: str) -> str | None:
-    lines = command.strip().splitlines()
-    first_line = _QUOTED_RE.sub("''", lines[0]) if lines else ""
-    if _TEST_COMMAND_RE.search(first_line):
-        return "test"
-    if _LINT_COMMAND_RE.search(first_line):
-        return "lint"
+    """Check command names, never arbitrary arguments such as ``echo pytest``."""
+
+    first_line = command.strip().partition("\n")[0]
+    lexer = shlex.shlex(first_line, posix=True, punctuation_chars=";&|()")
+    lexer.whitespace_split = True
+    args: list[str] = []
+    try:
+        for word in lexer:
+            if word in {"&&", "||", "|", ";", "&", "(", ")"}:
+                kind = _executable_kind(args)
+                if kind:
+                    return kind
+                args.clear()
+            else:
+                args.append(word)
+    except ValueError:  # A quoted or continued command can span multiple lines.
+        pass
+    return _executable_kind(args)
+
+
+def _executable_kind(args: list[str]) -> str | None:
+    for index, word in enumerate(args):
+        if re.match(r"^[A-Za-z_]\w*=", word):
+            continue
+        program = Path(word).name.removesuffix(".exe")
+        if program in {"env", "npx", "time", "exec", "command", "sudo"}:
+            continue
+        if program in {"uv", "poetry", "pipenv"} and args[index + 1 : index + 2] == ["run"]:
+            return _executable_kind(args[index + 2 :])
+        invocation = " ".join((program, *args[index + 1 : index + 3]))
+        if _TEST_COMMAND_RE.match(invocation):
+            return "test"
+        if _LINT_COMMAND_RE.match(invocation):
+            return "lint"
+        break
     return None
 
 

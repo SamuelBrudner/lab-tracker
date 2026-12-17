@@ -91,17 +91,18 @@ function WorkspaceHome({
         onSelectedProjectChange={(event) => workspaceData.setSelectedProjectId(event.target.value)}
         canWrite={auth.canWrite}
         busy={busy}
-        projectName={workspaceForms.projectName}
-        projectDescription={workspaceForms.projectDescription}
-        onProjectNameChange={(event) => workspaceForms.setProjectName(event.target.value)}
+        projectName={projectActions.projectName}
+        projectDescription={projectActions.projectDescription}
+        onProjectNameChange={(event) => projectActions.setProjectName(event.target.value)}
         onProjectDescriptionChange={(event) =>
-          workspaceForms.setProjectDescription(event.target.value)
+          projectActions.setProjectDescription(event.target.value)
         }
-        onRestoreProjectDescription={workspaceForms.setProjectDescription}
+        onRestoreProjectDescription={projectActions.setProjectDescription}
         onCreateProject={projectActions.handleCreateProject}
         onOpenGraph={() => navigate("/app/graph")}
         onOpenBatches={() => navigate("/app/batches")}
         projectMembers={projectMembers}
+        membersError={projectAccess.membersError}
         canManageProjectMembers={projectAccess.canManageMembers}
         memberUsername={projectAccess.memberUsername || ""}
         memberRole={projectAccess.memberRole || "contributor"}
@@ -128,7 +129,7 @@ function WorkspaceHome({
         questionHypothesis={workspaceForms.questionHypothesis}
         questionParentIds={workspaceForms.questionParentIds}
         onQuestionTextChange={(event) => workspaceForms.setQuestionText(event.target.value)}
-        onRestoreQuestionText={workspaceForms.setQuestionText}
+        onRestoreQuestion={workspaceForms.restoreQuestion}
         onQuestionTypeChange={(event) => workspaceForms.setQuestionType(event.target.value)}
         onQuestionHypothesisChange={(event) =>
           workspaceForms.setQuestionHypothesis(event.target.value)
@@ -189,15 +190,8 @@ function WorkspaceHome({
         onRestoreNoteText={workspaceForms.setNoteText}
         onCreateTextNote={noteActions.handleCreateTextNote}
         onUploadNote={noteActions.handleUploadNote}
-        onUploadFileChange={(event) => workspaceForms.setUploadFile(event.target.files?.[0] || null)}
-        uploadTargetQuestionId={workspaceForms.uploadTargetQuestionId}
-        onUploadTargetQuestionIdChange={(event) =>
-          workspaceForms.setUploadTargetQuestionId(event.target.value)
-        }
-        uploadTranscript={workspaceForms.uploadTranscript}
-        onUploadTranscriptChange={(event) =>
-          workspaceForms.setUploadTranscript(event.target.value)
-        }
+        pendingFileName={noteActions.pendingFileName}
+        onForgetFile={noteActions.forgetFile}
         activeQuestions={workspaceData.activeQuestions}
         notes={noteData.notes}
         navigate={navigate}

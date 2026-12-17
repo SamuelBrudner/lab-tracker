@@ -10,7 +10,13 @@ require_private_env_file() {
     echo "Required deployment environment file is missing: ${lt_env_path}" >&2
     return 1
   fi
-  if [ -n "$(find "${lt_env_path}" -prune -perm -077 -print)" ]; then
+  # POSIX find -perm -MODE requires every bit in MODE. Refuse even a single
+  # group or other permission, checking the target if the file is a symlink.
+  if ! lt_open_permissions="$(find -H "${lt_env_path}" -prune \( \
+    -perm -040 -o -perm -020 -o -perm -010 -o \
+    -perm -004 -o -perm -002 -o -perm -001 \) -print)" ||
+    [ -n "${lt_open_permissions}" ]
+  then
     echo "Deployment environment file must not be accessible by group or others: ${lt_env_path}" >&2
     return 1
   fi

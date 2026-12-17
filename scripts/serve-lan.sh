@@ -77,27 +77,33 @@ if [ "$BIND_EXPOSURE" = "unauthenticated" ] && [ "$ALLOW_INSECURE_AUTH_DISABLED"
     exit 1
 fi
 
-LAN_IP="$("$PYTHON_BIN" - <<'PY'
+URL_HOST="$("$PYTHON_BIN" - "$HOST" <<'PY'
 import socket
+import sys
 
-sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-try:
-    sock.connect(("8.8.8.8", 80))
-    print(sock.getsockname()[0])
-except OSError:
-    print(socket.gethostbyname(socket.gethostname()))
-finally:
-    sock.close()
+host = sys.argv[1]
+if host in {"0.0.0.0", "::"}:
+    ipv6 = host == "::"
+    try:
+        with socket.socket(socket.AF_INET6 if ipv6 else socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            sock.connect(("2001:4860:4860::8888" if ipv6 else "8.8.8.8", 80))
+            host = sock.getsockname()[0]
+    except OSError:
+        host = "::1" if ipv6 else "127.0.0.1"
+print(f"[{host}]" if ":" in host else host)
 PY
 )"
 
-APP_URL="http://${LAN_IP}:${PORT}/app"
-CAPTURE_URL="http://${LAN_IP}:${PORT}/app/capture"
+APP_URL="http://${URL_HOST}:${PORT}/app"
+CAPTURE_URL="${APP_URL}/capture"
 
-echo "Lab Tracker LAN URL: ${APP_URL}"
-echo "Phone capture URL: ${CAPTURE_URL}"
-echo ""
-"$PYTHON_BIN" - "$CAPTURE_URL" <<'PY' || true
+if [ "$BIND_EXPOSURE" = loopback ] || [ "$URL_HOST" = 127.0.0.1 ] || [ "$URL_HOST" = '[::1]' ]; then
+    echo "Lab Tracker local URL: ${APP_URL}"
+    echo "Local capture URL: ${CAPTURE_URL}"
+else
+    echo "Lab Tracker LAN URL: ${APP_URL}"
+    echo "Phone capture URL: ${CAPTURE_URL}"
+    "$PYTHON_BIN" - "$CAPTURE_URL" <<'PY' || true
 import sys
 
 try:
@@ -108,6 +114,7 @@ except ImportError:
 
 segno.make(sys.argv[1]).terminal(compact=True)
 PY
+fi
 
 "$PYTHON_BIN" -m alembic upgrade head
 exec "$PYTHON_BIN" -m uvicorn lab_tracker.asgi:app --host "$HOST" --port "$PORT"

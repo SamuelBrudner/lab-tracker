@@ -6,13 +6,17 @@ import {
   buildCaptureMetadata,
   buildTargets,
   createOrQueueTextCapture,
+  createTextCapture,
   newCaptureId,
   queueRawFileNoteOffline,
   uploadOrQueueRawFile,
 } from "../shared/capture-upload.js";
 import { droppedUploadsMessage, getUploadQueue } from "../shared/register-sw.js";
+import { useCaptureSession } from "./useCaptureSession.js";
 import { useAudioRecorder } from "./useAudioRecorder.js";
+import { flashAfterRefresh } from "./flashAfterRefresh.js";
 import { useLocalDraft } from "./useLocalDraft.js";
+import { useProjectNoteData } from "./useProjectNoteData.js";
 import {
   SHARE_INBOX_UPDATED_MESSAGE,
   createIndexedDbShareStorage,
@@ -103,7 +107,6 @@ function useMobileCapture({
   setBusy,
   setFlash,
   refreshProjectCounts,
-  refreshRecentNotes,
   lockedCheckpointNoteId = "",
   launchSessionId = "",
   launchCaptureChannel = "",
@@ -118,15 +121,20 @@ function useMobileCapture({
   const [hint, setHint] = useState("");
   const [voiceNoteType, setVoiceNoteType] = useState("Observation");
   const [questionId, setQuestionId] = useState("");
-  const [sessionId, setSessionId] = useState("");
+  const { sessionId, setSessionId, needsSession, rememberedSession } =
+    useCaptureSession(selectedProjectId, sessions, launchSessionId);
   const [datasetId, setDatasetId] = useState("");
   const [analysisId, setAnalysisId] = useState("");
   const [claimId, setClaimId] = useState("");
-  const [uploadedNoteId, setUploadedNoteId] = useState("");
-  const [uploadedVoiceNoteId, setUploadedVoiceNoteId] = useState("");
-  const [uploadedBundleId, setUploadedBundleId] = useState("");
+  const pendingUpload = useRef(null);
   const [pendingDrafts, setPendingDrafts] = useState([]);
-  const [pendingNotes, setPendingNotes] = useState([]);
+  const {
+    error: noteError,
+    loading: pendingNotesLoading,
+    notes: pendingNotes,
+    refreshRecentNotes,
+    setNotes: setPendingNotes,
+  } = useProjectNoteData({ token, selectedProjectId, limit: 10, captureSource: "mobile_capture" });
   const [pendingActionById, setPendingActionById] = useState({});
   const [pendingActionErrors, setPendingActionErrors] = useState({});
   const [analyses, setAnalyses] = useState([]);
@@ -183,9 +191,7 @@ function useMobileCapture({
   const rememberedContextRef = useRef({
     projectId: null,
     questionId: "",
-    sessionId: "",
     questionApplied: false,
-    sessionApplied: false,
   });
   useEffect(() => {
     const remembered = rememberedContextRef.current;
@@ -194,12 +200,9 @@ function useMobileCapture({
       rememberedContextRef.current = {
         projectId: selectedProjectId,
         questionId: stored.questionId,
-        sessionId: launchSessionId || stored.sessionId,
         questionApplied: !stored.questionId,
-        sessionApplied: !(launchSessionId || stored.sessionId),
       };
       setQuestionId("");
-      setSessionId("");
       setDatasetId("");
       setAnalysisId("");
       setClaimId("");
@@ -214,22 +217,16 @@ function useMobileCapture({
       setQuestionId(current.questionId);
       setContextCarriedOver(true);
     }
-    if (
-      !current.sessionApplied &&
-      sessions.some((session) => session.session_id === current.sessionId)
-    ) {
-      current.sessionApplied = true;
-      setSessionId(current.sessionId);
-      if (current.sessionId !== launchSessionId) {
-        setContextCarriedOver(true);
-      }
+  }, [activeQuestions, selectedProjectId]);
+  useEffect(() => {
+    if (rememberedSession) {
+      setContextCarriedOver(true);
     }
-  }, [activeQuestions, launchSessionId, selectedProjectId, sessions]);
+  }, [rememberedSession, selectedProjectId]);
 
   useEffect(() => {
     let canceled = false;
     setPendingDrafts([]);
-    setPendingNotes([]);
     setAnalyses([]);
     setClaims([]);
     setPendingError("");
@@ -242,9 +239,6 @@ function useMobileCapture({
       apiListRequest(buildApiPath("/graph-drafts", { project_id: selectedProjectId, limit: 10 }), {
         token,
       }),
-      apiListRequest(buildApiPath("/notes", { project_id: selectedProjectId, limit: 10 }), {
-        token,
-      }),
       apiListRequest(buildApiPath("/analyses", { project_id: selectedProjectId, limit: 50 }), {
         token,
       }),
@@ -252,12 +246,11 @@ function useMobileCapture({
         token,
       }),
     ])
-      .then(([draftPage, notePage, analysisPage, claimPage]) => {
+      .then(([draftPage, analysisPage, claimPage]) => {
         if (canceled) {
           return;
         }
         setPendingDrafts(draftPage.data || []);
-        setPendingNotes(captureNotes(notePage.data || []));
         setAnalyses(analysisPage.data || []);
         setClaims(claimPage.data || []);
       })
@@ -532,23 +525,7 @@ function useMobileCapture({
             return { migrated: 0, skipped: 0 };
           }
           return migrateIncomingShares({
-            createTextNote: ({
-              clientCaptureId,
-              metadata,
-              rawContent,
-              targets: noteTargets = [],
-            }) =>
-              apiRequest("/notes", {
-                body: {
-                  client_capture_id: clientCaptureId,
-                  metadata,
-                  project_id: projectId,
-                  raw_content: rawContent,
-                  targets: noteTargets,
-                },
-                method: "POST",
-                token,
-              }),
+            createTextNote: (capture) => createTextCapture({ ...capture, projectId, token }),
             extraMetadata,
             projectId,
             ownerId,
@@ -734,9 +711,7 @@ function useMobileCapture({
   }
 
   function clearUploadProgress() {
-    setUploadedNoteId("");
-    setUploadedVoiceNoteId("");
-    setUploadedBundleId("");
+    pendingUpload.current = null;
   }
 
   function chooseCaptureMode(mode) {
@@ -783,15 +758,21 @@ function useMobileCapture({
     }
   }
 
+  // Files share one caption field. Keep both inputs visible when attaching
+  // a file to a typed note that also has a short hint.
+  function moveTextToCaption() {
+    if (!textNote.trim()) return;
+    const parts = [textNote.trim(), hint.trim()].filter(Boolean);
+    setHint([...new Set(parts)].join("\n"));
+    setTextNote("");
+  }
+
   function handlePhotoFileChange(event) {
     const file = event.target.files?.[0] || null;
     clearUploadProgress();
     setPhotoFile(file);
     if (file) {
-      if (textNote.trim() && !hint.trim()) {
-        setHint(textNote.trim());
-        setTextNote("");
-      }
+      moveTextToCaption();
       setCaptureMode(audioFile ? "bundle" : "photo");
       setAttachmentMenuOpen(false);
     }
@@ -801,10 +782,7 @@ function useMobileCapture({
     clearUploadProgress();
     setAudioFile(file);
     if (file) {
-      if (textNote.trim() && !hint.trim()) {
-        setHint(textNote.trim());
-        setTextNote("");
-      }
+      moveTextToCaption();
       setCaptureMode(photoFile ? "bundle" : "voice");
       setAttachmentMenuOpen(false);
     }
@@ -854,6 +832,10 @@ function useMobileCapture({
 
   function startTextCapture() {
     chooseCaptureMode("text");
+    if (photoFile || audioFile) {
+      setTextNote(hint);
+      setHint("");
+    }
     setPhotoFile(null);
     setAudioFile(null);
     setAttachmentMenuOpen(false);
@@ -865,10 +847,10 @@ function useMobileCapture({
   }
 
   function readyToCapture() {
-    if (uploadedNoteId) {
-      return true;
+    if (needsSession) {
+      return false;
     }
-    if (needsPhoto() && !photoFile && !uploadedNoteId) {
+    if (needsPhoto() && !photoFile) {
       return false;
     }
     if (needsVoice() && !audioFile) {
@@ -934,6 +916,39 @@ function useMobileCapture({
     }
   }
 
+  // The server compares both metadata and content on replay. Keep each
+  // unsent part, including its original timestamp and ID, until confirmed.
+  function prepareUpload() {
+    const targets = currentTargets();
+    const context = JSON.stringify([ownerId, selectedProjectId, targets, hint, voiceNoteType]);
+    if (pendingUpload.current?.context === context) {
+      return pendingUpload.current;
+    }
+    const bundleId = captureMode === "bundle" ? newCaptureId() : "";
+    const parts = [];
+    function addPart(kind, file = null) {
+      parts.push({
+        clientCaptureId: newCaptureId(),
+        projectId: selectedProjectId,
+        ownerId,
+        targets,
+        metadata: captureMetadata({ kind, bundleId, file }),
+        ...(file ? { fileToUpload: file } : { rawContent: textNote.trim() }),
+      });
+    }
+    if (needsPhoto()) {
+      addPart("image", photoFile);
+    }
+    if (needsVoice()) {
+      addPart("voice", audioFile);
+    }
+    if (needsText()) {
+      addPart("text");
+    }
+    pendingUpload.current = { context, parts, queued: false };
+    return pendingUpload.current;
+  }
+
   async function uploadCapture() {
     if (uploadInFlightRef.current || !canWrite) {
       return;
@@ -951,115 +966,50 @@ function useMobileCapture({
     setBusy(true);
     setFlash("", "");
     try {
-      let noteId = uploadedNoteId;
-      let voiceNoteId = uploadedVoiceNoteId;
-      let queuedOffline = false;
-      let noteCreated = false;
-      const bundleId = captureMode === "bundle" ? uploadedBundleId || newCaptureId() : "";
-      if (bundleId && !uploadedBundleId) {
-        setUploadedBundleId(bundleId);
-      }
-
-      if (needsPhoto() && !noteId) {
-        const result = await uploadOrQueueRawFile({
-          token,
-          projectId: selectedProjectId,
-          ownerId,
-          fileToUpload: photoFile,
-          metadata: captureMetadata({ kind: "image", bundleId, file: photoFile }),
-          targets: currentTargets(),
-        });
-        if (result === OFFLINE_QUEUED) {
-          queuedOffline = true;
-        } else {
-          noteId = result.note_id;
-          noteCreated = true;
-          setUploadedNoteId(noteId);
-        }
-      }
-
-      if (needsVoice() && !voiceNoteId && !queuedOffline) {
-        const result = await uploadOrQueueRawFile({
-          token,
-          projectId: selectedProjectId,
-          ownerId,
-          fileToUpload: audioFile,
-          metadata: captureMetadata({ kind: "voice", bundleId, file: audioFile }),
-          targets: currentTargets(),
-        });
-        if (result === OFFLINE_QUEUED) {
-          queuedOffline = true;
-        } else {
-          voiceNoteId = result.note_id;
-          noteCreated = true;
-          setUploadedVoiceNoteId(voiceNoteId);
-          if (!noteId) {
-            noteId = voiceNoteId;
-            setUploadedNoteId(noteId);
+      const upload = prepareUpload();
+      while (upload.parts.length) {
+        const [part] = upload.parts;
+        if (upload.queued) {
+          // Keep the voice recording with an offline photo.
+          if (!(await queueRawFileNoteOffline(part))) {
+            throw new Error("The voice recording could not be queued.");
           }
-        }
-      } else if (needsVoice() && !voiceNoteId && queuedOffline) {
-        await queueRawFileNoteOffline({
-          ownerId,
-          projectId: selectedProjectId,
-          fileToUpload: audioFile,
-          metadata: captureMetadata({ kind: "voice", bundleId, file: audioFile }),
-          targets: currentTargets(),
-        });
-      }
-
-      if (needsText() && !noteId && !queuedOffline) {
-        const textCapture = await createOrQueueTextCapture({
-          token,
-          projectId: selectedProjectId,
-          ownerId,
-          rawContent: textNote.trim(),
-          targets: currentTargets(),
-          metadata: captureMetadata({ kind: "text" }),
-        });
-        if (textCapture === OFFLINE_QUEUED) {
-          queuedOffline = true;
         } else {
-          noteId = textCapture.note_id;
-          noteCreated = true;
-          setUploadedNoteId(noteId);
+          const send = part.fileToUpload ? uploadOrQueueRawFile : createOrQueueTextCapture;
+          upload.queued = (await send({ ...part, token })) === OFFLINE_QUEUED;
         }
+        upload.parts.shift();
       }
 
-      if (queuedOffline || noteCreated) {
-        writeRememberedCaptureContext(selectedProjectId, { questionId, sessionId });
+      writeRememberedCaptureContext(selectedProjectId, { questionId, sessionId });
+      // Typing or choosing another attachment starts a new draft. A late
+      // response must not erase that draft or navigate away from it.
+      if (pendingUpload.current === upload) {
+        clearUploadProgress();
         setContextCarriedOver(false);
         setClip(null);
-      }
-
-      if (queuedOffline) {
-        setFlash("Capture queued — will upload when you're back online.");
         setPhotoFile(null);
         setAudioFile(null);
         setTextNote("");
-        clearUploadProgress();
+        setHint("");
+        setCaptureMode("text");
         if (returnPath) {
           navigate(returnPath);
         }
-        return;
       }
-
-      if (noteCreated) {
-        await Promise.all([
-          refreshProjectCounts(selectedProjectId),
-          refreshRecentNotes(selectedProjectId),
-        ]);
+      if (upload.queued) {
+        setFlash("Capture queued — will upload when you're back online.");
+      } else {
+        await flashAfterRefresh({
+          refresh: () => Promise.all([
+            refreshProjectCounts(selectedProjectId),
+            refreshRecentNotes(selectedProjectId),
+          ]),
+          setFlash,
+          success: "Capture saved for review.",
+        });
       }
-      setFlash("Capture saved for review.");
-      setPhotoFile(null);
-      setAudioFile(null);
-      setTextNote("");
-      // The composer is reset, so the finished capture's ids must not keep
-      // readyToCapture() true and let an empty Save report another success.
-      clearUploadProgress();
-      if (returnPath) {
-        navigate(returnPath);
-      }
+      return true;
     } catch (err) {
       setFlash("", err.message || "Capture failed.");
     } finally {
@@ -1085,6 +1035,7 @@ function useMobileCapture({
     setQuestionId,
     sessionId,
     setSessionId,
+    needsSession,
     datasetId,
     setDatasetId,
     analysisId,
@@ -1109,10 +1060,11 @@ function useMobileCapture({
     clip,
     // pending-review queue
     pendingDrafts,
-    pendingNotes,
+    pendingNotes: captureNotes(pendingNotes),
+    pendingNotesLoading,
     pendingActionById,
     pendingActionErrors,
-    pendingError,
+    pendingError: noteError || pendingError,
     // derived predicates
     uploading,
     composerTextValue,
@@ -1134,7 +1086,7 @@ function useMobileCapture({
     clearAudioFile,
     startTextCapture,
     startBundleCapture,
-    uploadCapture,
+    uploadCapture: composerDraft.onSubmit(uploadCapture),
     transcribePendingNote,
     navigate,
   };
