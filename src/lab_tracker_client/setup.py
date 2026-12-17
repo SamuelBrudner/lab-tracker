@@ -133,6 +133,7 @@ def save_connection_profile(
     default_project_id: str | None = None,
     access_token: str | None = None,
     dry_run: bool = False,
+    profile_path: Path | None = None,
 ) -> JsonObject:
     """Merge the provided values into the profile file and harden permissions.
 
@@ -140,7 +141,7 @@ def save_connection_profile(
     explicit replacements are applied. Saving a token requires CLI consent.
     """
 
-    path = connection_profile_path()
+    path = profile_path or connection_profile_path()
     existing_text = path.read_text(encoding="utf-8") if path.exists() else ""
     updates = {
         "base_url": (
@@ -154,7 +155,7 @@ def save_connection_profile(
         "default_project_id": default_project_id,
         "access_token": access_token,
     }
-    profile = load_connection_profile(base_url=updates["base_url"])
+    profile = load_connection_profile(path, base_url=updates["base_url"])
     for key, value in updates.items():
         if value is not None and value.strip():
             profile[key] = value.strip()
