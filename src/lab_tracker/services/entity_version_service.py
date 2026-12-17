@@ -12,16 +12,13 @@ from lab_tracker.auth import AuthContext
 from lab_tracker.errors import NotFoundError, ValidationError
 from lab_tracker.models import EntityType, EntityVersion, EntityVersionDiff, utc_now
 from lab_tracker.repository import LabTrackerRepository
-from lab_tracker.services.base import BaseService, ServiceContext
+from lab_tracker.services.base import BaseService
 from lab_tracker.services.shared import actor_user_fk, actor_user_id
 
 VERSIONED_ENTITY_TYPES = {EntityType.QUESTION, EntityType.CLAIM}
 
 
 class EntityVersionService(BaseService):
-    def __init__(self, context: ServiceContext) -> None:
-        super().__init__(context)
-
     def record_entity_version(
         self,
         repository: LabTrackerRepository,
@@ -29,19 +26,16 @@ class EntityVersionService(BaseService):
         entity_type: EntityType,
         entity_id: UUID,
         entity: BaseModel,
+        change_set_id: UUID | None = None,
         actor: AuthContext | None = None,
     ) -> EntityVersion:
         _ensure_versioned_entity_type(entity_type)
-        versions, _ = repository.query_entity_versions(
-            entity_type=entity_type.value,
-            entity_id=entity_id,
-            limit=None,
-            offset=0,
-        )
+        latest = repository.entity_versions.latest(entity_type.value, entity_id)
         snapshot = entity.model_dump(mode="json")
-        if versions and versions[-1].snapshot == snapshot:
-            return versions[-1]
-        change_set_id = _entity_change_set_id(entity)
+        if latest and _version_content(latest.snapshot) == _version_content(snapshot):
+            return latest
+        # The entity retains its draft origin across later manual revisions.
+        # Only a change set responsible for this version can commit it.
         committed_at = None
         if change_set_id is not None:
             change_set = repository.graph_change_sets.get(change_set_id)
@@ -51,7 +45,7 @@ class EntityVersionService(BaseService):
             version_id=uuid4(),
             entity_type=entity_type,
             entity_id=entity_id,
-            version_number=(versions[-1].version_number + 1 if versions else 1),
+            version_number=latest.version_number + 1 if latest else 1,
             snapshot=snapshot,
             change_set_id=change_set_id,
             committed_at=committed_at,
@@ -70,14 +64,26 @@ class EntityVersionService(BaseService):
         limit: int | None = None,
         offset: int = 0,
     ) -> list[EntityVersion]:
+        versions, _ = self.query_entity_versions(
+            entity_type=entity_type, entity_id=entity_id, limit=limit, offset=offset
+        )
+        return versions
+
+    def query_entity_versions(
+        self,
+        *,
+        entity_type: EntityType,
+        entity_id: UUID,
+        limit: int | None = None,
+        offset: int = 0,
+    ) -> tuple[list[EntityVersion], int]:
         _ensure_versioned_entity_type(entity_type)
-        versions, _ = self.repository.query_entity_versions(
+        return self.repository.query_entity_versions(
             entity_type=entity_type.value,
             entity_id=entity_id,
             limit=limit,
             offset=offset,
         )
-        return versions
 
     def diff_entity_versions(
         self,
@@ -90,8 +96,9 @@ class EntityVersionService(BaseService):
         _ensure_versioned_entity_type(entity_type)
         if from_version < 1 or to_version < 1:
             raise ValidationError("Version numbers must be greater than zero.")
-        versions = self.list_entity_versions(entity_type=entity_type, entity_id=entity_id)
-        by_number = {version.version_number: version for version in versions}
+        by_number = self.repository.entity_versions.by_number(
+            entity_type.value, entity_id, {from_version, to_version}
+        )
         source = by_number.get(from_version)
         target = by_number.get(to_version)
         if source is None or target is None:
@@ -125,9 +132,9 @@ class EntityVersionService(BaseService):
                     repository.entity_versions.save(version)
 
 
-def _entity_change_set_id(entity: BaseModel) -> UUID | None:
-    value = getattr(entity, "change_set_id", None)
-    return value if isinstance(value, UUID) else None
+def _version_content(snapshot: dict[str, Any]) -> dict[str, Any]:
+    """Keep timestamps in history, but don't create a version for a clock change alone."""
+    return {k: v for k, v in snapshot.items() if k not in {"created_at", "updated_at"}}
 
 
 def _ensure_versioned_entity_type(entity_type: EntityType) -> None:

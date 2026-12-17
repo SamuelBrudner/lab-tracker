@@ -42,13 +42,18 @@ import base64
 import json
 import os
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from lab_tracker_client.pipeline_capture import PipelineRun, capture_pipeline_run, utc_now
+from lab_tracker_client.pipeline_capture import (
+    PipelineRun,
+    capture_pipeline_run,
+    pointer_location,
+    utc_now,
+)
 
 _JOB_HEADER = re.compile(r"^(?:local)?(?:rule|checkpoint)\s+(?P<rule>[^\s:]+):\s*$")
 _ERROR_HEADER = re.compile(r"^Error in rule\s+(?P<rule>[^\s:]+):\s*$")
@@ -91,15 +96,32 @@ class SnakemakeLog:
     def declared_outputs(self) -> list[str]:
         return _unique(path for job in self.finished_jobs for path in job.outputs)
 
-    def declared_inputs(self) -> list[str]:
-        produced = {path for job in self.jobs.values() for path in job.outputs}
-        return _unique(
+    def declared_inputs(self, *, cwd: Path | None = None) -> list[str]:
+        produced = (path for job in self.jobs.values() for path in job.outputs)
+        consumed = (
             path
             for job in self.jobs.values()
             if job.outputs  # aggregate target rules (rule all) are not consumers
             for path in job.inputs
-            if path not in produced
         )
+        return _free_inputs(consumed, produced, cwd or Path.cwd())
+
+
+def _free_inputs(inputs: Iterable[str], outputs: Iterable[str], cwd: Path) -> list[str]:
+    """Match local spellings against the workflow directory, keeping remote URIs exact."""
+
+    def identity(value: str) -> Path | str:
+        _, _, path = pointer_location(value, base=cwd, root=cwd)
+        return path if path is not None else value
+
+    seen = {identity(output) for output in outputs}
+    result = []
+    for value in inputs:
+        key = identity(value)
+        if key not in seen:
+            seen.add(key)
+            result.append(value)
+    return result
 
 
 def parse_log(text: str) -> SnakemakeLog:
@@ -218,18 +240,16 @@ def snakemake_run(
             parsed = SnakemakeLog()
     started_at = run_started_at(log_path)
     derived_outputs = parsed.declared_outputs()
-    derived_inputs = parsed.declared_inputs()
+    derived_inputs = parsed.declared_inputs(cwd=workdir)
     source = "log"
     if not parsed.jobs and started_at:
         since = datetime.fromisoformat(started_at).timestamp()
         records = metadata_records(workdir, since=since)
         derived_outputs = _unique(output for output, _record in records)
-        produced = set(derived_outputs)
-        derived_inputs = _unique(
-            str(path)
-            for _output, record in records
-            for path in record.get("input") or []
-            if str(path) not in produced
+        derived_inputs = _free_inputs(
+            (str(path) for _, record in records for path in record.get("input") or []),
+            derived_outputs,
+            workdir,
         )
         source = "metadata" if records else "none"
     resolved_status = status or (

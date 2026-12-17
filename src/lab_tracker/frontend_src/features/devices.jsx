@@ -191,7 +191,7 @@ function DevicesPage({
 
       <BookmarkletPanel />
 
-      <EmailCapturePanel token={token} selectedProjectId={selectedProjectId} />
+      <EmailCapturePanel key={selectedProjectId} token={token} selectedProjectId={selectedProjectId} />
     </article>
   );
 }

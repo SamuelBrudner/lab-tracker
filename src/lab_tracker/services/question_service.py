@@ -237,6 +237,7 @@ class QuestionService(BaseService):
                     entity_type=EntityType.QUESTION,
                     entity_id=question.question_id,
                     entity=question,
+                    change_set_id=change_set_id,
                     actor=actor,
                 )
         except IntegrityError as exc:
@@ -533,6 +534,7 @@ class QuestionService(BaseService):
                 entity_type=EntityType.QUESTION,
                 entity_id=question.question_id,
                 entity=question,
+                change_set_id=change_set_id,
                 actor=actor,
             )
         return question
@@ -710,6 +712,7 @@ class QuestionService(BaseService):
                     entity_type=EntityType.QUESTION,
                     entity_id=question.question_id,
                     entity=question,
+                    change_set_id=change_set_id,
                     actor=actor,
                 )
             for note in notes:

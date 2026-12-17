@@ -213,20 +213,23 @@ class SessionService(BaseService):
             _ensure_session_status_transition(session.status, status)
         else:
             next_status = session.status
-        if is_provided(ended_at) and ended_at is not None and next_status != SessionStatus.CLOSED:
-            raise ValidationError("ended_at can only be set when closing a session.")
-        if is_provided(ended_at) and ended_at is None and next_status == SessionStatus.CLOSED:
-            raise ValidationError("ended_at must not be null for a closed session.")
-        if is_provided(status):
-            session.status = status
-        if next_status == SessionStatus.CLOSED:
-            session.ended_at = (
-                ended_at
-                if is_provided(ended_at)
-                else session.ended_at or utc_now()
-            )
-        elif is_provided(ended_at):
+        if is_provided(ended_at):
+            if ended_at is None:
+                if next_status == SessionStatus.CLOSED:
+                    raise ValidationError("ended_at must not be null for a closed session.")
+            else:
+                if next_status != SessionStatus.CLOSED:
+                    raise ValidationError("ended_at can only be set when closing a session.")
+                if ended_at.tzinfo is None or ended_at.utcoffset() is None:
+                    raise ValidationError("ended_at must include a timezone offset.")
+                ended_at = ended_at.astimezone(timezone.utc)
+                if ended_at < session.started_at:
+                    raise ValidationError("ended_at must not precede started_at.")
             session.ended_at = ended_at
+        elif next_status == SessionStatus.CLOSED and session.ended_at is None:
+            # A client's start may be slightly ahead of the server clock.
+            session.ended_at = max(session.started_at, utc_now())
+        session.status = next_status
         if origin is not None:
             session.origin = origin
         if change_set_id is not None:
@@ -281,14 +284,11 @@ class SessionService(BaseService):
         cleaned_checksum = checksum.strip()
         existing = self._find_existing_acquisition_output(session_id, cleaned_path)
         if existing is not None:
-            updated = False
-            if existing.checksum != cleaned_checksum:
+            replaced = existing.checksum != cleaned_checksum
+            if replaced or (size_bytes is not None and existing.size_bytes != size_bytes):
                 existing.checksum = cleaned_checksum
-                updated = True
-            if size_bytes is not None and existing.size_bytes != size_bytes:
+                # Only the same file contents can inherit a previously reported size.
                 existing.size_bytes = size_bytes
-                updated = True
-            if updated:
                 existing.updated_at = utc_now()
                 with self.unit_of_work() as repository:
                     repository.acquisition_outputs.save(existing)

@@ -8,7 +8,7 @@ import {
   TOKEN_EXPIRES_AT_STORAGE_KEY,
   TOKEN_STORAGE_KEY,
 } from "../shared/constants.js";
-import { apiResponse, errorResponse, installFetchMock } from "../test/utils.js";
+import { apiResponse, errorResponse, installAuthFetchMock } from "../test/utils.js";
 import { MIN_REFRESH_DELAY_MS, useAuthSession } from "./useAuthSession.js";
 import { DRAFT_KEY_PREFIX, useLocalDraft } from "./useLocalDraft.js";
 
@@ -117,7 +117,7 @@ describe("useAuthSession", () => {
   it("clears a saved token when the server rejects it", async () => {
     localStorage.setItem(TOKEN_STORAGE_KEY, "expired-token");
     const setBusy = vi.fn();
-    installFetchMock([
+    installAuthFetchMock([
       {
         match: "/auth/me",
         response: errorResponse("Invalid token.", 401),
@@ -138,7 +138,7 @@ describe("useAuthSession", () => {
     localStorage.setItem(TOKEN_EXPIRES_AT_STORAGE_KEY, nearExpiry);
     const setBusy = vi.fn();
     const refreshTimers = captureRefreshTimers();
-    const fetchMock = installFetchMock([
+    const fetchMock = installAuthFetchMock([
       {
         match: "/auth/me",
         response: apiResponse(USER, 200, { auth_enabled: true }),
@@ -182,7 +182,7 @@ describe("useAuthSession", () => {
     localStorage.setItem(TOKEN_EXPIRES_AT_STORAGE_KEY, nearExpiry);
     const setBusy = vi.fn();
     const refreshTimers = captureRefreshTimers();
-    const fetchMock = installFetchMock([
+    const fetchMock = installAuthFetchMock([
       {
         match: "/auth/me",
         response: apiResponse(USER, 200, { auth_enabled: true }),
@@ -219,7 +219,7 @@ describe("useAuthSession", () => {
     );
     const setBusy = vi.fn();
     const setFlash = vi.fn();
-    installFetchMock([
+    installAuthFetchMock([
       {
         match: "/auth/me",
         response: apiResponse(USER, 200, { auth_enabled: true }),
@@ -245,7 +245,7 @@ describe("useAuthSession", () => {
     localStorage.setItem(TOKEN_STORAGE_KEY, "ltd_revoked-device-secret");
     const setBusy = vi.fn();
     const setFlash = vi.fn();
-    installFetchMock([
+    installAuthFetchMock([
       {
         match: "/auth/me",
         response: apiResponse(USER, 200, { auth_enabled: true }),
@@ -269,7 +269,7 @@ describe("useAuthSession", () => {
     localStorage.setItem(TOKEN_STORAGE_KEY, "stored-token");
     const setBusy = vi.fn();
     const setFlash = vi.fn();
-    installFetchMock([
+    installAuthFetchMock([
       {
         match: "/auth/me",
         response: apiResponse(USER, 200, { auth_enabled: true }),
@@ -301,7 +301,7 @@ describe("useAuthSession", () => {
     localStorage.setItem(TOKEN_STORAGE_KEY, "stored-token");
     const setBusy = vi.fn();
     const setFlash = vi.fn();
-    const fetchMock = installFetchMock([
+    const fetchMock = installAuthFetchMock([
       {
         match: "/auth/me",
         response: apiResponse(USER, 200, { auth_enabled: true }),
@@ -337,7 +337,7 @@ describe("useAuthSession", () => {
     localStorage.setItem(TOKEN_EXPIRES_AT_STORAGE_KEY, expiresAt);
     const setBusy = vi.fn();
     const setFlash = vi.fn();
-    const fetchMock = installFetchMock([
+    const fetchMock = installAuthFetchMock([
       {
         match: "/auth/me",
         response: apiResponse(USER, 200, { auth_enabled: true }),
@@ -382,7 +382,7 @@ describe("useAuthSession", () => {
       },
     });
     const setBusy = vi.fn();
-    installFetchMock([
+    installAuthFetchMock([
       {
         match: "/auth/me",
         response: apiResponse(USER, 200, { auth_enabled: true }),
@@ -398,7 +398,7 @@ describe("useAuthSession", () => {
 
   it("loads a surfaced first-admin token into setup mode", async () => {
     const setBusy = vi.fn();
-    installFetchMock([
+    installAuthFetchMock([
       {
         match: "/auth/bootstrap-status",
         response: apiResponse({
@@ -471,7 +471,7 @@ describe("useAuthSession local drafts across users", () => {
   }
 
   function signIn(user) {
-    installFetchMock([
+    installAuthFetchMock([
       {
         match: "/auth/me",
         response: [
@@ -526,7 +526,7 @@ describe("useAuthSession local drafts across users", () => {
       `${DRAFT_KEY_PREFIX}${DRAFT_KEY}`,
       JSON.stringify({ savedAt: 1, value: "Unattributed text" })
     );
-    installFetchMock([
+    installAuthFetchMock([
       { match: "/auth/me", response: apiResponse(NEXT_USER, 200, { auth_enabled: true }) },
     ]);
 

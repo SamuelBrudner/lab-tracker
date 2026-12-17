@@ -32,10 +32,11 @@ from __future__ import annotations
 import copy
 import difflib
 import json
+import shlex
 import shutil
 from collections.abc import Mapping
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Any
 
 from lab_tracker_client import gitinfo
@@ -117,8 +118,17 @@ def is_managed_hook(entry: Any, managed: ManagedHook | None = None) -> bool:
     command = entry.get("command")
     if not isinstance(command, str):
         return False
-    tokens = command.split()
-    if len(tokens) < 3 or Path(tokens[0].strip("'\"")).stem.lower() != "lt":
+    # Settings can travel between platforms. Keep Windows backslashes intact
+    # while grouping a quoted executable path into a single argument.
+    try:
+        tokens = shlex.split(command, posix=False)
+    except ValueError:
+        return False
+    # Only the standalone commands shipped by setup grant capture consent.
+    # A custom script, extra arguments or a chained command belong to the user.
+    if len(tokens) < 3 or tokens[3:] not in ([], ["--fail-silent"]):
+        return False
+    if PureWindowsPath(tokens[0].strip("'\"")).name.lower() not in {"lt", "lt.exe"}:
         return False
     identities = [managed.identity] if managed else [hook.identity for hook in MANAGED_HOOKS]
     return (tokens[1], tokens[2]) in identities
@@ -149,7 +159,9 @@ def load_settings(path: Path) -> tuple[str, JsonObject]:
     return text, parsed
 
 
-def with_managed_hooks(settings: Mapping[str, Any]) -> JsonObject:
+def with_managed_hooks(
+    settings: Mapping[str, Any], *, selected: tuple[ManagedHook, ...] = MANAGED_HOOKS
+) -> JsonObject:
     """A copy of ``settings`` with exactly one canonical entry per managed hook.
 
     A canonical group already present stays where it is; stale variants of a
@@ -162,7 +174,7 @@ def with_managed_hooks(settings: Mapping[str, Any]) -> JsonObject:
     hooks = updated.get("hooks")
     if not isinstance(hooks, dict):
         hooks = updated["hooks"] = {}
-    for managed in MANAGED_HOOKS:
+    for managed in selected:
         groups, kept_canonical = _without_managed(hooks.get(managed.event) or [], managed)
         if not kept_canonical:
             groups.append(managed.group())
@@ -276,7 +288,7 @@ def install_agent_hooks(
         "scope": scope,
         "dry_run": dry_run,
         "hooks": [managed.describe() for managed in MANAGED_HOOKS],
-        "diff": _diff(path, existing_text, proposed_text) if changes else "",
+        "diff": _diff(path, settings, proposed) if changes else "",
     }
     warnings = [] if uninstall else _install_warnings(root, shared=shared)
     other = _other_scope_note(root, scope, uninstall=uninstall)
@@ -331,10 +343,12 @@ def carry_forward_agent_hooks(canonical_text: str, existing_path: Path) -> str:
         _text, existing = load_settings(existing_path)
     except (LTValidationError, OSError, UnicodeDecodeError):
         return canonical_text
-    if not any(managed_hooks_present(existing).values()):
+    present = managed_hooks_present(existing)
+    selected = tuple(hook for hook in MANAGED_HOOKS if present[hook.event])
+    if not selected:
         return canonical_text
     canonical = json.loads(canonical_text)
-    return render_settings(with_managed_hooks(canonical))
+    return render_settings(with_managed_hooks(canonical, selected=selected))
 
 
 def _install_warnings(root: Path, *, shared: bool) -> list[str]:
@@ -392,11 +406,30 @@ def _other_scope_note(root: Path, scope: str, *, uninstall: bool) -> str:
     )
 
 
-def _diff(path: Path, existing: str, proposed: str) -> str:
+def _managed_preview(settings: JsonObject) -> list[str]:
+    """Show the managed changes without printing the user's settings or arguments."""
+
+    hooks = settings.get("hooks") or {}
+    preview: JsonObject = {}
+    for managed in MANAGED_HOOKS:
+        canonical = managed.group()
+        commands = [
+            canonical if group == canonical else f"custom lt {' '.join(managed.identity)}"
+            for group in hooks.get(managed.event) or []
+            if isinstance(group, Mapping) and isinstance(group.get("hooks"), list)
+            for entry in group["hooks"]
+            if is_managed_hook(entry, managed)
+        ]
+        if commands:
+            preview[managed.event] = commands
+    return render_settings(preview).splitlines()
+
+
+def _diff(path: Path, existing: JsonObject, proposed: JsonObject) -> str:
     return "\n".join(
         difflib.unified_diff(
-            existing.splitlines(),
-            proposed.splitlines(),
+            _managed_preview(existing),
+            _managed_preview(proposed),
             fromfile=f"{path} (current)",
             tofile=f"{path} (proposed)",
             lineterm="",

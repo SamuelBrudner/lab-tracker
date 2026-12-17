@@ -9,6 +9,7 @@ import re
 import sys
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -206,11 +207,26 @@ class DeploymentProbes:
         return payload
 
 
+def _checkpoint_order(manifest: Path) -> tuple[int, int]:
+    # Rank the data, not the time someone last copied or edited its checksum
+    # list. Keep incomplete candidates in the running so verification can fail.
+    modified = []
+    for name in BACKUP_FILES:
+        try:
+            modified.append((manifest.parent / name).lstat().st_mtime_ns)
+        except FileNotFoundError:
+            continue
+    published = manifest.stat().st_mtime_ns
+    return max(modified, default=published), published
+
+
 def check_backup(
     deployment: Deployment, now: datetime, deadline: ProcessDeadline
 ) -> dict[str, Any]:
     """A corrupt newest checkpoint cannot silently fall back to an older backup."""
     root = deployment.backup_root
+    if root.name.endswith(".partial"):
+        raise ProbeError("A partial backup cannot be verified.")
     if not root.is_dir():
         raise ProbeError("Backup directory is missing.")
     candidates = []
@@ -227,7 +243,7 @@ def check_backup(
                 candidates.append(manifest)
     if not candidates:
         raise ProbeError("No complete backup manifest was found.")
-    manifest = max(candidates, key=lambda path: path.stat().st_mtime)
+    manifest = max(candidates, key=_checkpoint_order)
     if manifest.stat().st_size > 65536:
         raise ProbeError("Backup manifest exceeds 64 KiB.")
     if manifest.name == "manifest.json":
@@ -236,8 +252,9 @@ def check_backup(
         hashes = {}
         for line in manifest.read_text().splitlines():
             parts = line.split()
-            if len(parts) == 2:
-                hashes[parts[1].removeprefix("*")] = parts[0]
+            if len(parts) != 2 or parts[1].removeprefix("*") in hashes:
+                raise ProbeError("Backup manifest has incomplete or repeated entries.")
+            hashes[parts[1].removeprefix("*")] = parts[0]
     if not isinstance(hashes, dict) or set(hashes) != set(BACKUP_FILES):
         raise ProbeError("Backup manifest must bind both database and file-volume artifacts.")
     modified = []

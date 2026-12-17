@@ -2,66 +2,72 @@ import * as React from "react";
 
 import { apiListRequest, buildApiPath } from "../shared/api.js";
 
-const { useCallback, useEffect, useRef, useState } = React;
+import { useProjectRequest } from "./useProjectRequest.js";
+
+const { useCallback, useEffect, useState } = React;
 
 const NOTE_PAGE_SIZE = 5;
 
-function useProjectNoteData({ token, selectedProjectId, setFlash, enabled = true }) {
+function useProjectNoteData({
+  token,
+  selectedProjectId,
+  setFlash,
+  enabled = true,
+  limit = NOTE_PAGE_SIZE,
+  captureSource,
+}) {
   const [notes, setNotes] = useState([]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
-  const requestRef = useRef(0);
+  const startRequest = useProjectRequest(selectedProjectId, token, enabled);
 
   const refreshRecentNotes = useCallback(
     async (projectId = selectedProjectId) => {
-      if (!projectId) {
-        setNotes([]);
-        setError("");
+      const isCurrent = startRequest(projectId);
+      if (!isCurrent) {
         return [];
       }
-
-      const requestId = requestRef.current + 1;
-      requestRef.current = requestId;
       setLoading(true);
       setError("");
       try {
         const { data } = await apiListRequest(
           buildApiPath("/notes", {
-            limit: NOTE_PAGE_SIZE,
+            limit,
             offset: 0,
             project_id: projectId,
+            recent_first: true,
+            capture_source: captureSource,
           }),
           { token }
         );
-        if (requestRef.current !== requestId) {
+        if (!isCurrent()) {
           return data;
         }
         const items = Array.isArray(data) ? data : [];
         setNotes(items);
         return items;
       } catch (err) {
-        if (requestRef.current === requestId) {
+        if (isCurrent()) {
           const nextError = err.message || "Unable to load recent notes.";
           setNotes([]);
           setError(nextError);
-          setFlash("", nextError);
+          setFlash?.("", nextError);
         }
         return [];
       } finally {
-        if (requestRef.current === requestId) {
+        if (isCurrent()) {
           setLoading(false);
         }
       }
     },
-    [selectedProjectId, setFlash, token]
+    [captureSource, limit, selectedProjectId, setFlash, startRequest, token]
   );
 
   useEffect(() => {
+    setNotes([]);
     if (!enabled || !selectedProjectId) {
-      requestRef.current += 1;
       setLoading(false);
       setError("");
-      setNotes([]);
       return;
     }
 
@@ -73,6 +79,7 @@ function useProjectNoteData({ token, selectedProjectId, setFlash, enabled = true
     loading,
     notes,
     refreshRecentNotes,
+    setNotes,
   };
 }
 

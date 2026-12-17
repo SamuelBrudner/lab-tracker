@@ -1,228 +1,135 @@
-"""Per-domain delegation mixins for LabTrackerAPI.
-
-Split out of api.py to keep the facade file cohesive and give each domain
-its own edit locality. These are mixins: LabTrackerAPI inherits them, so
-``self`` exposes the composed services and the usage-telemetry helpers
-(``_with_usage_event``, ``record_usage_event``) defined on the facade.
-"""
+"""Analyses on the public LabTrackerAPI."""
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
-from typing import TYPE_CHECKING, Any, TypeVar
-from uuid import UUID
-
-from lab_tracker.api_parts._base import _first_uuid
-from lab_tracker.auth import AuthContext
-from lab_tracker.models import (
-    Analysis,
-    Claim,
-    UsageEventResourceType,
-    UsageEventVerb,
-    Visualization,
-)
-from lab_tracker.schemas import ClaimRead
-
-if TYPE_CHECKING:
-    from lab_tracker.services import AnalysisService, ClaimService, VisualizationService
-
-UsageResultT = TypeVar("UsageResultT")
+from lab_tracker.api_parts._base import expose, tracked
+from lab_tracker.models import UsageEventResourceType, UsageEventVerb
+from lab_tracker.services import AnalysisService, ClaimService, VisualizationService
 
 
 class AnalysesApiMixin:
-    if TYPE_CHECKING:
-        analyses: AnalysisService
-        claims: ClaimService
-        visualizations: VisualizationService
+    create_analysis = tracked(
+        lambda api: api.analyses,
+        AnalysisService.create_analysis,
+        verb=UsageEventVerb.CREATE,
+        resource_type=UsageEventResourceType.ANALYSIS,
+        resource_id_attr="analysis_id",
+    )
 
-        def _with_usage_event(
-            self,
-            action: Callable[[], UsageResultT],
-            *,
-            verb: UsageEventVerb,
-            resource_type: UsageEventResourceType,
-            actor: AuthContext | None = None,
-            resource_id: UUID | None = None,
-            project_id: UUID | None = None,
-            resource_id_attr: str | None = None,
-            project_id_attr: str | None = "project_id",
-        ) -> UsageResultT: ...
+    get_analysis = expose(lambda api: api.analyses, AnalysisService.get_analysis)
 
-    def create_analysis(self, *args: Any, **kwargs: Any) -> Any:
-        return self._with_usage_event(
-            lambda: self.analyses.create_analysis(*args, **kwargs),
-            verb=UsageEventVerb.CREATE,
-            resource_type=UsageEventResourceType.ANALYSIS,
-            actor=kwargs.get("actor"),
-            resource_id_attr="analysis_id",
-        )
+    get_analysis_for_read = expose(lambda api: api.analyses, AnalysisService.get_analysis_for_read)
 
-    def get_analysis(self, analysis_id: UUID) -> Analysis:
-        return self.analyses.get_analysis(analysis_id)
+    list_analyses = expose(lambda api: api.analyses, AnalysisService.list_analyses)
 
-    def get_analysis_for_read(
-        self,
-        analysis_id: UUID,
-        *,
-        actor: AuthContext | None = None,
-    ) -> Analysis:
-        return self.analyses.get_analysis_for_read(analysis_id, actor=actor)
+    update_analysis = tracked(
+        lambda api: api.analyses,
+        AnalysisService.update_analysis,
+        verb=UsageEventVerb.UPDATE,
+        resource_type=UsageEventResourceType.ANALYSIS,
+        resource_id_arg="analysis_id",
+    )
 
-    def list_analyses(self, *args: Any, **kwargs: Any) -> Any:
-        return self.analyses.list_analyses(*args, **kwargs)
+    delete_analysis = tracked(
+        lambda api: api.analyses,
+        AnalysisService.delete_analysis,
+        verb=UsageEventVerb.DELETE,
+        resource_type=UsageEventResourceType.ANALYSIS,
+        resource_id_arg="analysis_id",
+    )
 
-    def update_analysis(self, *args: Any, **kwargs: Any) -> Any:
-        return self._with_usage_event(
-            lambda: self.analyses.update_analysis(*args, **kwargs),
-            verb=UsageEventVerb.UPDATE,
-            resource_type=UsageEventResourceType.ANALYSIS,
-            actor=kwargs.get("actor"),
-            resource_id=_first_uuid(args),
-            resource_id_attr="analysis_id",
-        )
+    commit_analysis = tracked(
+        lambda api: api.analyses,
+        AnalysisService.commit_analysis,
+        verb=UsageEventVerb.COMMIT,
+        resource_type=UsageEventResourceType.ANALYSIS,
+        resource_id_arg="analysis_id",
+    )
 
-    def delete_analysis(
-        self,
-        analysis_id: UUID,
-        *,
-        actor: AuthContext | None = None,
-    ) -> Analysis:
-        return self._with_usage_event(
-            lambda: self.analyses.delete_analysis(analysis_id, actor=actor),
-            verb=UsageEventVerb.DELETE,
-            resource_type=UsageEventResourceType.ANALYSIS,
-            actor=actor,
-            resource_id=analysis_id,
-            resource_id_attr="analysis_id",
-        )
+    create_claim = tracked(
+        lambda api: api.claims,
+        ClaimService.create_claim,
+        verb=UsageEventVerb.CREATE,
+        resource_type=UsageEventResourceType.CLAIM,
+        resource_id_attr="claim_id",
+    )
 
-    def commit_analysis(self, *args: Any, **kwargs: Any) -> Any:
-        return self._with_usage_event(
-            lambda: self.analyses.commit_analysis(*args, **kwargs),
-            verb=UsageEventVerb.COMMIT,
-            resource_type=UsageEventResourceType.ANALYSIS,
-            actor=kwargs.get("actor"),
-            resource_id=_first_uuid(args),
-            resource_id_attr="analysis_id",
-        )
+    get_claim = expose(lambda api: api.claims, ClaimService.get_claim)
 
-    def create_claim(self, *args: Any, **kwargs: Any) -> Any:
-        return self._with_usage_event(
-            lambda: self.claims.create_claim(*args, **kwargs),
-            verb=UsageEventVerb.CREATE,
-            resource_type=UsageEventResourceType.CLAIM,
-            actor=kwargs.get("actor"),
-            resource_id_attr="claim_id",
-        )
+    get_claim_for_read = expose(lambda api: api.claims, ClaimService.get_claim_for_read)
 
-    def get_claim(self, claim_id: UUID) -> Claim:
-        return self.claims.get_claim(claim_id)
+    list_claims = expose(lambda api: api.claims, ClaimService.list_claims)
 
-    def get_claim_for_read(
-        self,
-        claim_id: UUID,
-        *,
-        actor: AuthContext | None = None,
-    ) -> Claim:
-        return self.claims.get_claim_for_read(claim_id, actor=actor)
+    interpret_claims = expose(lambda api: api.claims, ClaimService.interpret_claims)
 
-    def list_claims(self, *args: Any, **kwargs: Any) -> Any:
-        return self.claims.list_claims(*args, **kwargs)
+    update_claim = tracked(
+        lambda api: api.claims,
+        ClaimService.update_claim,
+        verb=UsageEventVerb.UPDATE,
+        resource_type=UsageEventResourceType.CLAIM,
+        resource_id_arg="claim_id",
+    )
 
-    def interpret_claims(self, claims: Sequence[Claim]) -> list[ClaimRead]:
-        return self.claims.interpret_claims(claims)
+    delete_claim = tracked(
+        lambda api: api.claims,
+        ClaimService.delete_claim,
+        verb=UsageEventVerb.DELETE,
+        resource_type=UsageEventResourceType.CLAIM,
+        resource_id_arg="claim_id",
+    )
 
-    def update_claim(self, *args: Any, **kwargs: Any) -> Any:
-        return self._with_usage_event(
-            lambda: self.claims.update_claim(*args, **kwargs),
-            verb=UsageEventVerb.UPDATE,
-            resource_type=UsageEventResourceType.CLAIM,
-            actor=kwargs.get("actor"),
-            resource_id=_first_uuid(args),
-            resource_id_attr="claim_id",
-        )
+    create_claim_edge = tracked(
+        lambda api: api.claims,
+        ClaimService.create_claim_edge,
+        verb=UsageEventVerb.CREATE,
+        resource_type=UsageEventResourceType.CLAIM_EDGE,
+        resource_id_attr="edge_id",
+        project_id_attr=None,
+    )
 
-    def delete_claim(self, *args: Any, **kwargs: Any) -> Any:
-        return self._with_usage_event(
-            lambda: self.claims.delete_claim(*args, **kwargs),
-            verb=UsageEventVerb.DELETE,
-            resource_type=UsageEventResourceType.CLAIM,
-            actor=kwargs.get("actor"),
-            resource_id=_first_uuid(args),
-            resource_id_attr="claim_id",
-        )
+    delete_claim_edge = tracked(
+        lambda api: api.claims,
+        ClaimService.delete_claim_edge,
+        verb=UsageEventVerb.DELETE,
+        resource_type=UsageEventResourceType.CLAIM_EDGE,
+        resource_id_arg="edge_id",
+        project_id_attr=None,
+    )
 
-    def create_claim_edge(self, *args: Any, **kwargs: Any) -> Any:
-        return self._with_usage_event(
-            lambda: self.claims.create_claim_edge(*args, **kwargs),
-            verb=UsageEventVerb.CREATE,
-            resource_type=UsageEventResourceType.CLAIM_EDGE,
-            actor=kwargs.get("actor"),
-            resource_id_attr="edge_id",
-            project_id_attr=None,
-        )
+    list_claim_edges = expose(lambda api: api.claims, ClaimService.list_claim_edges)
 
-    def delete_claim_edge(self, *args: Any, **kwargs: Any) -> Any:
-        return self._with_usage_event(
-            lambda: self.claims.delete_claim_edge(*args, **kwargs),
-            verb=UsageEventVerb.DELETE,
-            resource_type=UsageEventResourceType.CLAIM_EDGE,
-            actor=kwargs.get("actor"),
-            resource_id=_first_uuid(args[1:]) if len(args) > 1 else None,
-            resource_id_attr="edge_id",
-            project_id_attr=None,
-        )
+    create_visualization = tracked(
+        lambda api: api.visualizations,
+        VisualizationService.create_visualization,
+        verb=UsageEventVerb.CREATE,
+        resource_type=UsageEventResourceType.VISUALIZATION,
+        resource_id_attr="viz_id",
+    )
 
-    def list_claim_edges(self, *args: Any, **kwargs: Any) -> Any:
-        return self.claims.list_claim_edges(*args, **kwargs)
+    get_visualization = expose(
+        lambda api: api.visualizations, VisualizationService.get_visualization
+    )
 
-    def create_visualization(self, *args: Any, **kwargs: Any) -> Any:
-        return self._with_usage_event(
-            lambda: self.visualizations.create_visualization(*args, **kwargs),
-            verb=UsageEventVerb.CREATE,
-            resource_type=UsageEventResourceType.VISUALIZATION,
-            actor=kwargs.get("actor"),
-            resource_id_attr="viz_id",
-        )
+    get_visualization_for_read = expose(
+        lambda api: api.visualizations, VisualizationService.get_visualization_for_read
+    )
 
-    def get_visualization(self, viz_id: UUID) -> Visualization:
-        return self.visualizations.get_visualization(viz_id)
+    list_visualizations = expose(
+        lambda api: api.visualizations, VisualizationService.list_visualizations
+    )
 
-    def get_visualization_for_read(
-        self,
-        viz_id: UUID,
-        *,
-        actor: AuthContext | None = None,
-    ) -> tuple[Visualization, UUID]:
-        return self.visualizations.get_visualization_for_read(
-            viz_id,
-            actor=actor,
-        )
+    update_visualization = tracked(
+        lambda api: api.visualizations,
+        VisualizationService.update_visualization,
+        verb=UsageEventVerb.UPDATE,
+        resource_type=UsageEventResourceType.VISUALIZATION,
+        resource_id_arg="viz_id",
+    )
 
-    def list_visualizations(self, *args: Any, **kwargs: Any) -> Any:
-        return self.visualizations.list_visualizations(*args, **kwargs)
-
-    def update_visualization(self, *args: Any, **kwargs: Any) -> Any:
-        return self._with_usage_event(
-            lambda: self.visualizations.update_visualization(*args, **kwargs),
-            verb=UsageEventVerb.UPDATE,
-            resource_type=UsageEventResourceType.VISUALIZATION,
-            actor=kwargs.get("actor"),
-            resource_id=_first_uuid(args),
-            resource_id_attr="viz_id",
-        )
-
-    def delete_visualization(
-        self,
-        viz_id: UUID,
-        *,
-        actor: AuthContext | None = None,
-    ) -> Visualization:
-        return self._with_usage_event(
-            lambda: self.visualizations.delete_visualization(viz_id, actor=actor),
-            verb=UsageEventVerb.DELETE,
-            resource_type=UsageEventResourceType.VISUALIZATION,
-            actor=actor,
-            resource_id=viz_id,
-            resource_id_attr="viz_id",
-        )
+    delete_visualization = tracked(
+        lambda api: api.visualizations,
+        VisualizationService.delete_visualization,
+        verb=UsageEventVerb.DELETE,
+        resource_type=UsageEventResourceType.VISUALIZATION,
+        resource_id_arg="viz_id",
+    )

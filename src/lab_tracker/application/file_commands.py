@@ -318,6 +318,7 @@ class DatasetFileCommands:
                 checksum=metadata.sha256,
             )
             self.session.add(row)
+            dataset_row.updated_at = utc_now()
             self.session.flush()
         except IntegrityError as exc:
             with suppress(Exception):
@@ -413,6 +414,7 @@ class DatasetFileCommands:
         )
         storage_id = ensure_uuid(row.storage_id)
         self.session.delete(row)
+        dataset_row.updated_at = utc_now()
         self.session.flush()
         self.api.run_after_commit(
             partial(

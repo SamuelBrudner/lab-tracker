@@ -251,7 +251,17 @@ class DataStoreService(BaseService):
         if project_id is not None:
             # Effective stores: the project's own plus those inherited from its group.
             self.authorization.require_read(project_id, actor=actor)
-            return self.repository.data_stores.list_effective_for_project(project_id)
+            stores = self.repository.data_stores.list_effective_for_project(project_id)
+            # A local choice wins in this project alone. The group's own
+            # default remains intact for its other projects.
+            if any(store.project_id == project_id and store.is_default for store in stores):
+                return [
+                    store.model_copy(update={"is_default": False})
+                    if store.group_id is not None and store.is_default
+                    else store
+                    for store in stores
+                ]
+            return stores
         if group_id is not None:
             # Same inheritance rule as reading one group store; a group the
             # actor cannot see answers exactly like a missing one.

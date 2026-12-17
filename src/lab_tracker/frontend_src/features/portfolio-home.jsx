@@ -1,6 +1,6 @@
 import * as React from "react";
 
-import { apiListRequest, buildApiPath } from "../shared/api.js";
+import { fetchAllPages } from "../shared/api.js";
 import { formatDate } from "../shared/formatters.js";
 
 const { useCallback, useEffect, useMemo, useState } = React;
@@ -54,11 +54,7 @@ function PortfolioHome({ authEnabled, enabled, token, onOpenProject }) {
     setLoading(true);
     setError("");
     try {
-      const { data } = await apiListRequest(
-        buildApiPath("/portfolio/summary", { limit: 100, offset: 0 }),
-        { token }
-      );
-      setGroups(data || []);
+      setGroups(await fetchAllPages("/portfolio/summary", { token, limit: 100 }));
     } catch (err) {
       setError(err.message || "Failed to load portfolio summary.");
     } finally {

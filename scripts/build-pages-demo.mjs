@@ -88,11 +88,12 @@ await Promise.all(
 const manifest = JSON.parse(
   await readFile(resolve(frontendDir, "manifest.json"), "utf-8")
 );
-manifest.start_url = "./";
-manifest.scope = "./";
+// Manifest links resolve from app/static/ even on a deep link to the demo.
+manifest.start_url = "../";
+manifest.scope = "../";
 manifest.icons = (manifest.icons || []).map((icon) => ({
   ...icon,
-  src: String(icon.src || "").replace(/^\/app\/static\//, "static/"),
+  src: String(icon.src || "").replace(/^\/app\/static\//, ""),
 }));
 delete manifest.share_target;
 await writeFile(

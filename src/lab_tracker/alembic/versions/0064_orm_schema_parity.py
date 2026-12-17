@@ -16,7 +16,7 @@ deployed database is built by these migrations, and the two had drifted:
 The remaining drift was resolved in the ORM instead: container columns that
 earlier migrations added to populated tables without a backfill stay nullable,
 and the seven indexes only migrations created are now declared on the models.
-``tests/test_schema_parity.py`` keeps the two in lockstep from here on.
+``tests/persistence/test_schema_parity.py`` keeps the two in lockstep from here on.
 
 Revision ID: 0064_orm_schema_parity
 Revises: 0063_user_session_epoch

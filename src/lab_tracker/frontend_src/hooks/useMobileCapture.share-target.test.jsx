@@ -7,7 +7,7 @@ import {
   SHARE_INBOX_UPDATED_MESSAGE,
   createMemoryShareStorage,
 } from "../shared/share-target-inbox.js";
-import { apiResponse, paged } from "../test/fixtures.js";
+import { apiResponse, paged, pendingNotesPath } from "../test/fixtures.js";
 import { installFetchMock } from "../test/utils.js";
 
 const shareMocks = vi.hoisted(() => ({
@@ -59,7 +59,7 @@ function installProjectRoutes({ createdNotes = [] } = {}) {
       response: paged([]),
     },
     {
-      match: buildApiPath("/notes", { project_id: PROJECT_ID, limit: 10 }),
+      match: pendingNotesPath(PROJECT_ID),
       response: paged([]),
     },
     {
@@ -92,7 +92,6 @@ function renderCaptureHook(overrides = {}) {
     setBusy: vi.fn(),
     setFlash: vi.fn(),
     refreshProjectCounts: vi.fn(async () => undefined),
-    refreshRecentNotes: vi.fn(async () => undefined),
     ...overrides,
   };
   return { props, ...renderHook(() => useMobileCapture(props)) };
@@ -320,7 +319,7 @@ describe("useMobileCapture share-target review", () => {
     expect(consoleError).toHaveBeenCalledWith("Shared capture upload failed:", failure);
     expect(props.setFlash).not.toHaveBeenCalledWith("", expect.stringContaining("offline"));
   });
-  it("refreshes recent notes and project counts after a successful import", async () => {
+  it("refreshes project counts after a successful import", async () => {
     const queue = {
       drain: vi.fn(async () => ({ dropped: [], stillQueued: [], uploaded: [] })),
       enqueue: vi.fn(),
@@ -333,11 +332,6 @@ describe("useMobileCapture share-target review", () => {
     });
 
     expect(props.refreshProjectCounts).toHaveBeenCalledWith(PROJECT_ID);
-    expect(props.refreshRecentNotes).toHaveBeenCalledWith(PROJECT_ID);
-    // The refresh runs after the imported files were handed to the uploader.
-    expect(props.refreshRecentNotes.mock.invocationCallOrder[0]).toBeGreaterThan(
-      queue.drain.mock.invocationCallOrder[0]
-    );
   });
 
   it("logs and flashes a refresh failure after an import instead of swallowing it", async () => {
@@ -348,7 +342,7 @@ describe("useMobileCapture share-target review", () => {
     };
     shareMocks.getUploadQueue.mockReturnValue(queue);
     const { props, result } = await renderWithParkedShares({
-      refreshRecentNotes: vi.fn(async () => Promise.reject(failure)),
+      refreshProjectCounts: vi.fn(async () => Promise.reject(failure)),
     });
 
     await act(async () => {
@@ -376,7 +370,7 @@ describe("useMobileCapture share-target review", () => {
     });
 
     expect(props.refreshProjectCounts).not.toHaveBeenCalled();
-    expect(props.refreshRecentNotes).not.toHaveBeenCalled();
+    expect(result.current.pendingNotes).toEqual([]);
   });
 
   it("re-reads the share inbox when the service worker reports a newly parked share", async () => {

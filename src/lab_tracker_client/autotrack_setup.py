@@ -50,10 +50,10 @@ def setup_autotrack_targets(
             "pass --yes to consent or --dry-run to preview."
         )
     try:
-        if not dry_run and not uninstall:
+        if not dry_run:
             # Refuse a conflicting target before writing any of them.
             for _name, install in installers:
-                install(dry_run=True)
+                install(dry_run=True, uninstall=uninstall)
         results = [install(dry_run=dry_run, uninstall=uninstall) for _name, install in installers]
     except LTValidationError as exc:
         raise SystemExit(f"error: {exc}") from None

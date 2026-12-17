@@ -19,11 +19,15 @@ non-zero on error; the pure functions are unit-tested directly.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import plistlib
 import re
+import subprocess
 import sys
+import tempfile
+from pathlib import Path
 from urllib.parse import urlsplit
 
 MAX_INTERVAL_MINUTES = 24 * 60
@@ -112,6 +116,10 @@ def _looks_like_absent_crontab(stderr: str) -> bool:
     return any(marker in lowered for marker in _CRONTAB_ABSENT_MARKERS)
 
 
+def _has_cron_tag(entry: str, tag: str) -> bool:
+    return not entry.lstrip().startswith("#") and entry.rstrip().endswith((" " + tag, "\t" + tag))
+
+
 def merge_crontab(
     existing_stdout: str,
     exit_code: int,
@@ -136,7 +144,7 @@ def merge_crontab(
             f"crontab read failed (exit {exit_code}); refusing to overwrite the crontab. "
             f"stderr: {existing_stderr.strip()}"
         )
-    kept = [entry for entry in existing.splitlines() if tag not in entry]
+    kept = [entry for entry in existing.splitlines() if not _has_cron_tag(entry, tag)]
     kept.append(line)
     return "\n".join(kept) + "\n"
 
@@ -158,6 +166,11 @@ def build_cron_line(
     line.
     """
     minutes = validate_interval(interval)
+    if minutes > 59 or 60 % minutes:
+        raise SchedulerConfigError(
+            "The cron interval must divide an hour evenly. "
+            "Choose 1, 2, 3, 4, 5, 6, 10, 12, 15, 20 or 30 minutes."
+        )
     url = validate_base_url(base_url)
     safe_trigger = validate_cron_field(trigger, name="Trigger path")
     safe_secrets_file = validate_cron_field(secrets_file, name="Secrets-file path")
@@ -381,15 +394,15 @@ def _cmd_render_plist(args: argparse.Namespace) -> int:
     return 0
 
 
-def _cmd_write_secrets(args: argparse.Namespace) -> int:
+def _persist_credentials(path: str, destination: str) -> None:
     values = {key: os.environ.get(key, "") for key in _SECRET_ENV_KEYS}
     missing = lone_admin_half(values)
-    stored = _read_existing_secrets(args.path).get(missing) if missing is not None else None
-    written = write_secrets_file(args.path, values)
+    stored = _read_existing_secrets(path).get(missing) if missing is not None else None
+    written = write_secrets_file(path, values)
     if missing is not None and isinstance(stored, str) and stored:
         sys.stderr.write(
             f"lab-tracker scheduler: {missing} is not set; keeping the stored {missing} "
-            f"from {args.path}.\n"
+            f"from {destination}.\n"
         )
     elif missing is not None:
         # write_secrets_file only accepts a lone half without a stored pair
@@ -401,9 +414,57 @@ def _cmd_write_secrets(args: argparse.Namespace) -> int:
     if not written:
         sys.stderr.write(
             f"lab-tracker scheduler: none of {', '.join(_SECRET_ENV_KEYS)} is set; "
-            f"keeping the existing credentials in {args.path}. "
+            f"keeping the existing credentials in {destination}. "
             "Export a new credential to replace them, or delete the file to clear them.\n"
         )
+
+
+def _cmd_write_secrets(args: argparse.Namespace) -> int:
+    _persist_credentials(args.path, args.path)
+    return 0
+
+
+def _cmd_install_cron(args: argparse.Namespace) -> int:
+    url = validate_base_url(args.base_url)
+    legacy = Path(args.secrets_file)
+    # Jobs already running during a host change must never read the next
+    # server's credentials, even if crontab refuses the replacement.
+    server = hashlib.sha256(url.encode()).hexdigest()
+    target = legacy.with_name(f"daily-review.cron.{server}.json")
+    line = build_cron_line(
+        interval=args.interval,
+        base_url=url,
+        trigger=args.trigger,
+        secrets_file=str(target),
+        log=args.log,
+        tag=args.tag,
+    )
+    env = {key: value for key, value in os.environ.items() if key not in _SECRET_ENV_KEYS}
+    old = subprocess.run(["crontab", "-l"], capture_output=True, text=True, env=env)
+    merged = merge_crontab(old.stdout, old.returncode, old.stderr, tag=args.tag, line=line)
+
+    # Upgrade an older job only when its saved base URL matches. The legacy
+    # file can also be in use by launchd, so leave it in place.
+    source = target
+    previous = f'LAB_TRACKER_BASE_URL="{url}" LAB_TRACKER_SECRETS_FILE="{legacy}"'
+    if not target.exists() and any(
+        _has_cron_tag(entry, args.tag) and previous in entry for entry in old.stdout.splitlines()
+    ):
+        source = legacy
+    existing = _read_existing_secrets(str(source))
+    target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=target.parent) as work:
+        staged = Path(work) / "credentials.json"
+        if existing:
+            staged.write_text(json.dumps(existing), encoding="utf-8")
+        _persist_credentials(str(staged), str(target))
+        result = subprocess.run(["crontab", "-"], input=merged, text=True, env=env)
+        if result.returncode:
+            raise SchedulerConfigError("Cron refused the update. Saved credentials are unchanged.")
+        os.replace(staged, target)
+    print(f"Installed cron entry (every {args.interval} min -> {url}/batches/run-due)")
+    print(f"  {line}")
+    print(f"  secrets: {target} (0600)")
     return 0
 
 
@@ -433,14 +494,18 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--line", required=True)
     p.set_defaults(func=_cmd_merge_crontab)
 
-    p = sub.add_parser("cron-line", help="Build a validated cron line")
-    p.add_argument("--interval", required=True)
-    p.add_argument("--base-url", required=True)
-    p.add_argument("--trigger", required=True)
-    p.add_argument("--secrets-file", required=True)
-    p.add_argument("--log", required=True)
-    p.add_argument("--tag", required=True)
-    p.set_defaults(func=_cmd_cron_line)
+    for command, description, action in (
+        ("cron-line", "Build a validated cron line", _cmd_cron_line),
+        ("install-cron", "Install the cron job and its credentials", _cmd_install_cron),
+    ):
+        p = sub.add_parser(command, help=description)
+        p.add_argument("--interval", required=True)
+        p.add_argument("--base-url", required=True)
+        p.add_argument("--trigger", required=True)
+        p.add_argument("--secrets-file", required=True)
+        p.add_argument("--log", required=True)
+        p.add_argument("--tag", required=True)
+        p.set_defaults(func=action)
 
     p = sub.add_parser("redact-url", help="Redact credentials in a URL")
     p.add_argument("url")
@@ -482,8 +547,8 @@ def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     try:
-        return args.func(args)
-    except (SchedulerConfigError, CrontabReadError) as error:
+        return int(args.func(args))
+    except (SchedulerConfigError, CrontabReadError, OSError) as error:
         sys.stderr.write(f"lab-tracker scheduler: {error}\n")
         return 2
 

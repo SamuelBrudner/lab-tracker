@@ -2,34 +2,20 @@
 # Run the MATLAB consumer smoke example end-to-end against a disposable Lab
 # Tracker server.
 #
-# The MATLAB package (matlab/+labtracker) has source-contract tests, but a real
-# capture can only be validated with a licensed MATLAB runtime, which neither
-# this workstation nor CI has. So this runner is FAIL-SOFT-AWARE:
-#
-#   * If `matlab` is not on PATH it prints a skip notice and exits 0 (green), so
-#     it is safe to wire into any pipeline without a MATLAB license.
-#   * If `matlab` IS present it boots an ephemeral auth-disabled server on a temp
-#     SQLite database, creates a project, runs matlab/examples/capture_figure_smoke.m
-#     against it, and asserts the capture actually succeeded (result.action is
-#     "imported" or "coalesced" — a skipped/failed capture must NOT pass as green,
-#     because the MATLAB client is fail-soft by design).
-#
-# NOTE: the matlab-present path requires a MATLAB license and has not been
-# executed on this workstation. See docs/lab-tracker-matlab.md for the manual,
-# token-authenticated runbook.
+# The MATLAB client is fail-soft. Check the staged note and compare the
+# downloaded PNG and the pointer returned under a smaller preview limit.
 set -eu
-
-REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-EXAMPLE="$REPO_ROOT/matlab/examples/capture_figure_smoke.m"
-PORT="${LAB_TRACKER_SMOKE_PORT:-8111}"
-BASE_URL="http://127.0.0.1:$PORT"
 
 if ! command -v matlab >/dev/null 2>&1; then
     echo "lab-tracker: matlab runtime not found on PATH — skipping the MATLAB smoke (this is not a failure)."
     echo "  Run this on a machine with a MATLAB license, or follow the manual runbook in docs/lab-tracker-matlab.md."
+    echo "LAB_TRACKER_SMOKE_ACTION=skipped"
     exit 0
 fi
 
+REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+EXAMPLE="$REPO_ROOT/matlab/examples/capture_figure_smoke.m"
+PORT="${LAB_TRACKER_SMOKE_PORT:-0}"
 PYTHON="${LAB_TRACKER_PYTHON:-$(command -v python3 || command -v python)}"
 WORKDIR="$(mktemp -d)"
 SERVER_PID=""
@@ -39,6 +25,12 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM
 
+export LAB_TRACKER_SMOKE_DIR="$WORKDIR"
+export LAB_TRACKER_CONFIG_DIR="$WORKDIR/config"
+export LAB_TRACKER_SESSION_CONTEXT="$WORKDIR/session.json"
+export LAB_TRACKER_CAPTURE_OUTBOX=0
+unset LAB_TRACKER_SESSION_ID
+export NO_PROXY=127.0.0.1 no_proxy=127.0.0.1
 export LAB_TRACKER_ENVIRONMENT="local"
 export LAB_TRACKER_AUTH_ENABLED="false"
 export LAB_TRACKER_DATABASE_URL="sqlite+pysqlite:///$WORKDIR/smoke.db"
@@ -51,17 +43,19 @@ cd "$REPO_ROOT"
 "$PYTHON" -m uvicorn lab_tracker.asgi:app --host 127.0.0.1 --port "$PORT" >"$WORKDIR/server.log" 2>&1 &
 SERVER_PID=$!
 
-# Wait for the server to accept requests.
+# Only contact the address announced by this process after a successful bind.
 i=0
-until curl -fsS "$BASE_URL/health" >/dev/null 2>&1; do
+until grep -q 'Uvicorn running on http://127.0.0.1:' "$WORKDIR/server.log"; do
     i=$((i + 1))
-    if [ "$i" -gt 60 ]; then
+    if [ "$i" -gt 60 ] || ! kill -0 "$SERVER_PID" 2>/dev/null; then
         echo "lab-tracker: server did not become ready; log:" >&2
         cat "$WORKDIR/server.log" >&2
         exit 1
     fi
     sleep 0.5
 done
+BASE_URL="$(grep -Eo 'http://127[.]0[.]0[.]1:[0-9]+' "$WORKDIR/server.log" | head -n 1)"
+curl -fsS "$BASE_URL/health" >/dev/null
 
 # Create a project to capture into (auth is disabled for this ephemeral server).
 PROJECT_ID="$(curl -fsS -X POST "$BASE_URL/projects" \
@@ -76,9 +70,10 @@ export LAB_TRACKER_ACCESS_TOKEN="smoke-noauth"  # ignored by the auth-disabled s
 # Run the example and assert the capture succeeded. The MATLAB client is
 # fail-soft (a misconfigured capture returns action="skipped"/"failed" rather
 # than erroring), so we must inspect result.action explicitly.
-matlab -batch "
+export LAB_TRACKER_SMOKE_EXAMPLE="$EXAMPLE"
+cat > "$WORKDIR/check_capture.m" <<'MATLAB'
 try
-    run('$EXAMPLE');
+    run(getenv('LAB_TRACKER_SMOKE_EXAMPLE'));
 catch err
     fprintf(2, 'MATLAB error: %s\n', err.message); exit(1);
 end
@@ -88,11 +83,48 @@ fprintf('LAB_TRACKER_SMOKE_ACTION=%s\n', action);
 if ~(strcmp(action, 'imported') || strcmp(action, 'coalesced'));
     fprintf(2, 'MATLAB smoke did not import a figure (action=%s)\n', action); exit(2);
 end
-" | tee "$WORKDIR/matlab.out"
+fid = fopen(fullfile(getenv('LAB_TRACKER_SMOKE_DIR'), 'note-id'), 'w');
+fprintf(fid, '%s', result.note.note_id);
+fclose(fid);
+limitedPath = fullfile(getenv('LAB_TRACKER_SMOKE_DIR'), 'limited.png');
+limited = labtracker.savefig(fig, limitedPath, 'PreviewMaxBytes', 4096);
+assert(strcmp(limited.action, 'imported'), 'Limited upload did not create a separate note');
+fid = fopen(fullfile(getenv('LAB_TRACKER_SMOKE_DIR'), 'limited-note-id'), 'w');
+fprintf(fid, '%s', limited.note.note_id);
+fclose(fid);
+MATLAB
+matlab -batch "run(fullfile(getenv('LAB_TRACKER_SMOKE_DIR'), 'check_capture.m'))"
 
-if grep -qE 'LAB_TRACKER_SMOKE_ACTION=(imported|coalesced)' "$WORKDIR/matlab.out"; then
-    echo "lab-tracker: MATLAB smoke succeeded."
-else
-    echo "lab-tracker: MATLAB smoke FAILED (no imported/coalesced action)." >&2
-    exit 1
-fi
+"$PYTHON" - <<'PYTHON'
+import hashlib
+import os
+from pathlib import Path
+from uuid import UUID
+
+import httpx
+
+workdir = Path(os.environ["LAB_TRACKER_SMOKE_DIR"])
+note_id = UUID((workdir / "note-id").read_text().strip())
+limited_id = UUID((workdir / "limited-note-id").read_text().strip())
+image = (workdir / "lab-tracker-matlab-smoke.png").read_bytes()
+limited = (workdir / "limited.png").resolve()
+original = limited.read_bytes()
+with httpx.Client(base_url=os.environ["LAB_TRACKER_BASE_URL"], trust_env=False) as client:
+    note = client.get(f"/notes/{note_id}").raise_for_status().json()["data"]
+    saved = client.get(f"/notes/{note_id}/raw").raise_for_status().content
+    pointer = client.get(f"/notes/{limited_id}/raw").raise_for_status().content
+if note["project_id"] != os.environ["LAB_TRACKER_PROJECT_ID"] or note["status"] != "staged":
+    raise SystemExit("MATLAB smoke failed: note has the wrong project or status")
+if not image.startswith(b"\x89PNG\r\n\x1a\n") or saved != image:
+    raise SystemExit("MATLAB smoke failed: downloaded bytes differ from the saved PNG")
+if note["metadata"]["evidence_content_hash"] != hashlib.sha256(image).hexdigest():
+    raise SystemExit("MATLAB smoke failed: evidence hash differs from the saved PNG")
+if limited_id == note_id or not len(pointer) <= 4096 < len(original):
+    raise SystemExit("MATLAB smoke failed: custom preview limit did not produce a short pointer")
+for value in (limited.as_uri(), str(len(original)), hashlib.sha256(original).hexdigest()):
+    if value.encode() not in pointer:
+        raise SystemExit(f"MATLAB smoke failed: pointer is missing {value}")
+print("lab-tracker: MATLAB smoke verified the staged project note, PNG bytes and SHA-256.")
+print(f"LAB_TRACKER_SMOKE_VERIFIED_NOTE_ID={note_id}")
+print(f"LAB_TRACKER_SMOKE_VERIFIED_POINTER_ID={limited_id}")
+PYTHON

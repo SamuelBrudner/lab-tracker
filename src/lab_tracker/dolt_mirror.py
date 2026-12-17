@@ -34,6 +34,7 @@ EXCLUDED_TABLES = frozenset(
         "usage_events",
         "usage_event_rollups",
         "review_email_outbox",
+        "create_receipts",
     }
 )
 EXCLUDED_COLUMNS: dict[str, frozenset[str]] = {
@@ -145,11 +146,11 @@ def export_to_dolt(
     if not (mirror_path / ".dolt").exists():
         runner.run("init")
 
+    existing_tables = _dolt_tables(runner)
     export_dir = mirror_path / DEFAULT_EXPORT_DIR
     if export_dir.exists():
         shutil.rmtree(export_dir)
     exports = export_tables(export_dir)
-    existing_tables = _dolt_tables(runner)
     export_table_names = {table_export.name for table_export in exports}
 
     for stale_table in sorted(existing_tables - export_table_names):
@@ -168,7 +169,7 @@ def export_to_dolt(
         )
 
     runner.run("add", ".")
-    status = runner.run("status", "--porcelain", check=False)
+    status = runner.run("status", "--porcelain")
     if not status.stdout.strip():
         return ExportResult(mirror_path=mirror_path, exports=exports, commit_created=False)
     runner.run("commit", "-m", message)
@@ -182,7 +183,16 @@ def _write_csv(table: Table, rows: Any, csv_path: Path) -> int:
         writer = csv.DictWriter(handle, fieldnames=fieldnames)
         writer.writeheader()
         for row in rows:
-            writer.writerow({field: _serialize(row[field]) for field in fieldnames})
+            fields = {}
+            for field in fieldnames:
+                value = row[field]
+                if value == NULL_SENTINEL:
+                    raise DoltMirrorError(
+                        f"Cannot export {table.name}.{field}. A value matches the reserved "
+                        f"CSV null marker {NULL_SENTINEL!r}."
+                    )
+                fields[field] = _serialize(value)
+            writer.writerow(fields)
             count += 1
     return count
 
@@ -198,9 +208,7 @@ def _serialize(value: Any) -> str:
 
 
 def _dolt_tables(runner: DoltRunner) -> set[str]:
-    result = runner.run("table", "ls", check=False)
-    if result.returncode != 0:
-        return set()
+    result = runner.run("table", "ls")
     return {
         line.strip()
         for line in result.stdout.splitlines()

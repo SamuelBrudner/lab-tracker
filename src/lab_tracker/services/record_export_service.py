@@ -2,8 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable
-from dataclasses import replace
+from collections.abc import Callable, Iterable
 from typing import Protocol
 from uuid import UUID, uuid4
 
@@ -12,9 +11,12 @@ from lab_tracker.errors import NotFoundError, OpaqueTargetNotFoundError, Validat
 from lab_tracker.models import (
     Analysis,
     Claim,
+    ClaimEdge,
     Dataset,
+    DatasetStatus,
     EntityRef,
     EntityType,
+    EntityVersion,
     ExplorationNode,
     Goal,
     Note,
@@ -24,6 +26,7 @@ from lab_tracker.models import (
     RecordExport,
     RecordExportEvent,
     RecordExportRecords,
+    Session,
     Visualization,
     utc_now,
 )
@@ -34,9 +37,14 @@ from lab_tracker.provenance import (
     build_record_export_provenance_document,
 )
 from lab_tracker.provenance_supervision import build_with_people_supervision
-from lab_tracker.services.base import BaseService, ServiceContext
+from lab_tracker.services.base import BaseService, EntityT, ServiceContext
 from lab_tracker.services.project_authorization import ProjectAuthorizationPolicy
-from lab_tracker.services.shared import actor_user_fk, actor_user_id
+from lab_tracker.services.record_attribution import record_watermarks
+from lab_tracker.services.shared import (
+    actor_user_fk,
+    actor_user_id,
+    build_commit_manifest,
+)
 
 ADMIN_ROLES = {Role.ADMIN}
 
@@ -91,17 +99,23 @@ class RecordExportService(BaseService):
         repository = self.repository
         if not repository.user_exists(user_id):
             raise NotFoundError("User does not exist.")
+        # Work written while the export is being built may be absent from it.
+        generated_at = utc_now()
         records = self._collect_records(user_id=user_id, project_ids=project_ids)
-        exported_project_ids = self._project_ids_for_records(records, fallback=project_ids)
+        if project_ids is None:
+            project_ids = set(record_watermarks(records, repository))
+        exported_project_ids = sorted(project_ids, key=str)
+        note_projects = {note.project_id for note in records.notes}
+        links = self._accepted_provenance_links(project_ids=note_projects) if note_projects else []
         provenance = build_with_people_supervision(
             repository,
             lambda supervision_edges: build_record_export_provenance_document(
                 base_url,
                 records,
+                provenance_links=links,
                 supervision_edges=supervision_edges,
             ),
         )
-        generated_at = utc_now()
         event = RecordExportEvent(
             export_id=uuid4(),
             user_id=user_id,
@@ -197,6 +211,7 @@ class RecordExportService(BaseService):
         scope_project_ids: set[UUID],
     ) -> AraArtifactRecords:
         questions: dict[UUID, Question] = {}
+        sessions: dict[UUID, Session] = {}
         datasets: dict[UUID, Dataset] = {}
         analyses: dict[UUID, Analysis] = {}
         claims: dict[UUID, Claim] = {}
@@ -211,6 +226,8 @@ class RecordExportService(BaseService):
                 project_full_exports.add(target.entity_id)
             elif target.entity_type == EntityType.QUESTION:
                 self._add_question_subtree(target.entity_id, questions)
+            elif target.entity_type == EntityType.SESSION:
+                sessions[target.entity_id] = self._get_session(target.entity_id)
             elif target.entity_type == EntityType.DATASET:
                 datasets[target.entity_id] = self._get_dataset(target.entity_id)
             elif target.entity_type == EntityType.ANALYSIS:
@@ -227,6 +244,7 @@ class RecordExportService(BaseService):
 
         for project_id in project_full_exports:
             project_records = self._collect_project_records(project_id)
+            sessions.update({item.session_id: item for item in project_records.sessions})
             questions.update({item.question_id: item for item in project_records.questions})
             datasets.update({item.dataset_id: item for item in project_records.datasets})
             analyses.update({item.analysis_id: item for item in project_records.analyses})
@@ -237,8 +255,10 @@ class RecordExportService(BaseService):
             notes.update({item.note_id: item for item in project_records.notes})
             visualizations.update({item.viz_id: item for item in project_records.visualizations})
 
-        records = self._close_artifact_scope(
+        return self._close_artifact_scope(
             project_ids=scope_project_ids,
+            goal=goal,
+            sessions=sessions,
             questions=questions,
             datasets=datasets,
             analyses=analyses,
@@ -247,13 +267,17 @@ class RecordExportService(BaseService):
             notes=notes,
             visualizations=visualizations,
         )
-        return replace(records, goal=goal, goal_links=list(goal.links))
 
     def _collect_question_subtree_records(self, root: Question) -> AraArtifactRecords:
         questions: dict[UUID, Question] = {root.question_id: root}
         self._add_question_subtree(root.question_id, questions)
         project_records = self._collect_project_records(root.project_id)
         subtree_question_ids = set(questions)
+        sessions = {
+            session.session_id: session
+            for session in project_records.sessions
+            if session.primary_question_id in subtree_question_ids
+        }
         datasets = {
             dataset.dataset_id: dataset
             for dataset in project_records.datasets
@@ -300,6 +324,7 @@ class RecordExportService(BaseService):
         }
         return self._close_artifact_scope(
             project_ids={root.project_id},
+            sessions=sessions,
             questions=questions,
             datasets=datasets,
             analyses=analyses,
@@ -313,6 +338,8 @@ class RecordExportService(BaseService):
         self,
         *,
         project_ids: set[UUID],
+        goal: Goal | None = None,
+        sessions: dict[UUID, Session],
         questions: dict[UUID, Question],
         datasets: dict[UUID, Dataset],
         analyses: dict[UUID, Analysis],
@@ -325,6 +352,8 @@ class RecordExportService(BaseService):
             # An empty scope authorizes nothing; it must never widen into an
             # unfiltered, every-project export.
             raise ValueError("An artifact export scope must name at least one project.")
+        checked_claims: set[UUID] = set()
+        claim_figures: dict[UUID, Visualization] = {}
         changed = True
         while changed:
             changed = False
@@ -338,7 +367,18 @@ class RecordExportService(BaseService):
                     changed |= self._put_if_missing(analyses, analysis_id, self._get_analysis)
                 for question_id in claim.answers_question_ids:
                     changed |= self._put_if_missing(questions, question_id, self._get_question)
-            for visualization in list(visualizations.values()):
+            # Follow an indirect figure back to its analysis and inputs. Only
+            # explicitly selected figures expand the scope to additional claims.
+            new_claim_ids = {
+                key
+                for key, claim in claims.items()
+                if key not in checked_claims and claim.project_id in project_ids
+            }
+            for figure in self._visualizations_for_records(project_ids, claim_ids=new_claim_ids):
+                claim_figures[figure.viz_id] = figure
+                changed |= self._put_if_missing(analyses, figure.analysis_id, self._get_analysis)
+            checked_claims.update(new_claim_ids)
+            for visualization in visualizations.values():
                 changed |= self._put_if_missing(
                     analyses,
                     visualization.analysis_id,
@@ -388,6 +428,9 @@ class RecordExportService(BaseService):
                         self._get_exploration_node,
                     )
             for dataset in list(datasets.values()):
+                source_session = dataset.commit_manifest.source_session_id
+                if source_session is not None and source_session not in sessions:
+                    sessions[source_session] = self._get_session(source_session)
                 for link in dataset.question_links:
                     changed |= self._put_if_missing(questions, link.question_id, self._get_question)
                 for note_id in dataset.commit_manifest.note_ids:
@@ -402,14 +445,13 @@ class RecordExportService(BaseService):
                 visualizations=visualizations,
                 exploration_nodes=exploration_nodes,
             ):
-                changed |= self._put_if_missing(
-                    exploration_nodes,
-                    related_node.node_id,
-                    lambda _node_id, item=related_node: item,
-                )
+                if related_node.node_id not in exploration_nodes:
+                    exploration_nodes[related_node.node_id] = related_node
+                    changed = True
 
         self._drop_out_of_scope(
             project_ids,
+            sessions,
             questions,
             datasets,
             analyses,
@@ -417,13 +459,16 @@ class RecordExportService(BaseService):
             exploration_nodes,
             notes,
         )
-        project_visualizations = self._visualizations_for_records(project_ids, analyses, claims)
-        visualizations.update({item.viz_id: item for item in project_visualizations})
+        visualizations.update(claim_figures)
+        for figure in self._visualizations_for_records(project_ids, analysis_ids=analyses):
+            visualizations[figure.viz_id] = figure
         notes.update(
             {
                 note.note_id: note
                 for note in self._notes_for_records(
                     project_ids=project_ids,
+                    goal_id=goal.goal_id if goal is not None else None,
+                    sessions=sessions,
                     questions=questions,
                     datasets=datasets,
                     analyses=analyses,
@@ -436,6 +481,9 @@ class RecordExportService(BaseService):
         claim_edges = self._claim_edges_for_claims(project_ids, claims)
         entity_versions = self._entity_versions_for_records(questions, claims)
         return AraArtifactRecords(
+            goal=goal,
+            goal_links=list(goal.links) if goal is not None else None,
+            sessions=self._sorted(sessions.values(), "started_at", "session_id"),
             questions=self._sorted(questions.values(), "created_at", "question_id"),
             datasets=self._sorted(datasets.values(), "created_at", "dataset_id"),
             analyses=self._sorted(analyses.values(), "executed_at", "analysis_id"),
@@ -453,6 +501,7 @@ class RecordExportService(BaseService):
         )
 
     def _collect_project_records(self, project_id: UUID) -> AraArtifactRecords:
+        sessions, _ = self.repository.query_sessions(project_id=project_id, limit=None, offset=0)
         questions, _ = self.repository.query_questions(
             project_id=project_id,
             limit=None,
@@ -494,6 +543,7 @@ class RecordExportService(BaseService):
             offset=0,
         )
         return AraArtifactRecords(
+            sessions=sessions,
             questions=questions,
             datasets=datasets,
             analyses=analyses,
@@ -539,9 +589,9 @@ class RecordExportService(BaseService):
 
     def _put_if_missing(
         self,
-        target: dict[UUID, object],
+        target: dict[UUID, EntityT],
         entity_id: UUID,
-        loader,
+        loader: Callable[[UUID], EntityT],
     ) -> bool:
         if entity_id in target:
             return False
@@ -580,6 +630,7 @@ class RecordExportService(BaseService):
     def _drop_out_of_scope(
         self,
         project_ids: set[UUID],
+        sessions: dict[UUID, Session],
         questions: dict[UUID, Question],
         datasets: dict[UUID, Dataset],
         analyses: dict[UUID, Analysis],
@@ -587,7 +638,7 @@ class RecordExportService(BaseService):
         exploration_nodes: dict[UUID, ExplorationNode],
         notes: dict[UUID, Note],
     ) -> None:
-        for mapping in (questions, datasets, analyses, claims, exploration_nodes, notes):
+        for mapping in (questions, sessions, datasets, analyses, claims, exploration_nodes, notes):
             for entity_id, entity in list(mapping.items()):
                 if getattr(entity, "project_id", None) not in project_ids:
                     del mapping[entity_id]
@@ -595,18 +646,19 @@ class RecordExportService(BaseService):
     def _visualizations_for_records(
         self,
         project_ids: set[UUID],
-        analyses: dict[UUID, Analysis],
-        claims: dict[UUID, Claim],
+        *,
+        analysis_ids: Iterable[UUID] = (),
+        claim_ids: Iterable[UUID] = (),
     ) -> list[Visualization]:
         visualizations: dict[UUID, Visualization] = {}
-        for analysis_id in analyses:
+        for analysis_id in analysis_ids:
             items, _ = self.repository.query_visualizations(
                 analysis_id=analysis_id,
                 limit=None,
                 offset=0,
             )
             visualizations.update({item.viz_id: item for item in items})
-        for claim_id in claims:
+        for claim_id in claim_ids:
             items, _ = self.repository.query_visualizations(
                 claim_id=claim_id,
                 limit=None,
@@ -623,6 +675,8 @@ class RecordExportService(BaseService):
         self,
         *,
         project_ids: set[UUID],
+        goal_id: UUID | None,
+        sessions: dict[UUID, Session],
         questions: dict[UUID, Question],
         datasets: dict[UUID, Dataset],
         analyses: dict[UUID, Analysis],
@@ -632,6 +686,8 @@ class RecordExportService(BaseService):
     ) -> list[Note]:
         scoped_notes: dict[UUID, Note] = dict(notes)
         target_map = {
+            EntityType.GOAL: {goal_id} if goal_id is not None else set(),
+            EntityType.SESSION: set(sessions),
             EntityType.QUESTION: set(questions),
             EntityType.DATASET: set(datasets),
             EntityType.ANALYSIS: set(analyses),
@@ -699,11 +755,11 @@ class RecordExportService(BaseService):
         self,
         project_ids: set[UUID],
         claims: dict[UUID, Claim],
-    ):
+    ) -> list[ClaimEdge]:
         if not claims:
             return []
         claim_ids = set(claims)
-        edges: dict[UUID, object] = {}
+        edges: dict[UUID, ClaimEdge] = {}
         for project_id in project_ids:
             items, _ = self.repository.query_claim_edges(
                 project_id=project_id,
@@ -719,7 +775,7 @@ class RecordExportService(BaseService):
         self,
         questions: dict[UUID, Question],
         claims: dict[UUID, Claim],
-    ):
+    ) -> list[EntityVersion]:
         versions = []
         for entity_type, entity_ids in (
             (EntityType.QUESTION, questions),
@@ -740,6 +796,12 @@ class RecordExportService(BaseService):
         if question is None:
             raise NotFoundError("Question does not exist.")
         return question
+
+    def _get_session(self, session_id: UUID) -> Session:
+        session = self.repository.sessions.get(session_id)
+        if session is None:
+            raise NotFoundError("Session does not exist.")
+        return session
 
     def _get_dataset(self, dataset_id: UUID) -> Dataset:
         dataset = self.repository.datasets.get(dataset_id)
@@ -781,7 +843,7 @@ class RecordExportService(BaseService):
         analysis = self._get_analysis(visualization.analysis_id)
         return analysis.project_id
 
-    def _sorted(self, items: Iterable[object], *field_names: str):
+    def _sorted(self, items: Iterable[EntityT], *field_names: str) -> list[EntityT]:
         return sorted(
             items,
             key=lambda item: tuple(str(getattr(item, field_name)) for field_name in field_names),
@@ -810,34 +872,25 @@ class RecordExportService(BaseService):
         user_id: UUID,
         project_ids: set[UUID] | None,
     ) -> RecordExportRecords:
-        return self.repository.records_attributed_to_user(
+        records = self.repository.records_attributed_to_user(
             user_id=user_id,
             project_ids=project_ids,
         )
-
-    def _project_ids_for_records(
-        self,
-        records: RecordExportRecords,
-        *,
-        fallback: set[UUID] | None,
-    ) -> list[UUID]:
-        if fallback is not None:
-            return sorted(fallback, key=str)
-        project_ids = {
-            *[item.project_id for item in records.questions],
-            *[item.project_id for item in records.datasets],
-            *[item.project_id for item in records.sessions],
-            *[item.project_id for item in records.analyses],
-            *[item.project_id for item in records.claims],
-            *[item.project_id for item in records.exploration_nodes],
-            *[item.project_id for item in records.notes],
-            *[self._visualization_project_id(item) for item in records.visualizations],
-        }
-        return sorted(project_ids, key=str)
+        # A staged manifest omits live uploads until commit. Snapshot the same
+        # merged files a commit would use, without committing the dataset.
+        for dataset in records.datasets:
+            if dataset.status == DatasetStatus.STAGED:
+                attached = self.repository.list_dataset_files(dataset.dataset_id)
+                if attached:
+                    dataset.commit_manifest = build_commit_manifest(
+                        dataset.commit_manifest, dataset.question_links, attached_files=attached
+                    )
+        return records
 
     def _record_counts(self, records: RecordExportRecords) -> dict[str, int]:
         return {
             "questions": len(records.questions),
+            "experiments": len(records.experiments),
             "datasets": len(records.datasets),
             "sessions": len(records.sessions),
             "analyses": len(records.analyses),

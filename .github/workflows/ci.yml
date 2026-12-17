@@ -70,6 +70,52 @@ jobs:
       - name: Test
         run: uv run --frozen pytest -q
 
+  capture-runtimes:
+    name: Plot capture with Matplotlib, R and Octave
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.11"
+      - uses: astral-sh/setup-uv@v7
+        with:
+          version: "0.12.18"
+      - run: uv lock --check
+      - run: uv sync --frozen --extra test --extra figure
+      - name: Install plotting runtimes and R test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            r-base-core r-cran-testthat r-cran-withr r-cran-ggplot2 r-cran-svglite \
+            octave default-jre-headless fonts-dejavu-core
+      - name: Require the real capture tests to run
+        env:
+          MPLBACKEND: Agg
+        run: |
+          source .venv/bin/activate
+          python -c 'import matplotlib, PIL'
+          Rscript --vanilla -e 'library(testthat); library(withr); library(ggplot2); library(svglite)'
+          octave-cli --quiet --eval "assert(usejava('jvm'))"
+          suites=(tests/capture/test_{display_capture,script_capture,r_autotrack,matlab_offline_queue}.py)
+          suites+=(tests/deployment/test_packaging.py::test_wheel_sets_up_r_autotrack_outside_the_checkout)
+          if command -v matlab >/dev/null; then
+            suites+=(tests/capture/test_matlab_client_package.py)
+          fi
+          python -m pytest -o addopts= -q -rs --junitxml=capture.xml "${suites[@]}"
+          python - <<'PY'
+          import xml.etree.ElementTree as ET
+          report = ET.parse("capture.xml")
+          counts = {p.get("name"): int(p.get("value")) for p in report.findall(".//properties/property")}
+          if not counts.get("r_tests_ran") or "r_tests_skipped" not in counts:
+              raise SystemExit("The R package suite did not report a completed test run")
+          print(f"R package tests passed: {counts['r_tests_ran']}")
+          skipped = len(report.findall(".//testcase/skipped")) + counts["r_tests_skipped"]
+          if skipped:
+              raise SystemExit(f"{skipped} required capture tests skipped")
+          PY
+
   python-minimum:
     name: Python 3.10 compatibility
     runs-on: ubuntu-latest
@@ -117,10 +163,6 @@ jobs:
 
   docker-image:
     name: Docker image boots under compose
-    # The Dockerfile, entrypoint, and compose files are otherwise only checked
-    # as text, so a regression that shows when the image is built or started
-    # (a missing runtime dependency, a failing migration, a broken entrypoint)
-    # would reach Render and self-hosted deployments unnoticed.
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -137,11 +179,21 @@ jobs:
           config --quiet
       - name: Build the image and start the app with Postgres
         run: docker compose up --build --detach --wait --wait-timeout 300 app
+      - name: Check orphan cleanup without Compose init
+        run: |
+          set -euo pipefail
+          image="$(docker compose images -q app)"
+          docker run --rm -i --network none \
+            -e LAB_TRACKER_ENVIRONMENT=local \
+            -e LAB_TRACKER_DATABASE_URL=sqlite:////tmp/test.db \
+            "$image" python - < scripts/check-container-reaping.py
       - name: Probe the running app
         run: |
           set -euo pipefail
-          curl --fail --silent --show-error http://127.0.0.1:8000/health
-          test "$(docker compose exec -T app id -u)" != "0"
+          curl --fail --silent --show-error http://127.0.0.1:8000/health |
+            python3 -c 'import json, sys; sys.exit(json.load(sys.stdin)["status"] != "ok")'
+          uid="$(docker compose exec -T app id -u)"
+          test "$uid" -gt 0
           docker compose exec -T app sh -eu -c '
             LAB_TRACKER_AUTH_SECRET_KEY="$(cat /app/data/runtime-env/auth-secret-key)"
             export LAB_TRACKER_AUTH_SECRET_KEY
@@ -151,6 +203,13 @@ jobs:
               --expected-source-revision unknown \
               --alembic-config /app/alembic.ini
           '
+      - name: Check the app stops without a forced kill
+        run: |
+          set -euo pipefail
+          container="$(docker compose ps -q app)"
+          docker compose stop --timeout 20 app
+          status="$(docker inspect --format '{{.State.ExitCode}}' "$container")"
+          test "$status" = 0 || test "$status" = 143
       - name: Show container logs on failure
         if: failure()
         run: docker compose logs --no-color
@@ -269,7 +328,7 @@ jobs:
           export LAB_TRACKER_TEST_ORDINARY_MOUNT_ROOT="${ordinary_mount}"
           export LAB_TRACKER_TEST_BIND_MOUNT_ROOT="${bind_mount}"
           # Native cases share this grant; parallel cleanup races enumeration.
-          uv run --frozen pytest -q -n 0 tests/test_posix_pre_follow_local_store_health_helper.py
+          uv run --frozen pytest -q -n 0 tests/storage/test_posix_pre_follow_local_store_health_helper.py
 
   windows-containment:
     name: Windows containment and registered artifacts
@@ -293,43 +352,38 @@ jobs:
         run: uv run --frozen ruff check .
       - name: Typecheck Python architecture contracts
         run: uv run --frozen mypy
-      - name: Test bounded subprocess containment
+      - name: Test subprocess containment, the launcher and the daily review task
         run: >-
           uv run --frozen pytest -q
-          tests/test_bounded_subprocess.py
-          tests/test_windows_job.py
-      # This focused gate runs complete host-I/O control-plane modules. The
-      # full Windows pytest suite remains owned by lab-tracker-n5kp.56.6.
+          tests/deployment/test_bounded_subprocess.py
+          tests/deployment/test_windows_job.py
+          tests/deployment/test_launchers.py
+          tests/deployment/test_serve_lan_script.py
+          tests/deployment/test_windows_daily_review_scripts.py
+      - name: Test SQLite backup paths on Windows
+        run: >-
+          uv run --frozen pytest -q -n 0 --no-cov
+          tests/persistence/test_sqlite_backup.py::test_backup_and_restore_cli_round_trip
+          tests/persistence/test_sqlite_backup.py::test_backup_does_not_create_a_missing_database
       - name: Test Windows registered artifacts and store health
         run: >-
           uv run --frozen pytest -q
-          tests/test_local_store_locator.py
-          tests/test_registered_http_prefix.py
-          tests/test_rclone_store_locator.py
-          tests/test_rclone_remote_policy.py
-          tests/test_rclone_store_health.py
-          tests/test_git_store_locator.py
-          tests/test_git_process.py
-          tests/test_git_store_health.py
-          tests/test_store_authority_registry.py
-          tests/test_local_path_policy.py
-          tests/test_local_filesystem_authority.py
-          tests/test_local_filesystem_operations.py
-          tests/test_local_store_health.py
-          tests/test_windows_local_store_health_helper.py
-          tests/test_outbound_http_deadline.py
-          tests/test_outbound_http_policy.py
-          tests/test_safe_http_client.py
-          tests/test_artifact_resolution.py
-          tests/test_actor_admission.py
-          tests/test_store_health.py
-          tests/test_http_store_health.py
-          tests/test_store_health_queries.py
-          tests/test_store_health_admission.py
-          tests/test_context_queries_prepared_resolution.py
-          tests/test_external_artifacts_routes.py
-          tests/test_data_stores_routes.py
-          tests/test_evidence_artifact_read_opacity.py
+          tests/artifacts/resolution
+          tests/artifacts/test_context_queries_prepared_resolution.py
+          tests/artifacts/test_external_artifacts_routes.py
+          tests/storage/health
+          tests/storage/http
+          tests/storage/locators
+          tests/storage/windows_health
+          tests/storage/test_data_stores_routes.py
+          tests/storage/test_git_process.py
+          tests/storage/test_local_filesystem_authority.py
+          tests/storage/test_local_filesystem_operations.py
+          tests/storage/test_store_authority_registry.py
+          tests/access/test_actor_admission.py
+          tests/access/test_evidence_artifact_read_opacity.py
+      - name: Check native Windows client behavior
+        run: uv run --frozen pytest -q -m windows tests/client
 
   windows-local-store-health:
     name: Windows handle-bound local store health (Python 3.10)
@@ -352,11 +406,11 @@ jobs:
       - name: Test handle-bound local store health
         run: >-
           uv run --frozen pytest -q
-          tests/test_local_filesystem_authority.py
-          tests/test_local_filesystem_operations.py
-          tests/test_windows_local_store_health_helper.py
-          tests/test_local_store_health.py
-          tests/test_packaging.py::test_wheel_contains_and_runs_isolated_local_health_helper
+          tests/storage/test_local_filesystem_authority.py
+          tests/storage/test_local_filesystem_operations.py
+          tests/storage/windows_health
+          tests/storage/health/test_local_store_health.py
+          tests/deployment/test_packaging.py::test_wheel_contains_and_runs_isolated_local_health_helper
 
   macos-local-store-health:
     name: macOS handle-bound local store health
@@ -376,11 +430,13 @@ jobs:
         run: uv lock --check
       - name: Install frozen Python test dependencies
         run: uv sync --frozen --extra test
+      - name: Test macOS launcher
+        run: uv run --frozen pytest -q -n 0 --no-cov tests/deployment/test_launchers.py
       - name: Test O_SEARCH helper and wheel
         run: >-
           uv run --frozen pytest -q
-          tests/test_local_filesystem_authority.py
-          tests/test_local_filesystem_operations.py
-          tests/test_local_store_health.py
-          tests/test_posix_pre_follow_local_store_health_helper.py
-          tests/test_packaging.py
+          tests/storage/test_local_filesystem_authority.py
+          tests/storage/test_local_filesystem_operations.py
+          tests/storage/health/test_local_store_health.py
+          tests/storage/test_posix_pre_follow_local_store_health_helper.py
+          tests/deployment/test_packaging.py

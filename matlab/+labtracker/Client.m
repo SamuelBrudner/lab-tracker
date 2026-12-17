@@ -282,6 +282,17 @@ classdef Client < handle
         end
 
         function [payload, statusCode] = requestMultipart(obj, path, fields, filePath)
+            [payload, statusCode] = obj.sendMultipart(path, fields, filePath);
+            if statusCode == 401 && strlength(string(obj.Username)) > 0
+                obj.AccessToken = '';
+                obj.login();
+                % Build the parts again so the retry starts at byte zero.
+                [payload, statusCode] = obj.sendMultipart(path, fields, filePath);
+            end
+            obj.raiseForStatus(statusCode, payload);
+        end
+
+        function [payload, statusCode] = sendMultipart(obj, path, fields, filePath)
             import matlab.net.URI
             import matlab.net.http.HTTPOptions
             import matlab.net.http.RequestMessage
@@ -299,23 +310,14 @@ classdef Client < handle
             end
             parts(end + 1:end + 2) = {'file', FileProvider(char(filePath))};
 
+            % Keep the provider alive until send finishes. An inline provider
+            % can be deleted before MATLAB completes the request body.
+            provider = MultipartFormProvider(parts{:});
             request = RequestMessage(matlab.net.http.RequestMethod.POST, ...
-                obj.headers(true), MultipartFormProvider(parts{:}));
+                obj.headers(true), provider);
             response = request.send(URI([obj.BaseUrl, char(path)]), ...
                 HTTPOptions('ConnectTimeout', obj.Timeout));
             [payload, statusCode] = obj.decodeResponse(response);
-
-            if statusCode == 401 && strlength(string(obj.Username)) > 0
-                obj.AccessToken = '';
-                obj.login();
-                request = RequestMessage(matlab.net.http.RequestMethod.POST, ...
-                    obj.headers(true), MultipartFormProvider(parts{:}));
-                response = request.send(URI([obj.BaseUrl, char(path)]), ...
-                    HTTPOptions('ConnectTimeout', obj.Timeout));
-                [payload, statusCode] = obj.decodeResponse(response);
-            end
-
-            obj.raiseForStatus(statusCode, payload);
         end
 
         function headers = headers(obj, authenticated)

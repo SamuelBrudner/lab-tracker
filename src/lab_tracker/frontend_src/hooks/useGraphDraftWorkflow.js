@@ -1,10 +1,9 @@
 import * as React from "react";
 
-import { apiListRequest, apiRequest, buildApiPath } from "../shared/api.js";
+import { useProjectAccess } from "./useProjectAccess.js";
+import { apiRequest } from "../shared/api.js";
 import { graphDrafts, memberOnboarding } from "../shared/gateways/index.js";
 import {
-  canContributeWithRole,
-  canManageWithRole,
   decisionFlashMessage,
   defaultCommitMessage,
   operationReviewNoteText,
@@ -14,6 +13,17 @@ import {
 } from "../features/graph-drafts/format.js";
 
 const { useCallback, useEffect, useMemo, useRef, useState } = React;
+
+// Keep any text typed after the request left the editor.
+function discardConfirmed(current, submitted, ids) {
+  const next = { ...current };
+  for (const id of ids) {
+    if (next[id] === submitted[id]) {
+      delete next[id];
+    }
+  }
+  return next;
+}
 
 // Data controller for the graph-draft review surface: owns the change-set,
 // its edit buffers, project-access gating, the per-command in-flight guard, and
@@ -29,15 +39,29 @@ function useGraphDraftWorkflow({
   setFlash,
 }) {
   const [changeSet, setChangeSet] = useState(null);
-  const [payloads, setPayloads] = useState({});
-  const [operationReviewNotes, setOperationReviewNotes] = useState({});
+  // Server snapshots and unsaved edits have separate lifetimes. A response
+  // for one proposal must leave every other open editor intact.
+  const [editedPayloads, setEditedPayloads] = useState({});
+  const [editedNotes, setEditedNotes] = useState({});
+  const payloads = useMemo(
+    () => ({ ...payloadText(changeSet), ...editedPayloads }),
+    [changeSet, editedPayloads]
+  );
+  const operationReviewNotes = useMemo(
+    () => ({ ...operationReviewNoteText(changeSet), ...editedNotes }),
+    [changeSet, editedNotes]
+  );
+  const savedRevisionRef = useRef(0);
+
+  function confirmEdits(ids) {
+    setEditedPayloads((current) => discardConfirmed(current, editedPayloads, ids));
+    setEditedNotes((current) => discardConfirmed(current, editedNotes, ids));
+  }
+
   // Scope undo to operations changed by this client's most recent bulk action.
   // The server's acceptance_mode remains the authority for whether each one is
   // still an unreviewed bulk acceptance.
   const [bulkAcceptedIds, setBulkAcceptedIds] = useState([]);
-  const [draftProjectRole, setDraftProjectRole] = useState("");
-  const [draftProjectId, setDraftProjectId] = useState("");
-  const [draftAccessError, setDraftAccessError] = useState("");
   const [onboardingAccess, setOnboardingAccess] = useState({
     capabilities: null,
     projectId: "",
@@ -93,14 +117,9 @@ function useGraphDraftWorkflow({
   // editable or targetable by a mutation.
   const loadedId = changeSet?.change_set_id ?? null;
   const isCurrent = loadedId !== null && loadedId === changeSetId;
-  const usesDraftProjectAccess = Boolean(changeSet?.project_id);
-  const hasDraftProjectAccess = usesDraftProjectAccess && draftProjectId === changeSet.project_id;
-  const effectiveCanWrite = usesDraftProjectAccess
-    ? isAdmin || (hasDraftProjectAccess && canContributeWithRole(user, draftProjectRole))
-    : Boolean(canWrite);
-  const effectiveCanManageGraph = usesDraftProjectAccess
-    ? isAdmin || (hasDraftProjectAccess && canManageWithRole(user, draftProjectRole))
-    : Boolean(canManageGraph);
+  const access = useProjectAccess(changeSet?.project_id, { token, user });
+  const effectiveCanWrite = changeSet?.project_id ? access.canContribute : Boolean(canWrite);
+  const effectiveCanManageGraph = changeSet?.project_id ? access.canManage : Boolean(canManageGraph);
   const isMemberOnboarding = changeSet?.purpose === "member_checkpoint_alignment";
   const hasOnboardingAccess =
     isMemberOnboarding && onboardingAccess.projectId === changeSet?.project_id;
@@ -156,8 +175,6 @@ function useGraphDraftWorkflow({
         return;
       }
       setChangeSet(nextChangeSet);
-      setPayloads(payloadText(nextChangeSet));
-      setOperationReviewNotes(operationReviewNoteText(nextChangeSet));
       setCommitMessage(nextChangeSet?.commit_message || "");
       setReviewNote(nextChangeSet?.review_note || "");
     } catch (err) {
@@ -172,77 +189,29 @@ function useGraphDraftWorkflow({
     }
   }, [changeSetId, token]);
 
-  useEffect(() => {
+  React.useLayoutEffect(() => {
     // On a genuine route change to a different draft, drop all route-scoped
     // state immediately so the previous draft is neither shown nor actionable
     // while the next one loads. Same-id reloads (after a mutation) are left
     // untouched so in-progress edits on the current draft are preserved.
     if (previousChangeSetIdRef.current !== changeSetId) {
       previousChangeSetIdRef.current = changeSetId;
-      loadGenerationRef.current += 1; // abandon any in-flight load for the old id
       setChangeSet(null);
-      setPayloads({});
-      setOperationReviewNotes({});
+      setEditedPayloads({});
+      setEditedNotes({});
       setBulkAcceptedIds([]);
       setCommitMessage("");
       setReviewNote("");
       setError("");
     }
+    return () => {
+      loadGenerationRef.current += 1; // abandon requests on switch or unmount
+    };
   }, [changeSetId]);
 
   useEffect(() => {
     loadDraft();
   }, [loadDraft]);
-
-  useEffect(() => {
-    let canceled = false;
-    const projectId = changeSet?.project_id || "";
-    setDraftAccessError("");
-    if (!projectId) {
-      setDraftProjectId("");
-      setDraftProjectRole("");
-      return () => {
-        canceled = true;
-      };
-    }
-    setDraftProjectId(projectId);
-    if (user?.role === "admin") {
-      setDraftProjectRole("owner");
-      return () => {
-        canceled = true;
-      };
-    }
-    if (!user?.user_id) {
-      setDraftProjectRole("");
-      return () => {
-        canceled = true;
-      };
-    }
-
-    setDraftProjectRole("");
-    apiListRequest(buildApiPath(`/projects/${projectId}/members`, { limit: 200 }), { token })
-      .then(({ data }) => {
-        if (canceled) {
-          return;
-        }
-        const membership = data.find((member) => member.user_id === user.user_id);
-        setDraftProjectRole(membership?.role || "");
-      })
-      .catch((err) => {
-        if (!canceled) {
-          // Stay fail-closed (no role) but say why the review actions are off.
-          setDraftProjectRole("");
-          setDraftAccessError(
-            `Could not confirm your access to this project: ${
-              err?.message || "membership lookup failed."
-            } Review actions stay disabled until it loads.`
-          );
-        }
-      });
-    return () => {
-      canceled = true;
-    };
-  }, [changeSet?.project_id, token, user?.role, user?.user_id]);
 
   useEffect(() => {
     let canceled = false;
@@ -275,11 +244,11 @@ function useGraphDraftWorkflow({
   }, [changeSet?.project_id, changeSet?.purpose, token]);
 
   function updatePayloadText(operationId, value) {
-    setPayloads((current) => ({ ...current, [operationId]: value }));
+    setEditedPayloads((current) => ({ ...current, [operationId]: value }));
   }
 
   function updateOperationReviewNote(operationId, value) {
-    setOperationReviewNotes((current) => ({ ...current, [operationId]: value }));
+    setEditedNotes((current) => ({ ...current, [operationId]: value }));
   }
 
   function patchOperationPayload(operation, patcher) {
@@ -309,12 +278,6 @@ function useGraphDraftWorkflow({
     return parsedPayload;
   }
 
-  function adoptChangeSet(nextChangeSet) {
-    setChangeSet(nextChangeSet);
-    setPayloads(payloadText(nextChangeSet));
-    setOperationReviewNotes(operationReviewNoteText(nextChangeSet));
-  }
-
   // One PATCH against an operation, guarded per operation so each row is
   // independently non-duplicable and never aimed at a draft that is no
   // longer the active route. Resolves true only when the server accepted it.
@@ -326,6 +289,8 @@ function useGraphDraftWorkflow({
     if (!beginCommand(commandKey)) {
       return false;
     }
+    const generation = loadGenerationRef.current;
+    const baseRevision = savedRevisionRef.current;
     setBusy(true);
     setFlash("", "");
     try {
@@ -333,11 +298,46 @@ function useGraphDraftWorkflow({
         `/graph-drafts/${changeSetId}/operations/${operation.operation_id}`,
         { body, method: "PATCH", token }
       );
-      adoptChangeSet(nextChangeSet);
+      if (generation !== loadGenerationRef.current) {
+        return false;
+      }
+      const saved = nextChangeSet?.operations?.find((op) => op.operation_id === operation.operation_id);
+      if (nextChangeSet?.change_set_id !== changeSetId || !saved) {
+        throw new Error("The server did not confirm this proposal.");
+      }
+      const revision = ++savedRevisionRef.current;
+      if (!body.deferred) {
+        confirmEdits([operation.operation_id]);
+      }
+      if (revision === baseRevision + 1) {
+        setChangeSet(nextChangeSet);
+      } else {
+        // Another proposal was confirmed during this request. Its result
+        // may be missing from this snapshot. Merge only this operation,
+        // then refresh the server-computed groups and totals.
+        setChangeSet((current) => ({
+          ...current,
+          operations: current.operations.map((op) => op.operation_id === saved.operation_id ? saved : op),
+        }));
+        try {
+          const fresh = await graphDrafts.getChangeSet(changeSetId, { token }, true);
+          if (generation !== loadGenerationRef.current || revision !== savedRevisionRef.current) {
+            return false;
+          }
+          setChangeSet(fresh);
+        } catch (err) {
+          if (generation === loadGenerationRef.current && revision === savedRevisionRef.current) {
+            setFlash("", `Decision saved, but the review could not be refreshed. ${err.message}`);
+          }
+          return true;
+        }
+      }
       setFlash(flashMessage);
       return true;
     } catch (err) {
-      setFlash("", err.message || "Failed to update graph draft operation.");
+      if (generation === loadGenerationRef.current) {
+        setFlash("", err.message || "Failed to update graph draft operation.");
+      }
       return false;
     } finally {
       endCommand(commandKey);
@@ -534,8 +534,7 @@ function useGraphDraftWorkflow({
           .map((operation) => operation.operation_id)
       );
       setChangeSet(nextChangeSet);
-      setPayloads(payloadText(nextChangeSet));
-      setOperationReviewNotes(operationReviewNoteText(nextChangeSet));
+      confirmEdits(dirty.map(({ operation }) => operation.operation_id));
       const remaining = (nextChangeSet.operations || []).filter(
         (operation) => operation.status === "proposed"
       ).length;
@@ -594,8 +593,6 @@ function useGraphDraftWorkflow({
     } finally {
       if (latest) {
         setChangeSet(latest);
-        setPayloads(payloadText(latest));
-        setOperationReviewNotes(operationReviewNoteText(latest));
       }
       endCommand("undoAcceptAll");
       setBusy(false);
@@ -639,7 +636,8 @@ function useGraphDraftWorkflow({
       if (generation !== loadGenerationRef.current) {
         return false;
       }
-      adoptChangeSet(nextChangeSet);
+      setChangeSet(nextChangeSet);
+      confirmEdits(Object.keys(edits));
       if (decision === "accepted") {
         setBulkAcceptedIds(ids);
       }
@@ -670,7 +668,7 @@ function useGraphDraftWorkflow({
       if (generation !== loadGenerationRef.current) {
         return false;
       }
-      adoptChangeSet(next);
+      setChangeSet(next);
       setFlash(decision === "answered" ? "Answer saved with this review." : "Clarification saved for review.");
       return true;
     } catch (err) {
@@ -706,8 +704,6 @@ function useGraphDraftWorkflow({
         token,
       });
       setChangeSet(nextChangeSet);
-      setPayloads(payloadText(nextChangeSet));
-      setOperationReviewNotes(operationReviewNoteText(nextChangeSet));
       setFlash(
         acceptedCount === 1
           ? "Committed 1 change to the graph."
@@ -807,8 +803,8 @@ function useGraphDraftWorkflow({
         token,
       });
       setChangeSet(nextChangeSet);
-      setPayloads(payloadText(nextChangeSet));
-      setOperationReviewNotes(operationReviewNoteText(nextChangeSet));
+      setEditedPayloads({});
+      setEditedNotes({});
       setFlash("Draft revised from your feedback.");
       return true;
     } catch (err) {
@@ -826,7 +822,7 @@ function useGraphDraftWorkflow({
     operationReviewNotes,
     loading,
     error,
-    accessError: draftAccessError,
+    accessError: access.error ? `${access.error} Review actions stay disabled until it loads.` : "",
     commitMessage,
     setCommitMessage,
     suggestedCommitMessage,

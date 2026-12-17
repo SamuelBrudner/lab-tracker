@@ -129,7 +129,8 @@ maximum), and the page returns the one-time `lpat_…` secret together with
 copy-paste setup commands for the machine where the agent runs. The
 `lt setup connect --save-token` block stores the server URL, selected project,
 and token in the permission-hardened local profile used by both `lt` and
-`lt-mcp`. Minting stays
+`lt-mcp`. Changing the saved server clears the old token and default
+project. Choose the new project and save a token for the new server. Minting stays
 human-in-browser by design: tokens themselves cannot call `/auth/*`, so an
 agent can never mint or relay its own credential. (The raw API remains
 `POST /auth/tokens` if you script it.)

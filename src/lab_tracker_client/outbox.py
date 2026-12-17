@@ -38,11 +38,12 @@ silently dropped.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import uuid
 from collections.abc import Callable, Iterator, Mapping
-from contextlib import contextmanager, suppress
+from contextlib import contextmanager, nullcontext, suppress
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -54,6 +55,33 @@ ERROR_SUFFIX = ".error"
 LOCK_FILENAME = ".lock"
 SKIPPED_LOG_FILENAME = ".skipped-commits.jsonl"
 SKIPPED_ADAPTER_KEY = "adapter"
+
+
+def scoped_event_path(
+    legacy: Path,
+    event: Mapping[str, Any],
+    identity: Callable[[Mapping[str, Any]], tuple[object, ...]],
+) -> Path:
+    """Keep readable filenames, but distinguish destinations and unsanitized IDs.
+
+    Reuse a pre-upgrade event only if it represents this exact capture. Renaming
+    a queued event would change its source URI and could break replay.
+    """
+    key = identity(event)
+    digest = hashlib.sha256(json.dumps(key).encode()).hexdigest()[:24]
+    # Leave room for the digest and the temporary suffix used by atomic writes.
+    stem = legacy.stem.encode()[:180].decode(errors="ignore")
+    scoped = legacy.with_name(f"{stem}.{digest}.json")
+    if scoped.exists() or not legacy.is_file():
+        return scoped
+    try:
+        previous = json.loads(legacy.read_text(encoding="utf-8"))
+        if isinstance(previous, dict) and identity(previous) == key:
+            return legacy
+    except (ValueError, KeyError, TypeError):
+        # The normal sync path will quarantine an unreadable legacy record.
+        pass
+    return scoped
 
 
 def write_json_atomic(path: Path, payload: Mapping[str, Any]) -> None:
@@ -251,6 +279,14 @@ def outbox_lock(outbox: Path) -> Iterator[bool]:
         handle.close()
 
 
+def last_attempt_ns(outbox: Path) -> int:
+    """Limited drains give the least recently attempted queue the first turn."""
+    try:
+        return (outbox / LOCK_FILENAME).lstat().st_mtime_ns
+    except OSError:
+        return 0
+
+
 def drain_outbox(
     *,
     outbox: Path,
@@ -284,9 +320,10 @@ def drain_outbox(
     quarantined = 0
     processed_actionable = 0
 
-    with outbox_lock(outbox) as acquired:
+    # Previews must not create the outbox, a lock file, or quarantine sidecars.
+    with nullcontext(True) if dry_run else outbox_lock(outbox) as acquired:
         if not acquired:
-            return _summary(
+            return drain_summary(
                 command=command,
                 outbox=outbox,
                 dry_run=dry_run,
@@ -295,26 +332,52 @@ def drain_outbox(
                 errors=errors,
                 locked=True,
             )
-        for path in list_event_files(outbox):
+
+        def read_actionable(path: Path) -> JsonObject | None:
+            nonlocal quarantined
             try:
                 event = read_event(path)
             except Exception as exc:  # noqa: BLE001 - quarantine, keep draining.
-                quarantine_event(path, str(exc))
-                quarantined += 1
+                if not dry_run:
+                    quarantine_event(path, str(exc))
+                    quarantined += 1
                 quarantine_result: JsonObject = {
-                    "action": "quarantined",
+                    "action": "skipped" if dry_run else "quarantined",
                     "path": str(path),
                     "reason": "unreadable_event",
                     "error": str(exc),
                 }
                 results.append(quarantine_result)
                 errors.append(quarantine_result)
-                continue
+                return None
             if not is_actionable(event):
                 results.append(on_skipped(path, event))
-                continue
-            # Actionable records are selected before the limit is spent, so a
-            # terminal-first record can never starve pending work.
+                return None
+            return event
+
+        def candidates() -> Iterator[tuple[Path, JsonObject]]:
+            # A failed upload must not spend the first slot on every run.
+            # Try pending uploads first, then retry failures oldest first.
+            # Retain paths only, as queued payloads can be large.
+            retries: list[tuple[str, Path]] = []
+            for path in list_event_files(outbox):
+                event = read_actionable(path)
+                if event is None:
+                    continue
+                sync = event.get("sync") or {}
+                if limit is not None and (sync.get("status") == "failed" or sync.get("last_error")):
+                    last = sync.get("last_attempt_at") or sync.get("last_attempted_at")
+                    if sync.get("status") == "synced":
+                        last = sync.get("synced_at")  # Draft failed after a successful upload.
+                    retries.append((str(last or ""), path))
+                else:
+                    yield path, event
+            for _, path in sorted(retries):
+                event = read_actionable(path)
+                if event is not None:
+                    yield path, event
+
+        for path, event in candidates():
             if limit is not None and processed_actionable >= limit:
                 break
             processed_actionable += 1
@@ -328,7 +391,13 @@ def drain_outbox(
                 results.append(failed)
                 errors.append(failed)
 
-    return _summary(
+        if processed_actionable and limit is not None and not dry_run:
+            # Reuse the existing lock file as a best-effort fairness hint.
+            # Even an unsuccessful attempt lets another queue go first next time.
+            with suppress(OSError, NotImplementedError):
+                os.utime(outbox / LOCK_FILENAME, follow_symlinks=False)
+
+    return drain_summary(
         command=command,
         outbox=outbox,
         dry_run=dry_run,
@@ -336,10 +405,11 @@ def drain_outbox(
         results=results,
         errors=errors,
         quarantined=quarantined,
+        attempted=processed_actionable,
     )
 
 
-def _summary(
+def drain_summary(
     *,
     command: str,
     outbox: Path,
@@ -349,6 +419,7 @@ def _summary(
     errors: list[JsonObject],
     quarantined: int = 0,
     locked: bool = False,
+    attempted: int = 0,
 ) -> JsonObject:
     summary: JsonObject = {
         "command": command,
@@ -356,6 +427,7 @@ def _summary(
         "dry_run": dry_run,
         "request_draft": request_draft,
         "processed": len(results),
+        "attempted": attempted,
         "results": results,
         "errors": errors,
     }

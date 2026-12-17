@@ -21,6 +21,7 @@ from typing import Any
 
 import httpx
 
+from lab_tracker.file_watch import open_regular_file, open_regular_file_within
 from lab_tracker.instance_url import normalize_instance_base_url
 from lab_tracker.models import NoteMetadataScalar
 from lab_tracker_client.capture_project import (
@@ -44,7 +45,6 @@ from lab_tracker_client.client import (
     build_evidence_metadata,
     capture_host_metadata,
     declared_targets,
-    file_sha256,
     load_connection_profile,
 )
 from lab_tracker_client.gitinfo import (
@@ -299,6 +299,9 @@ class _PreviewPayload:
         return len(self.payload)
 
 
+_FileSnapshot = dict[Path, tuple[int, int, int, int]]
+
+
 class CaptureContext:
     """Context manager returned by capture()/capture_figures().
 
@@ -322,7 +325,7 @@ class CaptureContext:
         preview_max_bytes: int = FIGURE_PREVIEW_MAX_BYTES,
         version_every_change: bool = False,
     ) -> None:
-        self.root = Path(root).expanduser()
+        self.root = Path(root).expanduser().resolve()
         self.patterns = tuple(patterns)
         self.kind = kind
         self.recursive = recursive
@@ -334,20 +337,20 @@ class CaptureContext:
         self.version_every_change = version_every_change
         self.results: list[FigureCaptureResult] = []
         self.errors: list[str] = []
-        self._snapshot: dict[Path, int] = {}
+        self._snapshot: _FileSnapshot = {}
         self._suppress_token: Any = None
 
     def __enter__(self) -> CaptureContext:
-        self._snapshot = _snapshot_file_mtimes(self.root, self.patterns, recursive=self.recursive)
+        self._snapshot = _snapshot_files(self.root, self.patterns, recursive=self.recursive)
         self._suppress_token = _AUTOTRACK_SUPPRESSED.set(True)
         return self
 
     def __exit__(self, *_: object) -> bool:
         _AUTOTRACK_SUPPRESSED.reset(self._suppress_token)
         try:
-            after = _snapshot_file_mtimes(self.root, self.patterns, recursive=self.recursive)
-            for path, mtime in sorted(after.items(), key=lambda item: item[0].as_posix()):
-                if self._snapshot.get(path) == mtime:
+            after = _snapshot_files(self.root, self.patterns, recursive=self.recursive)
+            for path, fingerprint in sorted(after.items(), key=lambda item: item[0].as_posix()):
+                if self._snapshot.get(path) == fingerprint:
                     continue
                 logical_id = _capture_context_logical_id(
                     path,
@@ -358,6 +361,7 @@ class CaptureContext:
                     _capture_saved_figure(
                         fig=None,
                         path=path,
+                        capture_root=self.root,
                         client=self.client,
                         project_id=self.project_id,
                         logical_id=logical_id,
@@ -516,7 +520,7 @@ def capture_figures(
     preview_max_bytes: int = FIGURE_PREVIEW_MAX_BYTES,
     version_every_change: bool = False,
 ) -> FigureCaptureContext:
-    """Capture image files created or modified inside a context body."""
+    """Capture changed image files below root. See ``capture`` for logical prefixes."""
 
     return CaptureContext(
         root,
@@ -552,9 +556,14 @@ def capture(
     whole-tree walk) and ``kind`` labels the evidence. Files over the upload cap
     become pointer notes; bytes are never interpreted. For directory stores
     (zarr) or large data, use ``lt watch`` instead.
+
+    By default, a file's resolved URI identifies it across capture folders.
+    Set ``logical_prefix`` to use a stable namespace plus the relative path
+    instead, or pass an empty string for the previous relative-only IDs.
     """
 
-    if not tuple(patterns):
+    patterns = tuple(patterns)
+    if not patterns:
         raise LTValidationError("capture() requires at least one file pattern.")
     if not str(kind).strip():
         raise LTValidationError("capture() requires a non-empty kind.")
@@ -627,6 +636,7 @@ def _capture_saved_figure(
     require_bound_project: bool = False,
     payload: bytes | None = None,
     source_uri: str | None = None,
+    capture_root: Path | None = None,
 ) -> FigureCaptureResult:
     """Capture one saved file, fail-soft.
 
@@ -656,23 +666,16 @@ def _capture_saved_figure(
                 **{**result_defaults, "action": "skipped", "reason": AUTOTRACK_UNBOUND_REASON}
             )
         bound_project_id = capture_project.project_id if capture_project else None
-        file_size = len(payload) if payload is not None else resolved_path.stat().st_size
-        if file_size <= 0:
-            raise LTValidationError(f"Captured {kind} file must not be empty.")
         if payload is not None:
+            file_size = len(payload)
             full_payload = payload if file_size <= FIGURE_UPLOAD_MAX_BYTES else None
             content_hash = _bytes_sha256(payload)
-        elif file_size > FIGURE_UPLOAD_MAX_BYTES:
-            # Never read an oversized artifact into memory: stream-hash it and
-            # let _preview_payload emit a pointer (or a fig-rendered preview).
-            full_payload: bytes | None = None
-            content_hash = file_sha256(resolved_path)
         else:
-            full_payload = resolved_path.read_bytes()
-            if not full_payload:
-                raise LTValidationError(f"Captured {kind} file must not be empty.")
-            content_hash = _bytes_sha256(full_payload)
-        resolved_path = resolved_path.resolve()
+            file_size, full_payload, content_hash = _read_capture_file(resolved_path, capture_root)
+        if file_size <= 0:
+            raise LTValidationError(f"Captured {kind} file must not be empty.")
+        if capture_root is None:
+            resolved_path = resolved_path.resolve()
         source_uri = source_uri or resolved_path.as_uri()
         client_capture_id = _client_capture_id(
             resolved_path,
@@ -700,6 +703,21 @@ def _capture_saved_figure(
             }
         )
         session = read_active_session()
+
+        def prepare_preview() -> _PreviewPayload:
+            return _preview_payload(
+                fig=fig,
+                path=resolved_path,
+                full_payload=full_payload,
+                full_size_bytes=file_size,
+                max_bytes=preview_max_bytes,
+                source_uri=source_uri,
+                content_hash=content_hash,
+            )
+
+        revision_id = _client_capture_id(
+            resolved_path, logical_id=logical_id, content_hash=content_hash, kind=kind
+        )
         if _breaker_blocks(endpoint_key):
             remaining = _figure_circuit_state().get(endpoint_key or "", 0.0)
             _warn_once(
@@ -710,14 +728,16 @@ def _capture_saved_figure(
             queued = _queue_capture_offline(
                 path=resolved_path,
                 kind=kind,
-                project_id=_queue_project_id(client, bound_project_id),
+                project_id=_queue_project_id(client, bound_project_id, endpoint_key),
                 session=session,
                 client_capture_id=client_capture_id,
                 content_hash=content_hash,
-                size_bytes=file_size,
                 metadata=base_metadata,
                 reason="circuit_open",
-                payload=payload,
+                preview=prepare_preview(),
+                preview_max_bytes=preview_max_bytes,
+                in_memory=payload is not None,
+                revision_id=revision_id,
                 source_uri=source_uri,
             )
             if queued is not None:
@@ -750,6 +770,9 @@ def _capture_saved_figure(
         targets = declared_targets(
             session_id=_unrefused_session_target(session, resolved_project_id)
         )
+        if targets:
+            # The active session is a checkout or shell default.
+            base_metadata[DECLARED_TARGET_SOURCE_KEY] = DECLARED_TARGET_SOURCE_CONFIG_DEFAULT
         try:
             # Clamp the capture request without mutating the shared client's
             # timeout: pass a per-request timeout so concurrent captures cannot
@@ -757,75 +780,18 @@ def _capture_saved_figure(
             capture_timeout = _clamped_timeout(
                 getattr(getattr(resolved_client, "_client", None), "timeout", None)
             )
-            preview = _preview_payload(
-                fig=fig,
-                path=resolved_path,
-                full_payload=full_payload,
-                full_size_bytes=file_size,
-                max_bytes=preview_max_bytes,
-                source_uri=source_uri,
-                content_hash=content_hash,
-            )
-            upload_metadata = dict(base_metadata)
-            upload_metadata.update(
-                {
-                    f"{kind}_no_preview": preview.no_preview,
-                    f"{kind}_preview_size_bytes": preview.size_bytes,
-                    f"{kind}_review_bytes_stale": False,
-                }
-            )
-            if targets:
-                # A checkout-wide (or shell-wide) session is a bounded default,
-                # not a per-capture choice, so it carries the weaker label.
-                upload_metadata[DECLARED_TARGET_SOURCE_KEY] = DECLARED_TARGET_SOURCE_CONFIG_DEFAULT
-
-            def upload_as(capture_id: str) -> _Upload:
-                def upload(
-                    metadata: dict[str, NoteMetadataScalar], upload_targets: list[EntityRef]
-                ) -> tuple[LTRecord, int]:
-                    return resolved_client._upload_note_file_payload_with_status(
-                        project_id=resolved_project_id,
-                        path=preview.path,
-                        payload=preview.payload,
-                        metadata=metadata,
-                        status="staged",
-                        content_type=preview.content_type,
-                        client_capture_id=capture_id,
-                        targets=upload_targets,
-                        timeout=capture_timeout,
-                    )
-
-                return upload
-
-            upload = upload_as(client_capture_id)
-
+            preview = prepare_preview()
             try:
-                note, status_code, upload_metadata = _upload_with_session_fallback(
-                    upload,
-                    metadata=upload_metadata,
-                    targets=targets,
+                return _deliver_capture(
+                    resolved_client,
                     project_id=resolved_project_id,
                     kind=kind,
+                    preview=preview,
+                    targets=targets,
+                    result_defaults=result_defaults,
+                    revision_id=revision_id,
+                    capture_timeout=capture_timeout,
                 )
-            except LTConflictError as conflict:
-                # A re-capture under the same capture id differs from the first
-                # upload at least in its observed-at time, so the server refuses
-                # the replay; coalesce into the note that capture id made.
-                existing_note = (
-                    _existing_capture_note(
-                        resolved_client,
-                        endpoint_key=endpoint_key,
-                        project_id=resolved_project_id,
-                        client_capture_id=client_capture_id,
-                        content_hash=content_hash,
-                        timeout=capture_timeout,
-                    )
-                    if CAPTURE_ID_REUSE_MESSAGE in str(conflict.error_message or conflict)
-                    else None
-                )
-                if existing_note is None:
-                    raise
-                note, status_code = existing_note, 200
             except Exception as exc:
                 if not _is_transport_failure(exc):
                     raise
@@ -840,10 +806,12 @@ def _capture_saved_figure(
                     session=session,
                     client_capture_id=client_capture_id,
                     content_hash=content_hash,
-                    size_bytes=file_size,
                     metadata=base_metadata,
                     reason=str(exc),
-                    payload=payload,
+                    preview=preview,
+                    preview_max_bytes=preview_max_bytes,
+                    in_memory=payload is not None,
+                    revision_id=revision_id,
                     source_uri=source_uri,
                 )
                 if queued is None:
@@ -862,55 +830,6 @@ def _capture_saved_figure(
                         "queued_event": str(queued),
                     }
                 )
-            # The endpoint answered: close any open breaker for it.
-            _close_circuit(endpoint_key)
-            _remember_capture_note(endpoint_key, resolved_project_id, client_capture_id, note)
-            if status_code == 200 and not _note_is_staged(note):
-                revision_id = _client_capture_id(
-                    resolved_path, logical_id=logical_id, content_hash=content_hash, kind=kind
-                )
-                if _stored_content_hash(note) not in {"", content_hash} and (
-                    revision_id != client_capture_id
-                ):
-                    # The note a person committed or archived stays as it is;
-                    # the new bytes enter review as their own staged capture.
-                    return _capture_curated_revision(
-                        client=resolved_client,
-                        upload=upload_as(revision_id),
-                        curated=note,
-                        revision_id=revision_id,
-                        upload_metadata=upload_metadata,
-                        targets=targets,
-                        endpoint_key=endpoint_key,
-                        project_id=resolved_project_id,
-                        result_defaults=result_defaults,
-                        content_hash=content_hash,
-                        no_preview=preview.no_preview,
-                        kind=kind,
-                        timeout=capture_timeout,
-                    )
-            if status_code == 200:
-                return _coalesced_result(
-                    client=resolved_client,
-                    note=note,
-                    result_defaults=result_defaults,
-                    current_metadata=upload_metadata,
-                    content_hash=content_hash,
-                    source_uri=source_uri,
-                    source_external_id=client_capture_id,
-                    no_preview=preview.no_preview,
-                    kind=kind,
-                    timeout=capture_timeout,
-                )
-            return FigureCaptureResult(
-                **{
-                    **result_defaults,
-                    "action": "imported",
-                    "metadata": upload_metadata,
-                    "note": note,
-                    "no_preview": preview.no_preview,
-                }
-            )
         finally:
             if close_client:
                 resolved_client.close()
@@ -934,6 +853,130 @@ def _capture_saved_figure(
 
 
 _Upload = Callable[[dict[str, NoteMetadataScalar], list[EntityRef]], tuple[LTRecord, int]]
+
+
+def _deliver_capture(
+    client: LabTracker,
+    *,
+    project_id: str,
+    kind: str,
+    preview: _PreviewPayload,
+    targets: list[EntityRef],
+    result_defaults: dict[str, Any],
+    revision_id: str,
+    capture_timeout: Any = None,
+) -> FigureCaptureResult:
+    """Apply the same review and revision rules to a live save or a queued one."""
+
+    endpoint_key = _capture_endpoint_key(client)
+    source_uri = result_defaults["source_uri"]
+    client_capture_id = result_defaults["client_capture_id"]
+    content_hash = result_defaults["content_hash"]
+    upload_metadata = dict(result_defaults["metadata"])
+    upload_metadata.update(
+        {
+            f"{kind}_no_preview": preview.no_preview,
+            f"{kind}_preview_size_bytes": preview.size_bytes,
+            f"{kind}_review_bytes_stale": False,
+            f"{kind}_observed_at_current": upload_metadata["evidence_source_observed_at"],
+        }
+    )
+
+    def upload_as(capture_id: str) -> _Upload:
+        def upload(
+            metadata: dict[str, NoteMetadataScalar], upload_targets: list[EntityRef]
+        ) -> tuple[LTRecord, int]:
+            return client._upload_note_file_payload_with_status(
+                project_id=project_id,
+                path=preview.path,
+                payload=preview.payload,
+                metadata=metadata,
+                status="staged",
+                content_type=preview.content_type,
+                client_capture_id=capture_id,
+                targets=upload_targets,
+                timeout=capture_timeout,
+            )
+
+        return upload
+
+    upload = upload_as(client_capture_id)
+
+    try:
+        note, status_code, upload_metadata = _upload_with_session_fallback(
+            upload,
+            metadata=upload_metadata,
+            targets=targets,
+            project_id=project_id,
+            kind=kind,
+        )
+    except LTConflictError as conflict:
+        # A re-capture under the same capture id differs from the first
+        # upload at least in its observed-at time, so the server refuses
+        # the replay; coalesce into the note that capture id made.
+        existing_note = (
+            _existing_capture_note(
+                client,
+                endpoint_key=endpoint_key,
+                project_id=project_id,
+                client_capture_id=client_capture_id,
+                content_hash=content_hash,
+                timeout=capture_timeout,
+            )
+            if CAPTURE_ID_REUSE_MESSAGE in str(conflict.error_message or conflict)
+            else None
+        )
+        if existing_note is None:
+            raise
+        note, status_code = existing_note, 200
+    # The endpoint answered: close any open breaker for it.
+    _close_circuit(endpoint_key)
+    _remember_capture_note(endpoint_key, project_id, client_capture_id, note)
+    if (
+        status_code == 200
+        and not _note_is_staged(note)
+        and _stored_content_hash(note) not in {"", content_hash}
+        and revision_id != client_capture_id
+    ):
+        # The note a person committed or archived stays as it is;
+        # the new bytes enter review as their own staged capture.
+        return _capture_curated_revision(
+            client=client,
+            upload=upload_as(revision_id),
+            curated=note,
+            revision_id=revision_id,
+            upload_metadata=upload_metadata,
+            targets=targets,
+            endpoint_key=endpoint_key,
+            project_id=project_id,
+            result_defaults=result_defaults,
+            content_hash=content_hash,
+            no_preview=preview.no_preview,
+            kind=kind,
+            timeout=capture_timeout,
+        )
+    if status_code == 200:
+        return _coalesced_result(
+            client=client,
+            note=note,
+            result_defaults=result_defaults,
+            current_metadata=upload_metadata,
+            content_hash=content_hash,
+            source_uri=source_uri,
+            source_external_id=client_capture_id,
+            no_preview=preview.no_preview,
+            kind=kind,
+            timeout=capture_timeout,
+        )
+    return FigureCaptureResult(
+        **{
+            **result_defaults,
+            "action": "imported",
+            "metadata": upload_metadata,
+            "note": note,
+            "no_preview": preview.no_preview,
+        }
+    )
 
 
 def _note_is_staged(note: Mapping[str, Any]) -> bool:
@@ -1076,6 +1119,13 @@ def _existing_capture_note(
     return None
 
 
+def _capture_instant(value: object) -> datetime | None:
+    if isinstance(value, str):
+        with suppress(ValueError, OSError, OverflowError):
+            return datetime.fromisoformat(value.replace("Z", "+00:00")).astimezone(timezone.utc)
+    return None
+
+
 def _coalesced_result(
     *,
     client: LabTracker,
@@ -1095,14 +1145,31 @@ def _coalesced_result(
     stale_review_bytes = bool(existing_hash and existing_hash != content_hash)
     # Only a staged note is ever patched: a capture never rewrites a note a
     # person committed or archived (the caller files new bytes separately).
-    if not stale_review_bytes or not _note_is_staged(note):
+    current_hash = existing_metadata.get(f"{kind}_content_hash_current") or existing_hash
+    # Delivery can lag capture. A delayed event must not rewind the current
+    # digest, including when the most recent save restored the review bytes.
+    time_key = f"{kind}_observed_at_current"
+    previous = _capture_instant(
+        existing_metadata.get(time_key) or existing_metadata.get("evidence_source_observed_at")
+    )
+    incoming = _capture_instant(current_metadata.get(time_key))
+    older = previous is not None and incoming is not None and incoming <= previous
+    if older:
+        stale_review_bytes = bool(existing_hash and current_hash != existing_hash)
+    if (
+        not _note_is_staged(note)
+        or not existing_hash
+        or older
+        or (current_hash == content_hash and previous is None)
+    ):
         return FigureCaptureResult(
             **{
                 **result_defaults,
                 "action": "coalesced",
-                "metadata": current_metadata,
+                "metadata": existing_metadata if older else current_metadata,
                 "note": note,
                 "no_preview": no_preview,
+                "stale_review_bytes": stale_review_bytes,
             }
         )
     merged_metadata = _merge_current_metadata(
@@ -1111,7 +1178,7 @@ def _coalesced_result(
         content_hash=content_hash,
         source_uri=source_uri,
         source_external_id=source_external_id,
-        stale_review_bytes=True,
+        stale_review_bytes=stale_review_bytes,
         kind=kind,
     )
     try:
@@ -1128,7 +1195,7 @@ def _coalesced_result(
                 "metadata": merged_metadata,
                 "note": note,
                 "no_preview": no_preview,
-                "stale_review_bytes": True,
+                "stale_review_bytes": stale_review_bytes,
                 "reason": "metadata_patch_failed",
                 "errors": [str(exc)],
             }
@@ -1140,7 +1207,7 @@ def _coalesced_result(
             "metadata": merged_metadata,
             "note": note,
             "no_preview": no_preview,
-            "stale_review_bytes": True,
+            "stale_review_bytes": stale_review_bytes,
         }
     )
 
@@ -1224,6 +1291,13 @@ def _merge_current_metadata(
         if isinstance(value, (str, bool, int, float))
     }
     for key, value in current_metadata.items():
+        # The note's targets still belong to its first save. A later edit
+        # can update the current bytes, but it cannot relabel those links.
+        if (
+            key.startswith(("capture_session_", "watch_session_"))
+            or key == DECLARED_TARGET_SOURCE_KEY
+        ):
+            continue
         if key.startswith("evidence_") and key in merged:
             continue
         if key in first_capture_keys and key in merged:
@@ -1357,14 +1431,16 @@ def _capture_outbox_enabled() -> bool:
     return os.getenv(CAPTURE_OUTBOX_ENV, "1").strip().lower() not in {"0", "false", "no", "off"}
 
 
-def _queue_project_id(client: LabTracker | None, bound_project_id: str | None) -> str | None:
+def _queue_project_id(
+    client: LabTracker | None, bound_project_id: str | None, endpoint_key: str | None
+) -> str | None:
     """The project a queued capture names: the resolved one, else the default."""
 
     if bound_project_id:
         return str(bound_project_id)
-    if client is not None and getattr(client, "default_project_id", None):
-        return str(client.default_project_id)
-    return load_connection_profile().get("default_project_id") or None
+    if client is not None:
+        return client.default_project_id
+    return load_connection_profile(base_url=endpoint_key).get("default_project_id")
 
 
 def _unrefused_session_target(
@@ -1505,19 +1581,21 @@ def _queue_capture_offline(
     session: Mapping[str, Any] | None,
     client_capture_id: str,
     content_hash: str,
-    size_bytes: int,
     metadata: Mapping[str, NoteMetadataScalar],
     reason: str,
-    payload: bytes | None = None,
-    source_uri: str | None = None,
+    preview: _PreviewPayload,
+    preview_max_bytes: int,
+    in_memory: bool,
+    revision_id: str,
+    source_uri: str,
 ) -> Path | None:
     """Write the capture as a watch-outbox event so a later sync delivers it.
 
     Returns the event path, or ``None`` when queueing is disabled, no project
     is known, or the outbox cannot be written (never raises: the figure was
     already saved to disk and the caller reports a plain failure instead).
-    In-memory ``payload`` bytes (an inline display) are first written to the
-    outbox's ``blobs/`` folder, the only file such a capture ever creates.
+    Inline displays and generated previews have no file to verify later.
+    Keep only the bytes we planned to upload in the outbox's blobs folder.
     """
 
     if not _capture_outbox_enabled() or not project_id:
@@ -1536,8 +1614,12 @@ def _queue_capture_offline(
         except ValueError:
             relative_path = path.name
         title = path.name
-        if payload is not None:
-            path = _queued_payload_file(config.outbox_path(), payload, content_hash, path.suffix)
+        upload_hash = content_hash
+        if in_memory or preview.path != path:
+            upload_hash = _bytes_sha256(preview.payload)
+            path = _queued_payload_file(
+                config.outbox_path(), preview.payload, upload_hash, preview.path.suffix
+            )
         extra = {
             str(key): value
             for key, value in metadata.items()
@@ -1550,16 +1632,17 @@ def _queue_capture_offline(
             capture_kind=kind,
             adapter=f"lab-tracker-client-{kind}",
             sink=watch_capture.SINK_STAGED_NOTE,
+            observed_at=str(metadata["evidence_source_observed_at"]),
             source={
                 "provider": f"local-{kind}",
-                "uri": source_uri or path.resolve().as_uri(),
+                "uri": source_uri,
                 "external_id": client_capture_id,
                 "path": str(path.resolve()),
                 "root": str(root),
                 "root_uri": root.as_uri(),
                 "relative_path": relative_path,
-                "content_hash": content_hash,
-                "size_bytes": int(size_bytes),
+                "content_hash": upload_hash,
+                "size_bytes": preview.size_bytes,
                 "mtime": path.stat().st_mtime,
                 # The session (if any) is the active context: the sync
                 # verifies it against the project and labels the target
@@ -1573,6 +1656,10 @@ def _queue_capture_offline(
                 "status": "staged",
                 "metadata": extra,
                 "client_capture_id": client_capture_id,
+                "revision_id": revision_id,
+                "preview_name": preview.path.name,
+                "preview_max_bytes": int(preview_max_bytes),
+                "no_preview": preview.no_preview,
                 "queue_reason": reason[:500],
             },
         )
@@ -1583,6 +1670,77 @@ def _queue_capture_offline(
             f"Lab Tracker could not queue the {kind} capture offline: {exc}",
         )
         return None
+
+
+def sync_queued_capture(
+    client: LabTracker,
+    *,
+    project_id: str,
+    event: Mapping[str, Any],
+    source_payload: bytes,
+    metadata: dict[str, NoteMetadataScalar],
+    targets: list[EntityRef],
+) -> FigureCaptureResult:
+    """Deliver only the bytes verified by watch, retaining the original's digest."""
+
+    source, payload = event["source"], event["payload"]
+    kind = str(event["capture_kind"])
+    capture_id = str(payload["client_capture_id"])
+    source_uri = str(source["uri"])
+    title = Path(payload["title"]).name
+    content_hash = str(metadata.get(f"{kind}_content_hash_current") or source["content_hash"])
+    max_bytes = int(payload.get("preview_max_bytes", FIGURE_PREVIEW_MAX_BYTES))
+    if payload.get("preview_name") and len(source_payload) <= max_bytes:
+        name = Path(payload["preview_name"]).name
+        preview = _PreviewPayload(
+            path=Path(name),
+            payload=source_payload,
+            content_type=mimetypes.guess_type(name)[0] or "application/octet-stream",
+            no_preview=bool(payload.get("no_preview")),
+        )
+    else:
+        # Older clients queued the entire original, even above the preview limit.
+        preview = _preview_payload(
+            fig=None,
+            path=Path(title),
+            full_payload=source_payload,
+            full_size_bytes=int(metadata.get(f"{kind}_full_size_bytes", len(source_payload))),
+            max_bytes=max_bytes,
+            source_uri=source_uri,
+            content_hash=content_hash,
+        )
+    evidence = build_evidence_metadata(
+        source_provider=str(source["provider"]),
+        source_uri=source_uri,
+        source_external_id=capture_id,
+        content_hash=content_hash,
+        capture_kind=kind,
+        adapter=str(event["adapter"]),
+        title=title,
+        observed_at=str(event["observed_at"]),
+        metadata=metadata,
+    )
+    result = _deliver_capture(
+        client,
+        project_id=project_id,
+        kind=kind,
+        preview=preview,
+        targets=targets,
+        revision_id=payload.get("revision_id") or _bounded_capture_id(
+            f"{capture_id}:{content_hash[:12]}"
+        ),
+        result_defaults={
+            "path": source["path"],
+            "source_external_id": capture_id,
+            "source_uri": source_uri,
+            "content_hash": content_hash,
+            "metadata": evidence,
+            "client_capture_id": capture_id,
+        },
+    )
+    if result.errors:
+        raise LTValidationError("; ".join(result.errors))
+    return result
 
 
 def _queued_payload_file(outbox: Path, payload: bytes, content_hash: str, suffix: str) -> Path:
@@ -1656,6 +1814,10 @@ def _client_capture_id(
     base = f"{kind}:{cleaned}"
     if content_hash:
         base = f"{base}:{content_hash[:12]}"
+    return _bounded_capture_id(base)
+
+
+def _bounded_capture_id(base: str) -> str:
     if len(base) <= 120:
         return base
     suffix = hashlib.sha256(base.encode("utf-8")).hexdigest()[:12]
@@ -1666,7 +1828,9 @@ def _project_relative_path(path: Path) -> str:
     resolved = path.resolve()
     with suppress(ValueError, OSError):
         return resolved.relative_to(Path.cwd().resolve()).as_posix()
-    return path.name
+    # A script may capture two siblings with the same filename. Outside
+    # the working directory the resolved URI is independent of the caller.
+    return resolved.as_uri()
 
 
 def _capture_context_logical_id(
@@ -1675,10 +1839,28 @@ def _capture_context_logical_id(
     root: Path,
     logical_prefix: str | None,
 ) -> str:
-    with suppress(ValueError, OSError):
-        relative = path.resolve().relative_to(root.resolve()).as_posix()
-        return f"{logical_prefix.strip('/')}/{relative}" if logical_prefix else relative
-    return f"{logical_prefix.strip('/')}/{path.name}" if logical_prefix else path.name
+    if logical_prefix is None:
+        return path.as_uri()
+    relative = path.relative_to(root).as_posix()
+    return f"{logical_prefix.strip('/')}/{relative}" if logical_prefix else relative
+
+
+def _read_capture_file(path: Path, root: Path | None) -> tuple[int, bytes | None, str]:
+    """Confine context reads even if a link replaces a file after the scan."""
+
+    handle = open_regular_file_within(root, path) if root is not None else open_regular_file(path)
+    with handle:
+        size = os.fstat(handle.fileno()).st_size
+        if size > FIGURE_UPLOAD_MAX_BYTES:
+            # Oversized artifacts need a streaming hash for the pointer note.
+            digest = hashlib.sha256()
+            for block in iter(lambda: handle.read(1024 * 1024), b""):
+                digest.update(block)
+            return size, None, digest.hexdigest()
+        payload = handle.read(size)
+        if len(payload) != size or handle.read(1):
+            raise LTValidationError(f"File changed during capture: {path}")
+        return size, payload, _bytes_sha256(payload)
 
 
 _SNAPSHOT_SKIP_DIRS = frozenset(
@@ -1686,25 +1868,26 @@ _SNAPSHOT_SKIP_DIRS = frozenset(
 )
 
 
-def _snapshot_file_mtimes(
+def _snapshot_files(
     root: Path,
     patterns: Iterable[str],
     *,
     recursive: bool,
-) -> dict[Path, int]:
-    snapshot: dict[Path, int] = {}
+) -> _FileSnapshot:
+    snapshot: _FileSnapshot = {}
     for pattern in patterns:
         iterator = root.rglob(pattern) if recursive else root.glob(pattern)
         for path in iterator:
             if _SNAPSHOT_SKIP_DIRS.intersection(path.parts):
                 continue
             try:
-                stat_result = path.stat()
-                # Regular files only: skip dirs, FIFOs, sockets, devices — a
-                # read on a FIFO would block the capture forever.
-                if stat.S_ISREG(stat_result.st_mode):
-                    snapshot[path.resolve()] = stat_result.st_mtime_ns
-            except OSError:
+                info = path.lstat()
+                # The root is already resolved. Skip links and paths that
+                # traverse them, including patterns naming a linked folder.
+                if stat.S_ISREG(info.st_mode) and path.resolve() == path:
+                    # Copies and atomic replacements can preserve mtime.
+                    snapshot[path] = (info.st_mtime_ns, info.st_size, info.st_ino, info.st_ctime_ns)
+            except (OSError, RuntimeError):
                 continue
     return snapshot
 

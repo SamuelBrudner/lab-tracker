@@ -163,7 +163,7 @@ function QuestionPanel({
   questionHypothesis,
   questionParentIds = [],
   onQuestionTextChange,
-  onRestoreQuestionText,
+  onRestoreQuestion,
   onQuestionTypeChange,
   onQuestionHypothesisChange,
   onQuestionParentIdsChange,
@@ -177,6 +177,9 @@ function QuestionPanel({
     baseline: "",
     key: selectedProjectId ? `question-text:${selectedProjectId}` : "",
     value: questionText,
+    fields: questionText || questionHypothesis || questionParentIds.length
+      ? { questionType, questionHypothesis, questionParentIds }
+      : null,
   });
   const { questionById } = buildQuestionHierarchy(questions);
   const parentSelectSize = Math.max(3, Math.min(6, questions.length || 3));
@@ -189,14 +192,14 @@ function QuestionPanel({
         creation.
       </p>
 
-      <form className="form" onSubmit={onCreateQuestion}>
+      <form className="form" onSubmit={questionDraft.onSubmit(onCreateQuestion)}>
         <DraftRecoveryNotice
           label="an unsaved question"
           savedAt={questionDraft.recoveredAt}
           onRestore={() => {
             const restored = questionDraft.restore();
-            if (restored !== null && onRestoreQuestionText) {
-              onRestoreQuestionText(restored);
+            if (restored !== null && onRestoreQuestion) {
+              onRestoreQuestion(restored, questionDraft.recoveredFields);
             }
           }}
           onDiscard={questionDraft.discard}

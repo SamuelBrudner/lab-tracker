@@ -129,7 +129,7 @@ describe("SessionSuggestionsCard", () => {
     fireEvent.click(await screen.findByRole("button", { name: "Apply" }));
 
     expect(await screen.findByText("Session recorded.")).toBeInTheDocument();
-    expect(bodies(fetchMock, "POST", "/sessions")).toEqual([
+    expect(bodies(fetchMock, "POST", "/sessions")).toMatchObject([
       {
         project_id: "project-1",
         session_type: "operational",

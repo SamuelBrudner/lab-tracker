@@ -70,8 +70,6 @@ SESSION_RESOLUTION_LATEST = "latest_active"
 SESSION_RESOLUTION_NONE = "none_active"
 HINT_MAX_CHARS = 500
 FILENAME_MAX_CHARS = 120
-# Active sessions scanned to resolve "latest"; a person rarely has more open.
-_LATEST_SESSION_SCAN_LIMIT = 200
 # Small recordings stay in memory; longer ones spill to a temporary file.
 _SPOOL_MEMORY_BYTES = 1024 * 1024
 # Recorder apps often send application/octet-stream; the file extension names
@@ -148,7 +146,13 @@ def build_voice_capture_router(api: LabTrackerAPI) -> APIRouter:
         request_api = api_from_request(request, api)
         await run_in_threadpool(_authorize_voice_capture, request, request_api, project_id, actor)
         target_session_id, resolution = await run_in_threadpool(
-            _resolve_session_target, request, actor, project_id, session_id
+            _resolve_session_target,
+            request,
+            request_api,
+            actor,
+            project_id,
+            session_id,
+            client_capture_id,
         )
         with tempfile.SpooledTemporaryFile(max_size=_SPOOL_MEMORY_BYTES) as spool:
             await _spool_bounded_body(request, spool, max_bytes=max_bytes)
@@ -232,32 +236,47 @@ def _authorize_voice_capture(
 
 def _resolve_session_target(
     request: Request,
+    request_api: LabTrackerAPI,
     actor: AuthContext,
     project_id: UUID,
     session_ref: str | None,
+    client_capture_id: str | None,
 ) -> tuple[UUID | None, str]:
     reference = (session_ref or "").strip()
     if not reference:
         return None, ""
     if reference.lower() == LATEST_SESSION:
+        # Replay the original decision, even if a new session has started.
+        # The normal upload path still compares the audio and request metadata.
+        if client_capture_id:
+            prior = request_api.find_note_by_client_capture_id(
+                project_id, client_capture_id, actor=actor
+            )
+            if (
+                prior is not None
+                and prior.created_by_user_id == actor.user_id
+                and prior.metadata.get("capture_channel") == CAPTURE_CHANNEL_SHORTCUT
+            ):
+                resolution = prior.metadata.get("capture_session_resolution")
+                if resolution == SESSION_RESOLUTION_NONE:
+                    return None, SESSION_RESOLUTION_NONE
+                if resolution == SESSION_RESOLUTION_LATEST:
+                    for target in prior.targets:
+                        if target.entity_type == EntityType.SESSION:
+                            return target.entity_id, SESSION_RESOLUTION_LATEST
         page = handlers_from_request(request).catalogs.list_sessions(
             actor=actor,
             project_id=project_id,
             status="active",
             session_type=None,
-            limit=_LATEST_SESSION_SCAN_LIMIT,
+            created_by=str(actor.user_id),
+            recent_first=True,
+            limit=1,
             offset=0,
         )
-        own = [
-            session
-            for session in page.items
-            if session.created_by_user_id is not None
-            and str(session.created_by_user_id) == str(actor.user_id)
-        ]
-        if not own:
+        if not page.items:
             return None, SESSION_RESOLUTION_NONE
-        latest = max(own, key=lambda session: session.started_at)
-        return latest.session_id, SESSION_RESOLUTION_LATEST
+        return page.items[0].session_id, SESSION_RESOLUTION_LATEST
     try:
         return UUID(reference), SESSION_RESOLUTION_EXPLICIT
     except ValueError as exc:

@@ -51,7 +51,9 @@ from lab_tracker.capture_channels.common import (
     EVIDENCE_SOURCE_EXTERNAL_ID_KEY,
     EVIDENCE_SOURCE_PROVIDER_KEY,
     EVIDENCE_TITLE_KEY,
+    MAX_CAPTURE_TEXT_CHARS,
     MAX_TITLE_CHARS,
+    BoundedText,
     UserDirectory,
     bound_text,
     bound_value,
@@ -314,8 +316,8 @@ def strip_quoted_reply(text: str) -> str:
     Cut only (a) at an explicit ``-----Original Message-----`` marker, (b) at an
     Outlook underscore rule followed by a ``From:`` line, or (c) at an
     ``On … wrote:`` header when every non-blank line after it is ``>``-quoted.
-    Trailing ``>`` lines are then removed. Interleaved replies are kept whole,
-    and a message that would become empty is returned unstripped.
+    A line starting with ``>`` alone may be a measurement. Keep it unless
+    the reply has a recognizable header.
     """
 
     lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
@@ -354,10 +356,7 @@ def strip_quoted_reply(text: str) -> str:
                 if rest < count and quoted_from[rest]:
                     cut = index
                     break
-    kept = lines[:cut]
-    while kept and (not kept[-1].strip() or kept[-1].lstrip().startswith(">")):
-        kept.pop()
-    stripped = "\n".join(kept).strip()
+    stripped = "\n".join(lines[:cut]).strip()
     return stripped or text.strip()
 
 
@@ -564,10 +563,15 @@ def _stage_for_project(
 ) -> int:
     """Stage the text note and its file notes; return how many notes were created."""
 
-    stored = [a for a in parsed.attachments if a.storable(max_bytes=max_attachment_bytes)][
-        :MAX_STORED_ATTACHMENTS
-    ]
-    pointers = [a for a in parsed.attachments if a not in stored][:MAX_POINTER_ATTACHMENTS]
+    stored: list[Attachment] = []
+    pointers: list[Attachment] = []
+    for attachment in parsed.attachments:
+        if len(stored) < MAX_STORED_ATTACHMENTS and attachment.storable(
+            max_bytes=max_attachment_bytes
+        ):
+            stored.append(attachment)
+        elif len(pointers) < MAX_POINTER_ATTACHMENTS:
+            pointers.append(attachment)
     bundle_id = (
         stable_key("email-bundle", parsed.message_key, str(project_id), length=24)
         if stored
@@ -577,7 +581,7 @@ def _stage_for_project(
     base = _base_metadata(parsed, bundle_id=bundle_id)
     created = 0
     if api.find_note_by_client_capture_id(project_id, text_key, actor=principal) is None:
-        body = bound_text(_note_text(parsed, pointers=pointers))
+        body = _note_text(parsed, pointers=pointers)
         metadata = {
             **base,
             EVIDENCE_CAPTURE_KIND_KEY: "text",
@@ -644,18 +648,25 @@ def _base_metadata(parsed: ParsedEmail, *, bundle_id: str | None) -> dict[str, N
     return metadata
 
 
-def _note_text(parsed: ParsedEmail, *, pointers: list[Attachment]) -> str:
+def _note_text(parsed: ParsedEmail, *, pointers: list[Attachment]) -> BoundedText:
     sections = [parsed.subject or "(no subject)"]
     if parsed.body:
         sections.append(parsed.body)
-    if pointers:
-        lines = ["Attachments recorded as pointers only (not stored in Lab Tracker):"]
-        lines.extend(
-            f"- {a.filename} ({a.content_type}, {len(a.payload)} bytes, sha256 {a.sha256})"
-            for a in pointers
+    text = "\n\n".join(sections)
+    if not pointers:
+        return bound_text(text)
+    # At most 280 characters for the name and type leaves room for each size
+    # and full digest, even with 20 pointers in an 8,000-character note.
+    lines = ["Attachments recorded as pointers only (not stored in Lab Tracker):"]
+    for attachment in pointers:
+        name = attachment.filename
+        mime = bound_value(attachment.content_type, limit=280 - len(name))
+        lines.append(
+            f"- {name} ({mime}, {len(attachment.payload)} bytes, sha256 {attachment.sha256})"
         )
-        sections.append("\n".join(lines))
-    return "\n\n".join(sections)
+    footer = "\n\n" + "\n".join(lines)
+    body = bound_text(text, limit=MAX_CAPTURE_TEXT_CHARS - len(footer))
+    return BoundedText(body.text + footer, body.truncated, body.original_chars + len(footer))
 
 
 # --------------------------------------------------------------------------- IMAP
@@ -767,27 +778,31 @@ def _process_uid(
                 _logger.warning("Email capture could not parse message uid %s.", uid)
                 parsed = None
             outcome = MessageOutcome("rejected", "unparsable") if parsed is None else stage(parsed)
-        if outcome.processed:
-            _mark_processed(connection, uid, processed_folder=config.processed_folder)
+        if outcome.processed and not _mark_processed(
+            connection, uid, processed_folder=config.processed_folder
+        ):
+            return MessageOutcome("failed", "imap_error", notes_created=outcome.notes_created)
         return outcome
     except (OSError, imaplib.IMAP4.error):
         return MessageOutcome("failed", "imap_error")
 
 
-def _mark_processed(connection: ImapConnection, uid: str, *, processed_folder: str) -> None:
-    connection.uid("STORE", uid, "+FLAGS", "(\\Seen)")
-    if not processed_folder:
-        return
-    folder = _mailbox(processed_folder)
-    if "MOVE" in {str(cap).upper() for cap in getattr(connection, "capabilities", ())}:
-        status, _ = connection.uid("MOVE", uid, folder)
-        if status == "OK":
-            return
-    status, _ = connection.uid("COPY", uid, folder)
-    if status == "OK":
-        # Expunge is left to the server or operator so this never removes
-        # another client's deleted-but-unexpunged messages.
-        connection.uid("STORE", uid, "+FLAGS", "(\\Deleted)")
+def _mark_processed(connection: ImapConnection, uid: str, *, processed_folder: str) -> bool:
+    # A failed move must leave the source message visible to the next UNSEEN search.
+    flags = "(\\Seen)"
+    if processed_folder:
+        folder = _mailbox(processed_folder)
+        if "MOVE" in {str(cap).upper() for cap in getattr(connection, "capabilities", ())}:
+            status, _ = connection.uid("MOVE", uid, folder)
+            if status == "OK":
+                return True
+        status, _ = connection.uid("COPY", uid, folder)
+        if status != "OK":
+            return False
+        # Expunge is left to the server or operator.
+        flags = "(\\Seen \\Deleted)"
+    status, _ = connection.uid("STORE", uid, "+FLAGS", flags)
+    return status == "OK"
 
 
 def _tally(result: EmailPollResult, outcome: MessageOutcome) -> None:

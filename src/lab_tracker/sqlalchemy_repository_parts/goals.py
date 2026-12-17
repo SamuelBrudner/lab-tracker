@@ -4,13 +4,24 @@ from __future__ import annotations
 
 from uuid import UUID
 
-from sqlalchemy import and_, or_, select, tuple_
+from sqlalchemy import select, tuple_
 from sqlalchemy.orm import Session as OrmSession
-from sqlalchemy.orm import aliased
 
-from lab_tracker.db_models import GoalLinkModel, GoalModel
+from lab_tracker.db_models import (
+    AnalysisModel,
+    ClaimModel,
+    DatasetModel,
+    GoalLinkModel,
+    GoalModel,
+    NoteModel,
+    ProjectModel,
+    QuestionModel,
+    SessionModel,
+    VisualizationModel,
+)
+from lab_tracker.goal_scope_query import goal_project_scope
 from lab_tracker.models import EntityType, Goal, GoalLink
-from lab_tracker.repository import EntityRepository
+from lab_tracker.repository import GoalRepository
 from lab_tracker.sqlalchemy_mappers import (
     apply_goal_to_model,
     goal_from_model,
@@ -22,9 +33,31 @@ from lab_tracker.sqlalchemy_mappers import (
 from .common import apply_pagination, count_from_statement, replace_child_rows
 
 
-class SQLAlchemyGoalRepository(EntityRepository[Goal]):
+class SQLAlchemyGoalRepository(GoalRepository):
     def __init__(self, session: OrmSession) -> None:
         self._session = session
+
+    def existing_targets(
+        self, targets: set[tuple[EntityType, UUID]]
+    ) -> set[tuple[EntityType, UUID]]:
+        columns = {
+            EntityType.PROJECT: ProjectModel.project_id,
+            EntityType.QUESTION: QuestionModel.question_id,
+            EntityType.NOTE: NoteModel.note_id,
+            EntityType.SESSION: SessionModel.session_id,
+            EntityType.DATASET: DatasetModel.dataset_id,
+            EntityType.ANALYSIS: AnalysisModel.analysis_id,
+            EntityType.CLAIM: ClaimModel.claim_id,
+            EntityType.VISUALIZATION: VisualizationModel.viz_id,
+        }
+        self._session.flush()
+        found: set[tuple[EntityType, UUID]] = set()
+        for kind, column in columns.items():
+            ids = [target_id for target_type, target_id in targets if target_type == kind]
+            if ids:
+                rows = self._session.scalars(select(column).where(column.in_(ids)))
+                found.update((kind, target_id) for target_id in rows)
+        return found
 
     def link_map(self, goal_ids: list[str]) -> dict[str, list[GoalLink]]:
         link_map: dict[str, list[GoalLink]] = {}
@@ -92,6 +125,7 @@ class SQLAlchemyGoalRepository(EntityRepository[Goal]):
         *,
         project_id: UUID | None = None,
         project_ids: set[UUID] | None = None,
+        accessible_project_ids: set[UUID] | None = None,
         goal_type: str | None = None,
         status: str | None = None,
         target_entity_type: str | None = None,
@@ -105,13 +139,13 @@ class SQLAlchemyGoalRepository(EntityRepository[Goal]):
         stmt = select(GoalModel)
         count_stmt = select(GoalModel.goal_id)
         if project_id is not None:
-            project_clause = self._project_scope_clause({project_id})
-            stmt = stmt.where(project_clause)
-            count_stmt = count_stmt.where(project_clause)
-        elif project_ids is not None:
+            project_ids = {project_id}
+        if project_ids is not None:
             if not project_ids:
                 return [], 0
-            project_clause = self._project_scope_clause(project_ids)
+            project_clause = goal_project_scope(
+                project_ids, accessible_project_ids=accessible_project_ids
+            )
             stmt = stmt.where(project_clause)
             count_stmt = count_stmt.where(project_clause)
         if goal_type is not None:
@@ -146,21 +180,6 @@ class SQLAlchemyGoalRepository(EntityRepository[Goal]):
         total = count_from_statement(self._session, count_stmt)
         rows = list(self._session.scalars(apply_pagination(stmt, limit=limit, offset=offset)))
         return self.goals_from_rows(rows), total
-
-    def _project_scope_clause(self, project_ids: set[UUID]):
-        project_values = [str(project_id) for project_id in sorted(project_ids, key=str)]
-        project_link = aliased(GoalLinkModel)
-        project_link_goals = select(project_link.goal_id).where(
-            project_link.entity_type == EntityType.PROJECT.value,
-            project_link.entity_id.in_(project_values),
-        )
-        return or_(
-            GoalModel.project_id.in_(project_values),
-            and_(
-                GoalModel.project_id.is_(None),
-                GoalModel.goal_id.in_(project_link_goals),
-            ),
-        )
 
     def query_links(
         self,

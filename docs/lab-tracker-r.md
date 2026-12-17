@@ -31,12 +31,15 @@ lt setup autotrack --r --yes       # adds the managed block
 lt setup autotrack --r --uninstall --yes   # removes it, leaving the rest
 ```
 
+The preview shows only the managed block. Uninstall preserves the original
+line endings, including a missing final newline.
 The block goes into the file R reads as the user profile:
 `R_PROFILE_USER` when set, otherwise `~/.Rprofile` (on Windows, `R_USER` or
 `HOME`, else the Documents folder). It is delimited by
 `# --- BEGIN LAB TRACKER AUTOTRACK ...` / `# --- END LAB TRACKER AUTOTRACK ---`
-lines; everything outside them is left as it was, and a damaged pair of
-markers is refused rather than guessed around. A profile that is a symlink
+lines. Each marker must occupy a line of its own. If a marker appears in
+a string or a longer comment, setup leaves the file unchanged and asks you
+to check it. A profile that is a symlink
 (for example into a dotfiles repository) is edited at the file it points to,
 which the command reports as `rprofile_target`; the link itself is never
 replaced or deleted, and a link that points nowhere is refused. A `.Rprofile` in the folder R
@@ -138,7 +141,7 @@ A figure never lands in a default project it was not meant for.
 
 ## Tests
 
-`tests/test_r_autotrack.py` covers the profile block (install, update,
+`tests/capture/test_r_autotrack.py` covers the profile block (install, update,
 uninstall, dry-run, consent, damaged markers) everywhere. Where `Rscript` is
 installed it also starts real R sessions against the installed block (with a
 stand-in `lt` and with the real one) and runs the package's testthat suite

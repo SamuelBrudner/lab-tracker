@@ -17,22 +17,35 @@ from __future__ import annotations
 
 import csv
 import io
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from lab_tracker_client.pipeline_capture import PipelineRun
+from lab_tracker_client.pipeline_capture import PipelineRun, run_instant
 
 FAILED_STATES = frozenset({"FAILED", "ABORTED"})
 SUCCESS_STATES = frozenset({"COMPLETED", "CACHED"})
 MAX_DETAIL_PROCESSES = 40
 MAX_FAILED_TASKS_LISTED = 20
-# A trace larger than this is read from its tail only (one row per task attempt).
-MAX_TRACE_BYTES = 32 * 1024 * 1024
 
 
-@dataclass(frozen=True)
+def _time_bound(current: str | None, value: str, *, latest: bool) -> str | None:
+    """Compare instants, keeping the trace's original spelling for display."""
+
+    if not value or value == "-":
+        return current
+    if not current:
+        return value
+    previous, candidate = run_instant(current), run_instant(value)
+    if candidate is None:
+        return current
+    if previous is None or (candidate > previous if latest else candidate < previous):
+        return value
+    return current
+
+
+@dataclass(frozen=True, slots=True)
 class NextflowTask:
     """One task attempt (trace row)."""
 
@@ -44,6 +57,11 @@ class NextflowTask:
     submit: str = ""
     complete: str = ""
 
+    @property
+    def identity(self) -> tuple[str, str]:
+        # Different processes may use the very same sample name as a label.
+        return self.process, self.name
+
 
 @dataclass
 class NextflowTrace:
@@ -52,13 +70,10 @@ class NextflowTrace:
     tasks: list[NextflowTask] = field(default_factory=list)
 
     @property
-    def last_attempts(self) -> dict[str, NextflowTask]:
-        """Each task name's final attempt (retries replace earlier failures)."""
+    def last_attempts(self) -> dict[tuple[str, str], NextflowTask]:
+        """The final attempt of each named task within its process."""
 
-        latest: dict[str, NextflowTask] = {}
-        for task in self.tasks:
-            latest[task.name] = task
-        return latest
+        return {task.identity: task for task in self.tasks}
 
     @property
     def status_counts(self) -> dict[str, int]:
@@ -73,15 +88,17 @@ class NextflowTrace:
 
     @property
     def started_at(self) -> str | None:
-        values = sorted(task.submit for task in self.tasks if task.submit and task.submit != "-")
-        return values[0] if values else None
+        first = None
+        for task in self.tasks:
+            first = _time_bound(first, task.submit, latest=False)
+        return first
 
     @property
     def ended_at(self) -> str | None:
-        values = sorted(
-            task.complete for task in self.tasks if task.complete and task.complete != "-"
-        )
-        return values[-1] if values else None
+        last = None
+        for task in self.tasks:
+            last = _time_bound(last, task.complete, latest=True)
+        return last
 
     def derived_status(self) -> str:
         """``error`` if any task's last attempt failed, ``success`` if any ran, else unknown.
@@ -98,57 +115,53 @@ class NextflowTrace:
 def parse_trace(text: str) -> NextflowTrace:
     """Parse a Nextflow trace TSV (header row required)."""
 
-    reader = csv.DictReader(io.StringIO(text), delimiter="\t")
-    fields = {name.strip().lower() for name in reader.fieldnames or []}
-    if not {"name", "status"} <= fields:
+    return NextflowTrace(list(_tasks(io.StringIO(text))))
+
+
+def _tasks(lines: Iterable[str]) -> Iterator[NextflowTask]:
+    reader = csv.DictReader(lines, delimiter="\t")
+    reader.fieldnames = [name.strip().lower() for name in reader.fieldnames or []]
+    if not {"name", "status"}.issubset(reader.fieldnames):
         raise ValueError("a Nextflow trace needs at least the 'name' and 'status' columns")
-    trace = NextflowTrace()
     for row in reader:
-        cleaned = {str(key).strip().lower(): (value or "").strip() for key, value in row.items()}
-        name = cleaned.get("name", "")
+        name = (row.get("name") or "").strip()
         if not name:
             continue
-        trace.tasks.append(
-            NextflowTask(
-                name=name,
-                process=cleaned.get("process") or name.split(" (", 1)[0],
-                status=cleaned.get("status", "").upper(),
-                task_id=cleaned.get("task_id", ""),
-                exit=cleaned.get("exit", ""),
-                submit=cleaned.get("submit", ""),
-                complete=cleaned.get("complete", ""),
-            )
+        yield NextflowTask(
+            name=name,
+            process=(row.get("process") or "").strip() or name.split(" (", 1)[0],
+            status=(row.get("status") or "").strip().upper(),
+            task_id=(row.get("task_id") or "").strip(),
+            exit=(row.get("exit") or "").strip(),
+            submit=(row.get("submit") or "").strip(),
+            complete=(row.get("complete") or "").strip(),
         )
-    return trace
+
+
+def _file_tasks(path: str | Path) -> Iterator[NextflowTask]:
+    with Path(path).expanduser().open(encoding="utf-8", errors="replace", newline="") as handle:
+        yield from _tasks(handle)
 
 
 def read_trace(path: str | Path) -> NextflowTrace:
-    """Read and parse a trace file; a huge trace is read from its tail."""
+    """Read all attempts, including ones superseded by later retries."""
 
-    resolved = Path(path).expanduser()
-    with resolved.open("rb") as handle:
-        header = handle.readline()
-        size = handle.seek(0, 2)
-        start = max(len(header), size - MAX_TRACE_BYTES)
-        handle.seek(start)
-        data = handle.read()
-    if start > len(header):
-        data = data.split(b"\n", 1)[1] if b"\n" in data else b""
-    return parse_trace((header + data).decode("utf-8", errors="replace"))
+    return NextflowTrace(list(_file_tasks(path)))
 
 
-def trace_details(trace: NextflowTrace) -> list[str]:
+def trace_details(trace: NextflowTrace, *, retried: int = 0) -> list[str]:
     """Markdown lines summarizing the trace per process (bounded)."""
 
     per_process: dict[str, dict[str, int]] = {}
-    for task in trace.last_attempts.values():
+    latest = trace.last_attempts
+    for task in latest.values():
         counts = per_process.setdefault(task.process, {})
         counts[task.status] = counts.get(task.status, 0) + 1
     totals = ", ".join(
         f"{count} {state.lower()}" for state, count in sorted(trace.status_counts.items())
     )
-    lines = [f"- Tasks: {len(trace.last_attempts)} ({totals or 'none'})"]
-    retried = len(trace.tasks) - len(trace.last_attempts)
+    lines = [f"- Tasks: {len(latest)} ({totals or 'none'})"]
+    retried += len(trace.tasks) - len(latest)
     if retried:
         lines.append(f"- Retried attempts: {retried}")
     for process, counts in sorted(per_process.items())[:MAX_DETAIL_PROCESSES]:
@@ -181,10 +194,20 @@ def pipeline_run_from_trace(
 ) -> PipelineRun:
     """A :class:`PipelineRun` for a Nextflow run described by its trace file."""
 
-    trace = read_trace(trace_path)
+    # An early failure can still decide the run. Stream every row, retaining
+    # only each task's final attempt and the time range across all attempts.
+    latest: dict[tuple[str, str], NextflowTask] = {}
+    attempts = 0
+    first_submit = last_complete = None
+    for task in _file_tasks(trace_path):
+        latest[task.identity] = task
+        attempts += 1
+        first_submit = _time_bound(first_submit, task.submit, latest=False)
+        last_complete = _time_bound(last_complete, task.complete, latest=True)
+    trace = NextflowTrace(list(latest.values()))
     counts = trace.status_counts
     metadata: dict[str, str | int | float | bool] = {
-        "pipeline_nextflow_task_count": len(trace.last_attempts),
+        "pipeline_nextflow_task_count": len(latest),
         "pipeline_nextflow_failed_count": len(trace.failed_tasks),
         "pipeline_nextflow_cached_count": counts.get("CACHED", 0),
         "pipeline_nextflow_trace": Path(trace_path).name,
@@ -193,14 +216,14 @@ def pipeline_run_from_trace(
         engine="nextflow",
         status=status or trace.derived_status(),
         run_id=run_id,
-        started_at=started_at or trace.started_at,
-        ended_at=ended_at or trace.ended_at,
+        started_at=started_at or first_submit,
+        ended_at=ended_at or last_complete,
         inputs=inputs,
         outputs=outputs,
         logs=logs,
         label=label,
         summary=summary,
-        details=trace_details(trace),
+        details=trace_details(trace, retried=attempts - len(latest)),
         metadata=metadata,
         tags=tags,
     )

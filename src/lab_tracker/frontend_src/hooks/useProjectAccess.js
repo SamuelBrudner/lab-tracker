@@ -1,109 +1,83 @@
-import * as React from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 
 import { projects } from "../shared/gateways/index.js";
 
-const { useCallback, useEffect, useRef, useState } = React;
-
-function accessErrorMessage(err) {
-  return `Could not confirm your access to this project: ${
-    err?.message || "membership lookup failed."
-  }`;
-}
-
-function roleContributes(userRole, projectRole) {
-  return userRole === "admin" || projectRole === "contributor" || projectRole === "owner";
-}
-
-function roleManages(userRole, projectRole) {
-  return userRole === "admin" || projectRole === "owner";
-}
-
-/**
- * One boundary for project-scoped access, keyed to a specific projectId.
- *
- * Membership requests are sequenced with a request-id ref so a late response for
- * a previously-selected project can never overwrite the current one, and the
- * previous project's role is cleared immediately on any change so controls never
- * flash-authorize from stale state. While access is unknown (loading), the
- * derived permissions deny; only a resolved answer for THIS projectId grants
- * access. Global admins are owner-equivalent without waiting on the fetch. The
- * server remains the authorization backstop — this only governs UI affordances.
- */
-function useProjectAccess(projectId, { token, user, enabled = true } = {}) {
-  const userId = user?.user_id || "";
-  const userRole = user?.role || "";
-  const [state, setState] = useState({
-    projectId: null,
-    status: "idle",
-    role: "",
-    members: [],
-    error: "",
-  });
-  const requestIdRef = useRef(0);
+// The caller's effective role is independent of the paginated directory.
+// Only views displaying the directory need to load its pages.
+function useProjectAccess(projectId, { token, user, enabled = true, includeMembers = false } = {}) {
+  const [access, setAccess] = useState(null);
+  const [directory, setDirectory] = useState(null);
   const [reloadNonce, setReloadNonce] = useState(0);
   const refresh = useCallback(() => setReloadNonce((nonce) => nonce + 1), []);
+  const isAdmin = user?.role === "admin";
+  const userId = user?.user_id;
+  // Key both results to the current project and login. A previous role must
+  // stop granting access as soon as either changes, before effects run.
+  const scope = useMemo(
+    () => enabled && projectId ? { projectId, token, userId, isAdmin, reloadNonce } : null,
+    [enabled, projectId, token, userId, isAdmin, reloadNonce]
+  );
 
   useEffect(() => {
-    const requestId = (requestIdRef.current += 1);
-    if (!enabled || !projectId) {
-      setState({
-        projectId: projectId || null,
-        status: "idle",
-        role: "",
-        members: [],
-        error: "",
-      });
-      return undefined;
+    if (!scope || scope.isAdmin) {
+      return;
     }
-    // Drop the previous project's membership immediately so nothing derived from
-    // it survives into the new project's loading window.
-    setState({ projectId, status: "loading", role: "", members: [], error: "" });
     let canceled = false;
-    projects
-      .listMembers(projectId, { token })
-      .then(({ data }) => {
-        if (canceled || requestId !== requestIdRef.current) {
-          return; // a newer request (different project) superseded this one
+    projects.getAccess(scope.projectId, { token: scope.token })
+      .then((data) => {
+        if (data.project_id !== scope.projectId) {
+          throw new Error("Received access for a different project.");
         }
-        const members = Array.isArray(data) ? data : [];
-        const membership = members.find((member) => member.user_id === userId) || null;
-        setState({
-          projectId,
-          status: "ready",
-          role: membership?.role || "",
-          members,
-          error: "",
-        });
+        if (!canceled) {
+          setAccess({ scope, role: data.role });
+        }
       })
       .catch((err) => {
-        if (canceled || requestId !== requestIdRef.current) {
-          return;
+        if (!canceled) {
+          setAccess({
+            scope,
+            error: `Could not confirm your access to this project: ${err?.message || "membership lookup failed."}`,
+          });
         }
-        // Stay fail-closed (no role) but say so: a transient lookup failure
-        // must not silently look like a read-only membership.
-        setState({
-          projectId,
-          status: "error",
-          role: "",
-          members: [],
-          error: accessErrorMessage(err),
-        });
       });
     return () => {
       canceled = true;
     };
-  }, [projectId, token, userId, userRole, enabled, reloadNonce]);
+  }, [scope]);
 
-  const isReady = state.status === "ready" && state.projectId === projectId;
-  const isAdmin = userRole === "admin";
+  useEffect(() => {
+    if (!includeMembers || !scope) {
+      return;
+    }
+    let canceled = false;
+    projects.listMembers(scope.projectId, { token: scope.token })
+      .then(({ data }) => {
+        if (!canceled) {
+          setDirectory({ scope, members: data });
+        }
+      })
+      .catch((err) => {
+        if (!canceled) {
+          setDirectory({ scope, error: err.message || "Unable to load project members." });
+        }
+      });
+    return () => {
+      canceled = true;
+    };
+  }, [includeMembers, scope]);
+
+  const current = access?.scope === scope ? access : null;
+  const roster = includeMembers && directory?.scope === scope ? directory : null;
+  const role = isAdmin ? "owner" : current?.role || "";
   return {
-    projectId: state.projectId,
-    status: state.status,
-    role: state.role,
-    members: state.members,
-    error: state.projectId === projectId ? state.error : "",
-    canContribute: isAdmin || (isReady && roleContributes(userRole, state.role)),
-    canManage: isAdmin || (isReady && roleManages(userRole, state.role)),
+    projectId,
+    status: !scope ? "idle" : role ? "ready" : current?.error ? "error" : "loading",
+    role,
+    members: roster?.members || [],
+    membersError: roster?.error || "",
+    error: current?.error || "",
+    canContribute: role === "contributor" || role === "owner",
+    canManage: role === "owner",
     refresh,
   };
 }

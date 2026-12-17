@@ -36,7 +36,7 @@ from lab_tracker.services.analysis_service import AnalysisService
 from lab_tracker.services.base import BaseService, ServiceContext
 from lab_tracker.services.claim_service import ClaimService
 from lab_tracker.services.dataset_service import DatasetService
-from lab_tracker.services.note_service import NoteService
+from lab_tracker.services.note_service import NoteService, validate_note_creation
 from lab_tracker.services.project_authorization import ProjectAuthorizationPolicy
 from lab_tracker.services.project_service import ProjectService
 from lab_tracker.services.question_service import QuestionService
@@ -638,6 +638,7 @@ class EvidenceBundleService(BaseService):
                 loader=self.notes.get_note,
             )
             return
+        validate_note_creation(intent.status, dict(intent.metadata))
         if intent.targets is not None:
             for target in intent.targets:
                 try:
@@ -963,7 +964,25 @@ class EvidenceBundleService(BaseService):
             raise ConflictError(
                 "Evidence bundle idempotency key was already used with conflicting fields."
             )
-        return EvidenceBundleResult.from_record(record)
+        # A retry never recreates deleted work. Check only the stored IDs,
+        # since a valid edit after the original save can change the content.
+        result = EvidenceBundleResult.from_record(record)
+        ids = result.component_ids
+        for label, entity_id, loader in (
+            ("Source note", ids.source_note_id, self.notes.get_note),
+            ("Dataset", ids.dataset_id, self.datasets.get_dataset),
+            ("Analysis", ids.analysis_id, self.analyses.get_analysis),
+            ("Claim", ids.claim_id, self.claims.get_claim),
+        ):
+            if entity_id is not None:
+                self._project_component(
+                    entity_id=entity_id, project_id=record.project_id, label=label, loader=loader
+                )
+        if ids.visualization_id is not None:
+            self._visualization_in_project(
+                ids.visualization_id, record.project_id, label="Visualization"
+            )
+        return result
 
     def _fingerprint(self, command: RecordEvidenceBundleCommand) -> str:
         canonical = _canonical_command(command)

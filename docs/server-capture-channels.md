@@ -201,7 +201,8 @@ are never read.
   trailing quoted reply stripped conservatively — only at an explicit
   `-----Original Message-----`, an Outlook underscore rule followed by
   `From:`, or an `On … wrote:` line after which every line is `>`-quoted.
-  Interleaved replies are kept whole. At most the first 64 KiB of the text
+  Interleaved replies and measurements like `>90% viable` are kept. At most
+  the first 64 KiB of the text
   part is scanned (in linear time), and the stored body is bounded to 8,000
   characters.
 - Attachments that are PNG, JPEG, GIF, WebP, TIFF, HEIC/HEIF, PDF, or CSV and at
@@ -209,16 +210,19 @@ are never read.
   message, each become a separate staged file note sharing the text note's
   `capture_bundle_id` (the existing photo+voice bundle mechanism, so drafting
   sees them together), with `evidence_content_hash` set to the file's SHA-256.
-- Every other attachment is recorded in the text note by name, content type,
-  size, and SHA-256 only (up to twenty), never stored.
+- For up to twenty more attachments the note keeps the name, content type,
+  size and SHA-256. This includes extra copies of the same file. The poller
+  shortens long messages to make room for these details.
 - Metadata: `capture_channel=email`, `email_from`, `email_message_id`,
   `captured_at` (the `Date` header), `evidence_source_provider=email`.
 
 The notes' `client_capture_id` derives from the `Message-ID` (or the message's
-SHA-256 when absent), so re-reading a message stages nothing twice. A message
-is flagged `\Seen` — and moved to `LAB_TRACKER_EMAIL_CAPTURE_PROCESSED_FOLDER`
-when set — only after its notes are stored or it was deliberately rejected; a
-storage or IMAP failure leaves it unseen for the next poll. The poller fetches
+SHA-256 when absent), so re-reading a message stages nothing twice. After
+storing or rejecting a message, the poller moves it to
+`LAB_TRACKER_EMAIL_CAPTURE_PROCESSED_FOLDER` if set. If the server needs a
+copy first, the poller marks the original as seen and deleted only after
+the copy succeeds. With no folder set it marks the message as seen.
+If filing fails, the poller can retry the unseen message. It fetches
 with `BODY.PEEK[]`, reads at most 25 unseen messages per poll, and skips (and
 marks) messages over 25 MiB. Use a dedicated mailbox: a person reading it in a
 mail client marks messages seen and hides them from the poller.
@@ -255,13 +259,17 @@ instances, so feeds should list bookings as individual events (booking systems
 typically do). Unknown `TZID`s skip that event.
 
 Each booking whose start lies in `[now − 1 day, now + 7 days]` is upserted as
-one staged note per (UID, instance start — the `RECURRENCE-ID` when present),
+one staged note per instrument and UID. Moving a single booking updates that
+note and its suggestion. For repeats, the `RECURRENCE-ID` distinguishes each
+occurrence even if its start time changes. Date-only bookings without an end
+finish at the next local midnight, including on clock-change days. Notes are
 authored by `SYSTEM` with `origin_provider=ics` and metadata:
 
 | Key | Meaning |
 | --- | --- |
 | `booking_uid` | the event `UID` |
 | `booking_start`, `booking_end` | ISO-8601 UTC (`+00:00`) |
+| `booking_original_start` | First start of a rescheduled single booking |
 | `booking_instrument` | the configured instrument name |
 | `booking_summary` | the event summary (bounded) |
 | `booking_organizer` | the organizer's email, only when given as `mailto:` |
@@ -271,7 +279,10 @@ authored by `SYSTEM` with `origin_provider=ics` and metadata:
 While the note stays staged, later polls keep its `booking_*` metadata in step
 with the feed (a moved or cancelled booking updates it and stamps
 `booking_updated_at`); the note's text records the booking as first seen. A
-cancelled booking that was never captured is not staged. Once a person has
+cancelled booking that was never captured is not staged. A change to the
+first booking in a series updates its existing note. Each occurrence
+can suggest its own session. A cancelled slot stops suggesting a session
+and releases its captures for day suggestions. Once a person has
 reviewed the note (it is no longer staged), the feed never rewrites it. At most
 200 bookings per feed are handled per poll; bookings deleted from the feed are
 not detected.

@@ -70,7 +70,11 @@ case "${public_base_url}" in
     ;;
 esac
 
-if [ -n "$(git -C "${repo_root}" status --porcelain)" ]; then
+if ! worktree_status="$(git -C "${repo_root}" status --porcelain)"; then
+  echo "Could not verify the worktree. Release stopped." >&2
+  exit 1
+fi
+if [ -n "${worktree_status}" ]; then
   echo "Refusing to release a dirty worktree." >&2
   exit 1
 fi
@@ -113,6 +117,7 @@ release_lock="${TMPDIR:-/tmp}/lab-tracker-${compose_project_name}-release.lock"
 release_lock_held=0
 cleanup_release_lock() {
   if [ "${release_lock_held}" -eq 1 ]; then
+    rm -f "${release_lock}/source.tar"
     if ! rmdir "${release_lock}"; then
       echo "Release lock could not be removed: ${release_lock}" >&2
     fi
@@ -232,12 +237,14 @@ if [ -z "${backup_dir}" ]; then
 fi
 "${script_dir}/restore-smoke.sh" "${backup_dir}"
 
-git -C "${repo_root}" archive --format=tar "${revision}" |
-  docker build \
-    --build-arg "LAB_TRACKER_SOURCE_REVISION=${revision}" \
-    --build-arg "LAB_TRACKER_SOURCE_VERSION=${source_version}" \
-    --tag "${release_image}" \
-    -
+# A shell pipeline would report only the builder's exit code. Finish the
+# archive in our private lock directory before passing it to the builder.
+git -C "${repo_root}" archive --format=tar "${revision}" > "${release_lock}/source.tar"
+docker build \
+  --build-arg "LAB_TRACKER_SOURCE_REVISION=${revision}" \
+  --build-arg "LAB_TRACKER_SOURCE_VERSION=${source_version}" \
+  --tag "${release_image}" \
+  - < "${release_lock}/source.tar"
 
 image_revision="$(
   docker image inspect "${release_image}" \

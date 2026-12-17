@@ -166,7 +166,7 @@ captured by the `api_parts/` mixin split.
 
 Steps 1–3 of the rollout landed cleanly and are committed:
 
-- **`t4x0.5`** mapping-completeness test (`tests/test_mapper_completeness.py`).
+- **`t4x0.5`** mapping-completeness test (`tests/persistence/test_mapper_completeness.py`).
 - **`t4x0.6`** `db_types.py` (`GUID`, `EnumType`, `UtcDateTime`) + unit tests.
 - **`t4x0.7`** `Session` migrated end-to-end; full suite green.
 

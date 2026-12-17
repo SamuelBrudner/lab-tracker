@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from typing import Any
 from uuid import UUID, uuid4
 
@@ -62,6 +62,37 @@ RETIRE_NOTE_REASONS = frozenset(
 )
 # resolve_prediction closes an open prediction: only the two terminal claim statuses.
 _RESOLUTION_STATUSES = frozenset({ClaimStatus.SUPPORTED.value, ClaimStatus.REJECTED.value})
+
+
+def ensure_compatible_note_targets(
+    operations: Iterable[GraphChangeOperation],
+    edits: dict[UUID, dict[str, Any]] | None = None,
+) -> None:
+    """Each note update replaces the whole list, so different lists would lose links."""
+    targets_by_note: dict[UUID, list[dict[str, Any]]] = {}
+    for operation in operations:
+        note_id = operation.target_entity_id
+        if operation.entity_type != EntityType.NOTE or note_id is None:
+            continue
+        edit = edits.get(operation.operation_id, {}) if edits else {}
+        payload = edit.get("payload", operation.payload)
+        if "targets" not in payload:
+            continue
+        if note_id in targets_by_note and targets_by_note[note_id] != payload["targets"]:
+            raise ValidationError(
+                "These capture edits replace links with different target lists. "
+                "Correct them to the same combined targets before keeping the group."
+            )
+        targets_by_note[note_id] = payload["targets"]
+
+
+def ensure_unique_operation_refs(operations: Iterable[GraphChangeOperation]) -> None:
+    seen: set[str] = set()
+    for operation in operations:
+        if operation.client_ref:
+            if operation.client_ref in seen:
+                raise ValidationError("Graph draft client_ref values must be unique.")
+            seen.add(operation.client_ref)
 
 
 class RetireNotePayload(RequestModel):
@@ -264,6 +295,10 @@ class GraphPatchValidator:
             except ValidationError as exc:
                 raise GraphDraftingError(str(exc)) from exc
             operations.append(operation)
+        try:
+            ensure_unique_operation_refs(operations)
+        except ValidationError as exc:
+            raise GraphDraftingError(str(exc)) from exc
         return operations
 
     def ensure_operation_references_exist(
@@ -628,6 +663,11 @@ def _format_pydantic_error(exc: PydanticValidationError) -> str:
 
 
 def _validate_payload(schema_type: Any, payload: dict[str, Any]) -> Any:
+    if (
+        schema_type in (SessionCreate, DatasetCreate, AnalysisCreate)
+        and "client_capture_id" in payload
+    ):
+        raise ValidationError("These records only support client_capture_id on direct API writes.")
     try:
         return schema_type.model_validate(payload)
     except PydanticValidationError as exc:

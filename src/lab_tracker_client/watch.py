@@ -60,6 +60,7 @@ from lab_tracker_client.client import (
 )
 from lab_tracker_client.evidence_index import outbox_note_index
 from lab_tracker_client.format_sniffers import watch_format_fields
+from lab_tracker_client.redaction import redact_artifact, redact_capture_text
 from lab_tracker_client.session_context import (
     find_session_link_code,
     read_active_session,
@@ -168,6 +169,10 @@ class WatchConfig:
         if configured.is_absolute():
             return configured.resolve()
         return (self.checkout_root() / configured).resolve()
+
+    def watch_root(self, value: str) -> Path:
+        """Anchor saved paths without following a symlink at the root itself."""
+        return self.checkout_root() / Path(value).expanduser()
 
 
 @dataclass(frozen=True)
@@ -325,12 +330,12 @@ def remove_watch(
     """Remove watch entries whose root matches ``root`` (literally or resolved)."""
 
     config = load_config(config_path=config_path)
-    target = _comparable_root(root)
+    target = _comparable_root(config.watch_root(root))
     kept: list[JsonObject] = []
     removed: list[JsonObject] = []
     for entry in config.watches:
         entry_root = str(entry.get("root") or "")
-        if entry_root == root or _comparable_root(entry_root) == target:
+        if entry_root == root or _comparable_root(config.watch_root(entry_root)) == target:
             removed.append(entry)
         else:
             kept.append(entry)
@@ -348,14 +353,14 @@ def remove_watch(
     }
 
 
-def _comparable_root(value: str) -> str:
+def _comparable_root(value: Path) -> str:
     # normcase folds case and separators on Windows (resolve() preserves the
     # typed case for paths that no longer exist on disk) and is a no-op on
     # POSIX, so removing a watch for a deleted folder still matches.
     try:
-        return os.path.normcase(str(Path(value).expanduser().resolve()))
+        return os.path.normcase(str(value.resolve()))
     except OSError:
-        return os.path.normcase(value)
+        return os.path.normcase(str(value))
 
 
 def load_config(
@@ -597,7 +602,11 @@ def event_from_file(
             **watch_format_fields(observation.path),
         },
         context={
-            "project_id": _optional_str(project_id or config.project_id),
+            # Keep the binding that authorized capture, even if the checkout
+            # changes projects before the queued file can be delivered.
+            "project_id": resolve_default_project_id(
+                config.checkout_root(), None, configured=project_id or config.project_id
+            ),
             "question_id": _optional_str(question_id),
             "dataset_ids": _string_list(dataset_ids),
             "tags": _string_list(tags),
@@ -676,7 +685,8 @@ def event_from_manifest(
         payload["summary"] = str(manifest["summary"])
     payload.setdefault("title", f"Watch capture {manifest.get('capture_id') or path.parent.name}")
     payload.setdefault("summary", "Captured watch-folder manifest.")
-    payload.setdefault("status", str(manifest.get("status") or "staged"))
+    if manifest.get("status") is not None:
+        payload["manifest_status"] = str(manifest["status"])
     return make_event(
         capture_id=_optional_str(manifest.get("capture_id"))
         or _optional_str(manifest.get("run_id"))
@@ -691,7 +701,9 @@ def event_from_manifest(
             # The scan (flag or watch entry) or the checkout binding picks the
             # project, never the manifest: writing into a watched folder must
             # not choose which project receives the note.
-            "project_id": _optional_str(project_id or config.project_id),
+            "project_id": resolve_default_project_id(
+                config.checkout_root(), None, configured=project_id or config.project_id
+            ),
             "question_id": _optional_str(
                 question_id or manifest_context.get("question_id") or manifest.get("question_id")
             ),
@@ -785,10 +797,25 @@ def validate_event(payload: Mapping[str, Any]) -> JsonObject:
     event["observed_at"] = _non_empty(str(event.get("observed_at") or ""), "observed_at")
     event["source"] = _json_mapping(event.get("source") or {})
     event["context"] = _context_payload(event.get("context") or {})
-    event["artifacts"] = [_json_mapping(item) for item in event.get("artifacts") or []]
+    event["artifacts"] = [
+        redact_artifact(_json_mapping(item)) for item in event.get("artifacts") or []
+    ]
     event["metrics"] = _json_mapping(event.get("metrics") or {})
-    event["log_excerpt"] = str(event.get("log_excerpt") or "")
+    # This also covers old outbox events read for retry.
+    event["log_excerpt"] = redact_capture_text(str(event.get("log_excerpt") or ""))
     event["payload"] = _json_mapping(event.get("payload") or {})
+    if event["source"].get("manifest_path"):
+        context = event["context"]
+        context["session_id"] = session_id_from_reference(context.get("session_id"))
+        # Folder contents cannot opt the operator into an AI draft. An
+        # explicit request on the sync command still applies.
+        event["payload"].pop("request_draft", None)
+        # A workflow's result is not a review decision. Normalize old queued
+        # events here too, including manifests with a nested payload.status.
+        workflow_status = event["payload"].get("status")
+        if workflow_status and workflow_status != "staged":
+            event["payload"].setdefault("manifest_status", str(workflow_status))
+        event["payload"]["status"] = "staged"
     event["host"] = _json_mapping(event.get("host") or {})
     sync = event.get("sync") if isinstance(event.get("sync"), Mapping) else {}
     event["sync"] = {
@@ -813,27 +840,41 @@ def write_event(event: Mapping[str, Any], outbox: str | Path) -> Path:
     return path
 
 
-def _rearm_stale_event(path: Path, fresh_event: Mapping[str, Any]) -> bool:
-    """Reset a terminal ``stale`` event at ``path`` to ``pending`` from a fresh scan.
-
-    ``fresh_event`` was just built from the current source, and it maps to the
-    same event file only when the content hash is unchanged, so the stale
-    event's content is available again. Its fingerprint (mtime, size, manifest
-    hash) is replaced and the sync state goes back to ``pending``; every other
-    event state is left untouched.
-    """
+def _rearm_stale_event(
+    path: Path, fresh_event: Mapping[str, Any], *, dry_run: bool = False
+) -> bool:
+    """Re-arm stale events and refresh the time of an identical pending file."""
 
     existing = read_event(path)
-    existing_sync = existing.get("sync", {})
-    if str(existing_sync.get("status") or "") != STALE_SYNC_STATE:
+    sync = existing["sync"]
+    fresh = fresh_event["source"]
+    prior = existing["source"]
+    if sync.get("status") == STALE_SYNC_STATE:
+        refreshed = validate_event(fresh_event)
+        refreshed["sync"] = {
+            "status": "pending",
+            "attempts": int(sync.get("attempts") or 0),
+            "rearmed_at": utc_now(),
+        }
+    elif (
+        sync.get("status") in {"pending", "failed"}
+        and not sync.get("note_id")
+        and not sync.get("output_id")
+        and "mtime" in fresh
+        and fresh["mtime"] != prior.get("mtime")
+        and all(fresh.get(k) == prior.get(k) for k in ("path", "content_hash", "size_bytes"))
+    ):
+        # Preserve the original context and delivery history. The scan
+        # re-verified these same bytes at a newer filesystem timestamp.
+        refreshed = {**existing, "source": {**prior, "mtime": fresh["mtime"]}}
+    else:
         return False
-    rearmed = validate_event(fresh_event)
-    rearmed["sync"] = {
-        "status": "pending",
-        "attempts": int(existing_sync.get("attempts") or 0),
-        "rearmed_at": utc_now(),
-    }
-    _write_json_atomic(path, rearmed)
+    if dry_run:
+        return True
+    with _outbox.outbox_lock(path.parent) as acquired:
+        if not acquired or read_event(path) != existing:
+            return False
+        _write_json_atomic(path, refreshed)
     return True
 
 
@@ -848,12 +889,49 @@ def read_event(path: str | Path) -> JsonObject:
     return validate_event(payload)
 
 
+def _event_identity(event: Mapping[str, Any]) -> tuple[object, ...]:
+    context = event.get("context") or {}
+    destination = "session_id" if event["sink"] == SINK_ACQUISITION_OUTPUT else "project_id"
+    key = (
+        event["capture_id"],
+        event["sink"],
+        event["event_id"],
+        context.get(destination) if isinstance(context, Mapping) else None,
+    )
+    # Restoring prior figure bytes is a fresh save. Keep one queue entry per
+    # observation while retries of the same save still address the same note.
+    if (event.get("payload") or {}).get("client_capture_id"):
+        return (*key, event["observed_at"])
+    return key
+
+
 def event_path(event: Mapping[str, Any], outbox: str | Path) -> Path:
     payload = validate_event(event)
     capture_id = _safe_filename_part(payload["capture_id"])
     sink = _safe_path_part(payload["sink"])
     event_id = _safe_path_part(payload["event_id"])
-    return Path(outbox).expanduser().resolve() / f"{capture_id}.{sink}.{event_id}.json"
+    legacy = Path(outbox).expanduser().resolve() / f"{capture_id}.{sink}.{event_id}.json"
+    # These captures can be queued for multiple projects.
+    source = payload["source"]
+    if not (
+        source.get("path")
+        or source.get("manifest_path")
+        or payload["capture_kind"] in {"notebook", "pipeline_run", "agent_session_retrospective"}
+    ):
+        return legacy
+    previous = _outbox.scoped_event_path(legacy, payload, _event_identity)
+    if not (source.get("manifest_path") and source.get("external_id")):
+        return previous
+
+    # The old filename can represent a different folder with the same name
+    # and identical manifest bytes. Keep a prior delivery for the same source.
+    if previous.is_file() and read_event(previous)["source"].get("external_id") == source.get(
+        "external_id"
+    ):
+        return previous
+    return _outbox.scoped_event_path(
+        legacy, payload, lambda item: (*_event_identity(item), item["source"]["external_id"])
+    )
 
 
 def list_event_files(outbox: str | Path) -> list[Path]:
@@ -947,11 +1025,11 @@ def scan_watch(
             exclude_patterns=exclude_patterns,
         )
     matched_count = len(matched)
-    if limit is not None:
-        matched = matched[: max(0, limit)]
     imported: list[JsonObject] = []
     errors: list[JsonObject] = []
     for path in matched:
+        if limit is not None and len(imported) >= limit:
+            break
         try:
             if resolved_mode == MODE_MANIFEST:
                 event = event_from_manifest(
@@ -987,9 +1065,13 @@ def scan_watch(
             target_path = event_path(event, config.outbox_path())
             already_present = target_path.exists()
             rearmed = False
-            if not dry_run:
-                if already_present:
-                    rearmed = _rearm_stale_event(target_path, event)
+            if already_present:
+                stale = _rearm_stale_event(target_path, event, dry_run=dry_run)
+                # Only new or restored captures spend the scan budget.
+                if limit is not None and not stale:
+                    continue
+                rearmed = stale and not dry_run
+            elif not dry_run:
                 target_path = write_event(event, config.outbox_path())
             imported.append(
                 {
@@ -1011,10 +1093,39 @@ def scan_watch(
         "sink": sink,
         "dry_run": dry_run,
         "matched": matched_count,
-        "processed": len(matched),
+        "processed": len(imported) + len(errors),
         "imported": imported,
         "errors": errors,
     }
+
+
+def scan_entry(
+    config: WatchConfig,
+    watch: Mapping[str, Any],
+    *,
+    root: str | Path,
+    dry_run: bool,
+    limit: int | None,
+) -> JsonObject:
+    """Apply the same scan options to one-off and saved roots."""
+    return scan_watch(
+        config,
+        mode=str(watch.get("mode") or MODE_FILES),
+        root=root,
+        sink=str(watch.get("sink") or SINK_STAGED_NOTE),
+        pattern=str(watch.get("pattern") or DEFAULT_MANIFEST_PATTERN),
+        include_patterns=_string_list(watch.get("include")) or None,
+        exclude_patterns=_string_list(watch.get("exclude")) or None,
+        limit=limit,
+        project_id=_optional_str(watch.get("project_id")),
+        question_id=_optional_str(watch.get("question_id")),
+        dataset_ids=_string_list(watch.get("dataset_ids")),
+        tags=_string_list(watch.get("tags")),
+        session_id=_optional_str(watch.get("session_id")),
+        source_provider=_optional_str(watch.get("source_provider")),
+        adapter=_optional_str(watch.get("adapter")),
+        dry_run=dry_run,
+    )
 
 
 def scan_configured(
@@ -1022,31 +1133,28 @@ def scan_configured(
     *,
     dry_run: bool = False,
     limit: int | None = None,
+    overrides: Mapping[str, Any] | None = None,
 ) -> JsonObject:
     summaries = []
-    errors = []
-    for watch in config.watches:
+    errors: list[JsonObject] = []
+    for saved in config.watches:
+        watch = {**saved, **(overrides or {})}
+        if overrides and overrides.get("exclude"):
+            watch["exclude"] = [*_string_list(saved.get("exclude")), *overrides["exclude"]]
         try:
-            summary = scan_watch(
+            summary = scan_entry(
                 config,
-                mode=str(watch.get("mode") or MODE_FILES),
-                root=str(watch["root"]),
-                sink=str(watch.get("sink") or SINK_STAGED_NOTE),
-                pattern=str(watch.get("pattern") or DEFAULT_MANIFEST_PATTERN),
-                include_patterns=_string_list(watch.get("include")) or None,
-                exclude_patterns=_string_list(watch.get("exclude")) or None,
-                limit=limit,
-                project_id=_optional_str(watch.get("project_id")),
-                question_id=_optional_str(watch.get("question_id")),
-                dataset_ids=_string_list(watch.get("dataset_ids")),
-                tags=_string_list(watch.get("tags")),
-                session_id=_optional_str(watch.get("session_id")),
-                source_provider=_optional_str(watch.get("source_provider")),
-                adapter=_optional_str(watch.get("adapter")),
+                watch,
+                root=config.watch_root(str(watch["root"])),
                 dry_run=dry_run,
+                limit=limit,
             )
             summary["name"] = watch.get("name")
             summaries.append(summary)
+            label = watch.get("name") or watch["root"]
+            errors.extend({"watch": label, **error} for error in summary["errors"])
+            if limit is not None:
+                limit -= len(summary["imported"])
         except Exception as exc:  # noqa: BLE001 - keep processing configured watches.
             errors.append({"watch": watch.get("name") or watch.get("root"), "error": str(exc)})
     return {
@@ -1371,41 +1479,64 @@ def _sync_staged_note(
             # The upload sends only bytes _check_source read and verified;
             # re-reading the path here would reopen the check/read race.
             raise LTValidationError(f"watched file was not verified before upload: {source_path}")
-        result = client.import_evidence_file(
-            project_id=project_id,
-            file_path=source_path,
-            payload=source_payload,
-            source_provider=str(event["source"].get("provider") or "local-folder"),
-            source_external_id=_event_source_external_id(event),
-            source_uri=str(event["source"].get("uri") or Path(source_path).as_uri()),
-            adapter=str(event["adapter"]),
-            title=str(event["payload"].get("title") or Path(source_path).name),
-            metadata=_event_metadata(event, project_id=project_id),
-            status=str(event["payload"].get("status") or "staged"),
-            dry_run=dry_run,
-            evidence_note_index=outbox_note_index(
+        if (
+            not dry_run
+            and event["adapter"]
+            in {
+                f"lab-tracker-client-{event['capture_kind']}",
+                "lab-tracker-matlab-figure",
+            }
+            and event["payload"].get("client_capture_id")
+        ):
+            from lab_tracker_client.figure import sync_queued_capture
+
+            capture = sync_queued_capture(
                 client,
-                note_indexes,
                 project_id=project_id,
-                outbox=path.parent,
-                dry_run=dry_run,
-            ),
-            targets=targets,
-            observed_at=str(event["observed_at"]),
-            client_capture_id=_optional_str(event["payload"].get("client_capture_id")),
-        )
-        if dry_run:
-            return WatchSyncResult(
-                action="skipped",
-                path=str(path),
-                event_id=event["event_id"],
-                capture_id=event["capture_id"],
-                sink=event["sink"],
-                reason="dry_run",
+                event=event,
+                source_payload=source_payload,
+                metadata=_event_metadata(event, project_id=project_id),
+                targets=targets,
             )
-        note = result.note
-        action = result.action
-        reason = result.reason
+            note = capture.note
+            action = "skipped" if capture.action == "coalesced" else capture.action
+            reason = "duplicate" if capture.action == "coalesced" else capture.reason
+        else:
+            result = client.import_evidence_file(
+                project_id=project_id,
+                file_path=source_path,
+                payload=source_payload,
+                source_provider=str(event["source"].get("provider") or "local-folder"),
+                source_external_id=_event_source_external_id(event),
+                source_uri=str(event["source"].get("uri") or Path(source_path).as_uri()),
+                adapter=str(event["adapter"]),
+                title=str(event["payload"].get("title") or Path(source_path).name),
+                metadata=_event_metadata(event, project_id=project_id),
+                status=str(event["payload"].get("status") or "staged"),
+                dry_run=dry_run,
+                evidence_note_index=outbox_note_index(
+                    client,
+                    note_indexes,
+                    project_id=project_id,
+                    outbox=path.parent,
+                    dry_run=dry_run,
+                ),
+                targets=targets,
+                observed_at=str(event["observed_at"]),
+                client_capture_id=_optional_str(event["payload"].get("client_capture_id")),
+            )
+            if dry_run:
+                return WatchSyncResult(
+                    action="skipped",
+                    path=str(path),
+                    event_id=event["event_id"],
+                    capture_id=event["capture_id"],
+                    sink=event["sink"],
+                    reason="dry_run",
+                )
+            note = result.note
+            action = result.action
+            reason = result.reason
         note_id = str(note.id) if note is not None else None
     elif not note_id:
         # Content-bearing events (e.g. git snapshots) carry their evidence
@@ -1448,6 +1579,11 @@ def _sync_staged_note(
                 reason="dry_run",
             )
         if note is None:
+            capture_key = f"{_event_source_external_id(event)}:{event['event_id']}"
+            if event["source"].get("notebook_path"):
+                # Daily pages can share the same relative label in different
+                # folders. The notebook's capture ID includes its path digest.
+                capture_key += f":{event['capture_id']}"
             note = client._upload_note_file_payload(
                 project_id=project_id,
                 path=path.with_suffix(".md"),
@@ -1455,13 +1591,7 @@ def _sync_staged_note(
                 metadata=metadata,
                 status=str(event["payload"].get("status") or "staged"),
                 content_type="text/markdown",
-                # Include the event id (which embeds the content hash) so the
-                # server-side first-wins capture-id dedupe agrees with the
-                # evidence-key dedupe: new content for the same source gets a
-                # new note instead of silently returning the stale one.
-                client_capture_id=_client_capture_id(
-                    f"{_event_source_external_id(event)}:{event['event_id']}"
-                ),
+                client_capture_id=_client_capture_id(capture_key),
                 targets=targets,
             )
             index[evidence_key] = note
@@ -1538,7 +1668,7 @@ def _sync_acquisition_output(
         checksum=checksum,
         size_bytes=int(size_bytes) if size_bytes is not None else None,
     )
-    output_id = str(output.id)
+    output_id = str(output["output_id"])
     _record_sync_success(
         path,
         event,
@@ -1754,13 +1884,15 @@ def _event_metadata(
             metadata[f"watch_{key}"] = str(context[key])
     if source.get("session_source"):
         metadata["watch_session_source"] = str(source["session_source"])
+    if source.get("manifest_path") and payload["payload"].get("manifest_status"):
+        metadata["watch_manifest_status"] = str(payload["payload"]["manifest_status"])[:500]
     # Adapters that queue through this outbox (figure capture offline) carry
     # their own scalar metadata under the reserved payload.metadata key.
     extra = payload["payload"].get("metadata")
     if isinstance(extra, Mapping):
         for key, value in extra.items():
             if isinstance(value, (str, bool, int, float)) and not str(key).startswith(
-                "evidence_"
+                ("evidence_", "watch_")
             ):
                 metadata[str(key)] = value
     if context["dataset_ids"]:
@@ -1867,6 +1999,10 @@ def _watch_config_payload(watch: Mapping[str, Any]) -> JsonObject:
     payload["mode"] = _mode(str(payload.get("mode") or MODE_FILES))
     payload["sink"] = _sink(str(payload.get("sink") or SINK_STAGED_NOTE))
     payload["root"] = _non_empty(str(payload.get("root") or ""), "root")
+    # Parse the shorthand once so both touch and scan apply the same rules.
+    for key in ("include", "exclude", "dataset_ids", "tags"):
+        if key in payload:
+            payload[key] = _string_list(payload[key])
     return payload
 
 

@@ -300,9 +300,11 @@ proposed creates, reused records, warnings, and idempotency behavior. Component
 objects use the existing flat MCP shape; an entity ID selects an existing record,
 while create fields request a new one. With `dry_run=false`, a non-blank
 `idempotency_key` is required and the graph records are committed through one
-strict atomic bundle endpoint. An identical principal-scoped replay returns the
-same stable IDs; reusing the key with conflicting fields returns `409` rather
-than matching records semantically. Provide concrete dataset manifest/hash,
+strict atomic bundle endpoint. Repeating the same request as the same user
+returns the original IDs and keeps any later edits. If someone deleted a
+component, both preview and save return `404`. The retry leaves the deleted
+record alone. Use a new key for an intentional new submission. Reusing the
+key with different fields returns `409`. Provide concrete dataset manifest/hash,
 analysis `method_hash`/`code_version`, claim text/confidence, and visualization
 path or upload details. Local visualization files are snapshotted and
 fingerprinted before the atomic command, then uploaded as an explicit

@@ -8,6 +8,7 @@ from typing import Final
 
 from fastapi import FastAPI
 
+from lab_tracker.app_parts.background import run_background_tick
 from lab_tracker.app_parts.middleware import system_auth_context
 from lab_tracker.capture_channels.dispatch import (
     CaptureRuntime,
@@ -63,7 +64,7 @@ async def _capture_poller_loop(app: FastAPI) -> None:
     tick = min(MAX_TICK_SECONDS, float(app.state.settings.integrations_poll_min_interval_seconds))
     while True:
         try:
-            await asyncio.to_thread(
+            await run_background_tick(
                 run_due_pollers, capture_runtime_from_app(app), trigger="ticker"
             )
         except asyncio.CancelledError:

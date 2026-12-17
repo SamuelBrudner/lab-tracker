@@ -8,6 +8,7 @@ from types import MappingProxyType
 from typing import Literal, Protocol, TypeVar
 from uuid import UUID
 
+from lab_tracker.artifact_identity import ArtifactIds
 from lab_tracker.models import (
     Analysis,
     Claim,
@@ -299,6 +300,7 @@ class ProjectGraphRepository(Protocol):
         self,
         *,
         project_id: UUID,
+        accessible_project_ids: set[UUID] | None = None,
         limit: int | None,
         offset: int,
     ) -> tuple[list[Goal], int]: ...
@@ -341,6 +343,7 @@ def build_project_graph(
     project_id: UUID,
     *,
     view: ProjectGraphView = "evidence",
+    accessible_project_ids: set[UUID] | None = None,
 ) -> ProjectGraphRead:
     """Build a deterministic, read-only graph projection for a project."""
 
@@ -364,7 +367,12 @@ def build_project_graph(
             limit=None,
             offset=0,
         )
-        goals, _ = repository.query_goals(project_id=project_id, limit=None, offset=0)
+        goals, _ = repository.query_goals(
+            project_id=project_id,
+            accessible_project_ids=accessible_project_ids,
+            limit=None,
+            offset=0,
+        )
         claim_edges, _ = repository.query_claim_edges(
             project_id=project_id,
             limit=None,
@@ -394,8 +402,6 @@ def build_project_graph(
             builder.add_node(_analysis_node(analysis))
         for claim in _sort_entities(claims, "claim_id", _claim_label):
             builder.add_node(_claim_node(claim))
-            for citation in sorted(claim.external_citations, key=_external_artifact_sort_key):
-                builder.add_node(_external_artifact_node(citation))
         for node in _sort_entities(exploration_nodes, "node_id", _exploration_node_label):
             builder.add_node(_exploration_node_node(node))
         for visualization in _sort_entities(visualizations, "viz_id", _visualization_label):
@@ -514,10 +520,6 @@ def _normalize_view(view: ProjectGraphView) -> ProjectGraphView:
 
 def _entity_node_id(entity_type: str, entity_id: UUID | str) -> str:
     return f"{entity_type}:{entity_id}"
-
-
-def _external_artifact_node_id(artifact: ExternalArtifactReference) -> str:
-    return _entity_node_id("external_artifact", artifact.uri)
 
 
 def _external_artifact_sort_key(artifact: ExternalArtifactReference) -> tuple[str, str, str]:
@@ -674,9 +676,11 @@ def _exploration_node_node(node: ExplorationNode) -> ProjectGraphNode:
     )
 
 
-def _external_artifact_node(artifact: ExternalArtifactReference) -> ProjectGraphNode:
+def _external_artifact_node(
+    artifact: ExternalArtifactReference, ids: ArtifactIds
+) -> ProjectGraphNode:
     return ProjectGraphNode(
-        id=_external_artifact_node_id(artifact),
+        id=_entity_node_id("external_artifact", ids(artifact)),
         entity_type="external_artifact",
         entity_id=artifact.uri,
         label=artifact.uri,
@@ -795,6 +799,7 @@ def _add_evidence_edges(
                 "used by",
                 "analysis_dataset",
             )
+    artifact_ids = ArtifactIds(item for claim in claims for item in claim.external_citations)
     for claim in _sort_entities(claims, "claim_id", _claim_label):
         claim_id = _entity_node_id("claim", claim.claim_id)
         for claim_dataset_id in sorted(claim.supported_by_dataset_ids, key=str):
@@ -819,12 +824,9 @@ def _add_evidence_edges(
                 "claim_question_answers",
             )
         for citation in sorted(claim.external_citations, key=_external_artifact_sort_key):
-            builder.add_edge(
-                claim_id,
-                _external_artifact_node_id(citation),
-                "cites",
-                "claim_cites",
-            )
+            node = _external_artifact_node(citation, artifact_ids)
+            builder.add_node(node)
+            builder.add_edge(claim_id, node.id, "cites", "claim_cites")
     for edge in sorted(
         claim_edges,
         key=lambda item: (str(item.claim_id), item.relation.value, str(item.target_claim_id)),

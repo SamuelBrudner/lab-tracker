@@ -43,6 +43,7 @@ from lab_tracker.instance_url import (
     normalize_instance_base_url,
     resolve_instance_base_url,
 )
+from lab_tracker.models import Project
 from lab_tracker_client.client import (
     DEFAULT_BASE_URL,
     LabTracker,
@@ -52,6 +53,7 @@ from lab_tracker_client.client import (
 )
 from lab_tracker_client.connection_diagnostics import ConnectionTrace
 from lab_tracker_client.hooks import HOOK_BLOCK_BEGIN, hook_lt_path, hook_path_for_repo
+from lab_tracker_client.outbox import write_json_atomic
 from lab_tracker_client.redaction import redact_capture_text
 from lab_tracker_client.repo import HOOK_BEGIN_MARKER as REPO_HOOK_BLOCK_BEGIN
 from lab_tracker_client.transport import HEALTH_PROBE_DEADLINE_SECONDS, request_within_deadline
@@ -135,13 +137,12 @@ def save_connection_profile(
 ) -> JsonObject:
     """Merge the provided values into the profile file and harden permissions.
 
-    Only explicitly provided values change; the access token is persisted only
-    when passed (the CLI requires the separate ``--save-token`` consent for it).
+    A server change drops the old credential and default project before any
+    explicit replacements are applied. Saving a token requires CLI consent.
     """
 
     path = profile_path or connection_profile_path()
     existing_text = path.read_text(encoding="utf-8") if path.exists() else ""
-    profile = load_connection_profile(path) if profile_path else load_connection_profile()
     updates = {
         "base_url": (
             normalize_instance_base_url(
@@ -154,6 +155,7 @@ def save_connection_profile(
         "default_project_id": default_project_id,
         "access_token": access_token,
     }
+    profile = load_connection_profile(path, base_url=updates["base_url"])
     for key, value in updates.items():
         if value is not None and value.strip():
             profile[key] = value.strip()
@@ -951,12 +953,14 @@ def verify_mcp_launch(
     health_ok = bool(
         _mcp_tool_call_succeeded(health_response)
         and health_content is not None
-        and not health_content.get("error")
+        and health_content.get("error") is None
+        and health_content.get("status") == "ok"
     )
     authenticated_read_ok = bool(
         _mcp_tool_call_succeeded(projects_response)
         and projects_content is not None
-        and not projects_content.get("error")
+        and projects_content.get("error") is None
+        and _valid_project_list(projects_content.get("data"))
     )
     return_codes = (
         health_completed.returncode,
@@ -1226,7 +1230,25 @@ def _mcp_structured_content(response: JsonObject | None) -> JsonObject | None:
 
 def _mcp_tool_call_succeeded(response: JsonObject | None) -> bool:
     result = _mcp_result(response)
-    return bool(result) and result.get("isError") is not True
+    return (
+        response is not None
+        and response.get("error") is None
+        and bool(result)
+        and result.get("isError", False) is False
+    )
+
+
+def _valid_project_list(data: object) -> bool:
+    """A successful read can have no visible projects. Validate any returned rows."""
+
+    if not isinstance(data, list):
+        return False
+    try:
+        for row in data:
+            Project.model_validate(row)
+    except ValueError:
+        return False
+    return True
 
 
 def _redact_mcp_diagnostic(value: str, *, limit: int = 1000) -> str:
@@ -1494,8 +1516,9 @@ def _hooks_status(root: Path) -> JsonObject:
     content = ""
     with suppress(OSError, UnicodeDecodeError):
         content = hook_path.read_text(encoding="utf-8")
-        managed_block_present = REPO_HOOK_BLOCK_BEGIN in content
-        legacy_block_present = HOOK_BLOCK_BEGIN in content
+        lines = content.splitlines()
+        managed_block_present = REPO_HOOK_BLOCK_BEGIN in lines
+        legacy_block_present = HOOK_BLOCK_BEGIN in lines
     summary: JsonObject = {
         "git_repo": True,
         "post_commit_path": str(hook_path),
@@ -1528,6 +1551,21 @@ def bind_project(
 
     if bool(project_id) == bool(name):
         raise LTValidationError("Pass exactly one of --project-id or --name.")
+    # Check the local destination before a --create request can change the server.
+    path = Path(ids_path)
+    if not path.parent.is_dir():
+        raise LTValidationError(f"Binding directory does not exist: {path.parent}")
+    try:
+        existing_text = path.read_text(encoding="utf-8") if path.exists() else ""
+        parsed = json.loads(existing_text) if existing_text.strip() else {}
+    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+        raise LTValidationError(f"{path} is not valid JSON.") from exc
+    except OSError as exc:
+        raise LTValidationError(f"Could not read {path}: {exc}") from exc
+    if not isinstance(parsed, dict):
+        raise LTValidationError(f"{path} must contain a JSON object of string ids.")
+    ids_payload = {str(key): str(value) for key, value in parsed.items()}
+
     created_project = False
     verification_warning: str | None = None
     if project_id:
@@ -1535,7 +1573,7 @@ def bind_project(
             record = _find_project_by_id(client, project_id)
         except Exception as exc:  # noqa: BLE001 - explicit ids can be written offline.
             record = None
-            verification_warning = _project_id_verification_warning(exc)
+            verification_warning = _project_id_verification_warning(exc, dry_run=dry_run)
         if record is None and verification_warning is None:
             raise LTValidationError(
                 f"Project {project_id} was not found among the projects visible to "
@@ -1576,23 +1614,14 @@ def bind_project(
     else:
         resolved_id = "<created-on-apply>"
         resolved_name = str(name)
-    path = Path(ids_path)
-    existing_text = path.read_text(encoding="utf-8") if path.exists() else ""
-    ids_payload: dict[str, str] = {}
-    if existing_text.strip():
-        try:
-            parsed = json.loads(existing_text)
-        except json.JSONDecodeError as exc:
-            raise LTValidationError(f"{path} is not valid JSON.") from exc
-        if not isinstance(parsed, dict):
-            raise LTValidationError(f"{path} must contain a JSON object of string ids.")
-        ids_payload = {str(key): str(value) for key, value in parsed.items()}
+    if ids_payload.get("project_id") != resolved_id:
+        ids_payload.pop("project_name", None)
     ids_payload["project_id"] = resolved_id
     if not resolved_name and project_id:
         resolved_name = ids_payload.get("project_name", "")
     if resolved_name:
         ids_payload["project_name"] = resolved_name
-    proposed_text = json.dumps(ids_payload, indent=2) + "\n"
+    proposed_text = json.dumps(ids_payload, indent=2, sort_keys=True) + "\n"
     payload: JsonObject = {
         "command": "project-bind",
         "action": "would-bind" if dry_run else "bound",
@@ -1605,14 +1634,20 @@ def bind_project(
     if verification_warning:
         payload["warnings"] = [verification_warning]
     if not dry_run:
-        path.write_text(proposed_text, encoding="utf-8")
+        try:
+            write_json_atomic(path, ids_payload)
+        except OSError as exc:
+            raise LTValidationError(
+                f"Could not write {path}: {exc}. Retry binding with --project-id {resolved_id}."
+            ) from exc
     return payload
 
 
-def _project_id_verification_warning(exc: Exception) -> str:
+def _project_id_verification_warning(exc: Exception, *, dry_run: bool) -> str:
+    action = "would be recorded" if dry_run else "was recorded"
     return (
         "Could not verify the project id through the Lab Tracker API "
-        f"({exc}). The explicit id was recorded anyway. To verify names and "
+        f"({exc}). The explicit id {action} anyway. To verify names and "
         "permissions, set LAB_TRACKER_ACCESS_TOKEN or run "
         "`lt setup connect --save-token --yes` with a token from the web app."
     )

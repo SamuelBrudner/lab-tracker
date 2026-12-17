@@ -66,7 +66,9 @@ children are checkpoints. The coordinator accepts `MANIFEST.sha256` from the
 dedicated backup command, or a JSON manifest mapping `postgres.dump` and
 `app-data.tar.gz` to their SHA-256 digests. Partial directories, symlink artifacts,
 empty files, malformed manifests, and changed/corrupt files fail verification.
-A corrupt newest complete checkpoint cannot be masked by an older good one.
+The coordinator selects the checkpoint with the most recently changed data
+file. Manifest time breaks ties. A newer corrupt checkpoint fails the check
+even if an older backup is good. A direct path to a partial backup fails too.
 
 Freshness uses the older artifact's modification time, so touching a manifest
 does not refresh old data. Digests establish integrity, not snapshot coherence.

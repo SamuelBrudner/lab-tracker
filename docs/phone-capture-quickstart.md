@@ -36,9 +36,18 @@ URL for phone capture.
 
 ## Capture at the Bench
 
+A project link keeps the project fixed. Use the ordinary capture page to
+choose another project. A session link waits for that session to load
+before saving. Check **Pending review** for the newest phone captures.
+
 - **Text, photo, or voice.** Type a note, attach a photo, or tap the
   microphone to record a voice note in the page. Browsers without in-page
   recording fall back to the phone's recorder app.
+- **Saving a capture.** If you type a message and a short hint before
+  attaching a photo or recording, both appear in the caption. Check the
+  caption before saving. A save clears only the draft you sent. If the
+  server returns no note ID, check the message on screen and retry the
+  unchanged draft.
 - **Offline is fine.** Text, photo, and voice captures that cannot reach the
   server are queued on the phone and upload when it is back online. Unsent
   text is also kept on the device and offered back if the page reloads.
@@ -60,6 +69,8 @@ URL for phone capture.
   ones, straight into that session until the window ends or you tap **Stop**.
 - **Import the session's photos.** With a session selected, **Import photos**
   uploads many photos at once as one group, with per-file progress and retry.
+  On the session page, look under **Linked Notes** for the uploaded photos
+  and the summary.
 - **Debrief.** Closing a session offers a one-button voice debrief (three
   prompts); **Skip** is one tap and never holds the close back.
 - **Photograph the label.** If the server has the optional `decode` extra, a

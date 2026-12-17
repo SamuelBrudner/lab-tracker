@@ -1,4 +1,5 @@
 import * as React from "react";
+import { emptyRoster, dashboardPanels, emptyWorkspace } from "../test/background.js";
 
 import {
   fireEvent,
@@ -12,7 +13,7 @@ import { App } from "../app-shell.jsx";
 
 import { TOKEN_STORAGE_KEY } from "../shared/constants.js";
 
-import { installFetchMock } from "../test/utils.js";
+import { errorResponse, installAppFetchMock } from "../test/utils.js";
 
 import {
   activeSessionsPath,
@@ -38,7 +39,9 @@ describe("App", () => {
   it("stages and activates a question from the home route", async () => {
     localStorage.setItem(TOKEN_STORAGE_KEY, "token-question-actions");
 
-    installFetchMock([
+    let saved;
+    let canActivate = false;
+    installAppFetchMock([
       {
         match: "/auth/me",
         response: apiResponse({ role: "admin", username: "sam" }),
@@ -49,55 +52,27 @@ describe("App", () => {
       },
       {
         match: questionListPath("project-1"),
-        response: [
-          paged([]),
-          paged([question({ questionId: "question-1", status: "staged", text: "How stable is the rig?" })]),
-          paged([question({ questionId: "question-1", status: "active", text: "How stable is the rig?" })]),
-        ],
+        response: () => paged(saved?.project_id === "project-1" ? [saved] : []),
       },
       {
         match: "/questions",
         method: "POST",
-        response: apiResponse(
-          question({ questionId: "question-1", status: "staged", text: "How stable is the rig?" }),
-          201
-        ),
+        response: ({ init }) => {
+          const body = JSON.parse(init.body);
+          saved = question({ projectId: body.project_id, status: "staged", text: body.text });
+          return apiResponse(saved, 201);
+        },
       },
       {
         match: "/questions/question-1",
         method: "PATCH",
-        response: apiResponse(
-          question({ questionId: "question-1", status: "active", text: "How stable is the rig?" })
-        ),
+        response: ({ init }) => {
+          if (!canActivate) return errorResponse("Activation denied", 403);
+          saved = { ...saved, ...JSON.parse(init.body) };
+          return apiResponse(saved);
+        },
       },
-      {
-        match: datasetListPath("project-1"),
-        response: [paged([]), paged([]), paged([])],
-      },
-      {
-        match: noteCountPath("project-1"),
-        response: [
-          paged([], { limit: 1, offset: 0, total: 0 }),
-          paged([], { limit: 1, offset: 0, total: 0 }),
-          paged([], { limit: 1, offset: 0, total: 0 }),
-        ],
-      },
-      {
-        match: recentNotesPath("project-1"),
-        response: paged([]),
-      },
-      {
-        match: activeSessionsPath("project-1"),
-        response: paged([]),
-      },
-      {
-        match: stagedAnalysesPath("project-1"),
-        response: paged([]),
-      },
-      {
-        match: committedAnalysesPath("project-1"),
-        response: paged([], { limit: 1, offset: 0, total: 0 }),
-      },
+      ...emptyWorkspace("project-1"),
     ]);
 
     render(<App />);
@@ -115,18 +90,20 @@ describe("App", () => {
     fireEvent.click(stageButton);
 
     expect(await screen.findByText("Question staged.")).toBeInTheDocument();
-    expect(
-      await screen.findByText("How stable is the rig?", { selector: ".item strong" })
-    ).toBeInTheDocument();
+    const activate = () => screen.getByRole("button", { name: "Commit (activate)" });
+    const primary = () => screen.getByLabelText("Primary question (required)");
+    await waitFor(() => expect(activate()).toBeEnabled());
+    fireEvent.click(activate());
+    expect(await screen.findByText("Activation denied")).toBeVisible();
+    expect(within(activate().closest("article")).getByText("How stable is the rig?")).toBeVisible();
+    expect(within(primary()).queryByRole("option", { name: "How stable is the rig?" })).toBeNull();
 
-    const activateButton = screen.getByRole("button", { name: "Commit (activate)" });
-    await waitFor(() => expect(activateButton).toBeEnabled());
-    fireEvent.click(activateButton);
-
-    expect(await screen.findByText("Question activated.")).toBeInTheDocument();
-    await waitFor(() => {
-      expect(screen.queryByRole("button", { name: "Commit (activate)" })).not.toBeInTheDocument();
-    });
+    canActivate = true;
+    fireEvent.click(activate());
+    expect(await screen.findByText("Question activated.")).toBeVisible();
+    expect(within(primary()).getByRole("option", { name: "How stable is the rig?" }))
+      .toHaveValue("question-1");
+    expect(screen.queryByRole("button", { name: "Commit (activate)" })).not.toBeInTheDocument();
   });
 
   it("stages a question under parents and renders the question map", async () => {
@@ -153,7 +130,8 @@ describe("App", () => {
       text: "Which analysis controls rule out speed artifacts?",
     });
 
-    const fetchMock = installFetchMock([
+    const fetchMock = installAppFetchMock([
+      ...dashboardPanels("project-1"),
       {
         match: "/auth/me",
         response: apiResponse({ role: "admin", username: "sam" }),
@@ -275,7 +253,8 @@ describe("App", () => {
       text: "Does lifecycle nuance explain the ATF4 phenotype?",
     });
 
-    installFetchMock([
+    installAppFetchMock([
+      ...dashboardPanels("project-1"),
       {
         match: "/auth/me",
         response: apiResponse({ role: "admin", username: "sam" }),
@@ -366,7 +345,8 @@ describe("App", () => {
     localStorage.setItem(TOKEN_STORAGE_KEY, "token-question-refactor");
     window.history.replaceState({}, "", `/app/questions/${sourceId}`);
 
-    const fetchMock = installFetchMock([
+    const fetchMock = installAppFetchMock([
+      emptyRoster("project-1"),
       {
         match: "/auth/me",
         response: apiResponse({ role: "admin", username: "sam" }),

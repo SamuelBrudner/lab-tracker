@@ -476,6 +476,11 @@ export interface operations {
       };
     };
     responses: {
+      200: {
+        content: {
+          "application/json": components["schemas"]["Envelope_Session_"];
+        };
+      };
       201: {
         content: {
           "application/json": components["schemas"]["Envelope_Session_"];
@@ -1345,6 +1350,7 @@ export interface components {
       "updated_at"?: string;
     };
     "SessionCreate": {
+      "client_capture_id"?: (string | null);
       "primary_question_id"?: (string | null);
       "project_id": string;
       "session_type": components["schemas"]["SessionType"];

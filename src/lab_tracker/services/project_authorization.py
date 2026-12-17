@@ -195,13 +195,8 @@ class ProjectAuthorizationPolicy(BaseService):
             )
             if not inherits_read:
                 continue
-            group_id = group_membership.group_id
-            projects = self.query_from_repository(
-                loader=lambda repository, group_id=group_id: repository.query_projects(
-                    group_id=group_id,
-                    limit=None,
-                    offset=0,
-                ),
+            projects, _ = self.repository.query_projects(
+                group_id=group_membership.group_id, limit=None, offset=0
             )
             project_ids.update(project.project_id for project in projects)
         return project_ids
@@ -246,6 +241,21 @@ class ProjectAuthorizationPolicy(BaseService):
         role = self.membership_role(project_id, actor)
         if role not in PROJECT_READ_ROLES:
             raise PermissionDeniedError("Project access required.")
+
+    def readable_projects_for_user(self, user_id: UUID, project_ids: set[UUID]) -> set[UUID]:
+        """Check an account's current grants, independent of the caller's privileges."""
+
+        if not project_ids:
+            return set()
+        role = self.repository.user_role(user_id)
+        if role is None:
+            return set()
+        actor = AuthContext(user_id=user_id, role=Role(role))
+        if len(project_ids) == 1:
+            project_id = next(iter(project_ids))
+            return {project_id} if self.can_read(project_id, actor=actor) else set()
+        accessible = self.accessible_project_ids(actor)
+        return project_ids if accessible is None else project_ids & accessible
 
     def can_read(
         self,

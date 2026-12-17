@@ -17,6 +17,24 @@ Every path follows the same rules:
 - **It never gets in your way.** Client capture is fail-soft: a failure never
   breaks your notebook, script, command, or save. Work captured while the
   server is unreachable waits in the checkout's outbox and syncs later.
+  Preview queued work with `lt outbox sync --dry-run`. It can read the server
+  and report unreadable events, but leaves the queue and server unchanged.
+  Use `lt watch run --limit 10` to queue up to ten new or restored items and
+  attempt up to ten deliveries across watch, repo and HPC combined.
+  Each queue tries waiting uploads before retrying failed ones. Check
+  `errors` for files that need attention even if other captures arrived.
+- **Check the destination.** Saved relative watch folders start at the
+  checkout. A scan can override the project for one run. When two projects
+  watch the same file, each gets its own note. Each can also record the
+  same pipeline run. Queued agent files and notebook pages keep the project
+  selected at capture. For older events with no project, check the current
+  binding before sync. Manifest uploads always start staged. A manifest
+  cannot request an AI draft. Use `lt watch sync --request-draft` to opt in.
+  Agent writes use the same exclusions as folder scans. A cluster job
+  keeps the project, question and cluster saved at submission, even if you
+  change your defaults before it finishes.
+  When using `lt capture file`, write its JSON result
+  to a separate file. For session links, wait for the session to load.
 - **It points, it does not copy.** Large files stay where they are; Lab
   Tracker keeps a pointer, a content hash, and bounded text.
 - **Setup asks first.** Every setup command previews with `--dry-run` and
@@ -42,6 +60,10 @@ The same guidance appears in `lt setup status` and in each repository checked by
 
 ## At the bench
 
+Online saves need a note ID from the server. When switching projects, select
+the file again in the new workspace. On a phone, a hint applies to the
+current capture only.
+
 | You want to... | Use | Guide |
 | --- | --- | --- |
 | Jot a note, photo, or voice memo from your phone | The paired phone capture page, offline-first | [Phone capture quickstart](phone-capture-quickstart.md) |
@@ -54,7 +76,36 @@ The same guidance appears in `lt setup status` and in each repository checked by
 | Save a protocol, paper, or vendor page from a desktop browser | The **Desktop bookmarklet** on the Devices page | [Bench capture](bench-capture.md#desktop-bookmarklet) |
 | Get lot numbers and session links from photos | Photograph the reagent barcode or the session's `LT-<code>` label (server needs the `decode` extra) | [Decoded labels and file headers](decoded-labels-and-file-headers.md) |
 
+## Repeating a capture
+
+**Workspace drafts.** After a reload, choose the same project and select
+**Restore them** to recover a quick note or a staged question you were
+writing. A question draft includes its type, hypothesis and parent links.
+If a save went through but the reply was lost, submitting the restored
+draft unchanged finds the original record. Editing it starts a new entry.
+Signing out clears local drafts.
+
+**File notes.** If an upload was not confirmed, you can switch projects
+and come back in the same tab. To retry, select the same file and use
+the same transcript and question. To save a separate note with that file,
+choose **Start a new upload** first. After a reload, check Recent Notes
+before trying again. The browser keeps file retries only while the
+workspace is open.
+
+When two notes share the same first line, open the intended note by ID
+before editing or committing it. The same rule applies to project names
+and question text in Python. For `lt note --metadata`, use one JSON object
+with unique names and text, number or boolean values.
+
+`lt import-folder` checks for an existing copy in the destination project.
+On filesystems that allow trailing spaces, the exact file name matters.
+
 ## In notebooks and scripts
+
+Changing the saved server clears the previous token and default project.
+Check both before syncing. Offline MATLAB saves stay separate by project.
+Python's `capture()` and `capture_figures()` skip files outside the chosen
+folder. To keep older relative file IDs, pass `logical_prefix=""`.
 
 | You want to... | Set up once | Guide |
 | --- | --- | --- |
@@ -62,7 +113,7 @@ The same guidance appears in `lt setup status` and in each repository checked by
 | Keep a daily page of each notebook's reasoning (markdown and a code summary) | `lt setup autotrack --jupyter --yes`, then restart Jupyter | [Notebook and script capture](notebook-and-script-capture.md) |
 | Capture figures from plain `python script.py` runs, including `plt.show()` | `lt setup autotrack --scripts --yes` in that environment | [Notebook and script capture](notebook-and-script-capture.md) |
 | Capture figures from R (`ggsave()` and file graphics devices) | `lt setup autotrack --r --yes` | [R integration](lab-tracker-r.md) |
-| Capture figures from MATLAB, even offline | `labtracker.savefig` in the MATLAB package | [MATLAB integration](lab-tracker-matlab.md) |
+| Capture figures from MATLAB, even offline | `labtracker.savefig` keeps the preview limit through sync. Oversized figures stay local. | [MATLAB integration](lab-tracker-matlab.md) |
 | Capture one saved file from any language or tool | `lt capture file PATH` | [Watch-folder capture](watch-folder-capture.md#capturing-one-saved-file-from-any-runtime) |
 | Save figures from code explicitly, with run context | `savefig()`, `capture_figures()`, `run_context()` in `lab_tracker_client` | [Notebook and script capture](notebook-and-script-capture.md) |
 
@@ -105,7 +156,7 @@ variable.
 | --- | --- |
 | Slack | A slash command or a **Save to Lab Tracker** message shortcut, as the mapped person |
 | Email | Mail sent to a person's private capture address, shown to them under **Devices → Email capture** |
-| Instrument calendars | Bookings from ICS feeds, so sessions can be suggested for them |
+| Instrument calendars | Moving a booking updates its suggestion. Each repeat can suggest a separate session. Canceled slots release their captures. |
 | Registered-store scans | New files in a registered data store, as `store://` pointers |
 | Photo decoding | QR codes and barcodes in uploaded photos, with the optional `decode` extra |
 

@@ -86,9 +86,8 @@ def clarification_id(question: str) -> str:
     return "clarification-" + sha256(question.encode()).hexdigest()[:20]
 
 
-def review_triage(change_set: GraphChangeSet) -> dict[str, Any]:
-    """Return stable dependency groups and counts from the current operations."""
-    operations = sorted(change_set.operations, key=lambda op: (op.sequence, str(op.operation_id)))
+def draft_note_targets(change_set: GraphChangeSet) -> dict[str, list[dict[str, Any]]]:
+    """The note links available to the drafter and reviewer, keyed by note ID."""
     note_targets: dict[str, list[dict[str, Any]]] = {}
     for key in ("batch_notes", "recent_notes", "source_artifacts"):
         for note in change_set.context_packet.get(key, []):
@@ -101,6 +100,13 @@ def review_triage(change_set: GraphChangeSet) -> dict[str, Any]:
         for note in project.get("recent_notes", []):
             if isinstance(note, dict) and isinstance(note.get("targets"), list):
                 note_targets[str(note.get("id"))] = note["targets"]
+    return note_targets
+
+
+def review_triage(change_set: GraphChangeSet) -> dict[str, Any]:
+    """Return stable dependency groups and counts from the current operations."""
+    operations = sorted(change_set.operations, key=lambda op: (op.sequence, str(op.operation_id)))
+    note_targets = draft_note_targets(change_set)
     parent = list(range(len(operations)))
 
     def root(index: int) -> int:

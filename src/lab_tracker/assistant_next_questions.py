@@ -39,6 +39,27 @@ def is_research_facing_prompt(text: str) -> bool:
     return any(trigger in folded for trigger in RESEARCH_PROMPT_TRIGGERS)
 
 
+def project_ids_for_next_question_lookup(
+    goals: list[JsonObject],
+    project_id: str | None,
+) -> list[str | None]:
+    """Choose the same search scope for the SDK and MCP clients."""
+    if project_id is not None:
+        return [project_id]
+    projects: set[str] = set()
+    for goal in goals:
+        owner = _optional_record_id(goal, "project_id")
+        if owner:
+            projects.add(owner)
+        elif _goal_links_to(goal, "question"):
+            # The link names a question without its project. Read visible
+            # questions and claims once, then apply each goal's scope below.
+            return [None]
+        else:
+            projects.update(_goal_links_to(goal, "project"))
+    return sorted(projects)
+
+
 def build_next_questions_payload(
     goals: list[JsonObject],
     questions: list[JsonObject],
@@ -83,17 +104,13 @@ def build_next_questions_payload(
     seen_pairs: set[tuple[str, str]] = set()
     for goal in open_goals:
         goal_id = _record_id(goal, "goal_id")
-        goal_project_id = _optional_record_id(goal, "project_id")
-        goal_question_links = _goal_question_links(goal)
+        owner = _optional_record_id(goal, "project_id")
+        projects = {owner} if owner else set(_goal_links_to(goal, "project"))
+        goal_question_links = _goal_links_to(goal, "question")
         for question in open_questions:
             question_id = _record_id(question, "question_id")
             question_project_id = _optional_record_id(question, "project_id")
-            if (
-                question_id not in goal_question_links
-                and goal_project_id
-                and question_project_id
-                and goal_project_id != question_project_id
-            ):
+            if question_id not in goal_question_links and question_project_id not in projects:
                 continue
             pair = (goal_id, question_id)
             if pair in seen_pairs:
@@ -219,24 +236,29 @@ def _empty_payload(reason: str, truncation: JsonObject) -> JsonObject:
 def _answered_question_ids(claims: list[JsonObject]) -> set[str]:
     answered: set[str] = set()
     for claim in claims:
-        if str(claim.get("status") or "") not in ANSWERING_CLAIM_STATUSES:
+        # A later pivot or claim can invalidate a stored answer. Older
+        # responses carry only the original status.
+        status = claim.get("effective_status") or claim.get("status")
+        if status not in ANSWERING_CLAIM_STATUSES:
             continue
         for value in claim.get("answers_question_ids") or []:
             answered.add(str(value))
     return answered
 
 
-def _goal_question_links(goal: JsonObject) -> dict[str, JsonObject]:
+def _goal_links_to(goal: JsonObject, entity_type: str) -> dict[str, JsonObject]:
     links: dict[str, JsonObject] = {}
     for link in goal.get("links") or []:
         if not isinstance(link, dict):
             continue
-        if str(link.get("entity_type") or "") != "question":
+        # GoalLink responses nest the reference, older callers supply it inline.
+        target = link.get("target", link)
+        if not isinstance(target, dict) or target.get("entity_type") != entity_type:
             continue
         if str(link.get("link_status") or "") == "dropped":
             continue
-        entity_id = str(link.get("entity_id") or "")
-        if entity_id:
+        entity_id = str(target.get("entity_id") or "")
+        if entity_id and links.get(entity_id, {}).get("link_status") != "committed":
             links[entity_id] = link
     return links
 

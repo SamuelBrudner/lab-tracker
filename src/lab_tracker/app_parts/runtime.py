@@ -25,6 +25,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session, sessionmaker
 
 from lab_tracker.api import LabTrackerAPI
+from lab_tracker.app_parts.background import run_background_tick
 from lab_tracker.app_parts.middleware import system_auth_context
 from lab_tracker.application.store_health_queries import (
     LOCAL_STORE_HEALTH_UNSUPPORTED,
@@ -571,7 +572,7 @@ async def _graph_draft_worker_loop(app: FastAPI) -> None:
     poll_seconds = settings.graph_draft_worker_poll_seconds
     while True:
         try:
-            processed = await asyncio.to_thread(_process_one_graph_draft_batch_run, app)
+            processed = await run_background_tick(_process_one_graph_draft_batch_run, app)
         except asyncio.CancelledError:
             raise
         except Exception:
@@ -586,7 +587,7 @@ async def _graph_draft_scheduler_loop(app: FastAPI) -> None:
     interval_seconds = settings.graph_draft_scheduler_interval_seconds
     while True:
         try:
-            await asyncio.to_thread(_enqueue_due_graph_draft_batches, app)
+            await run_background_tick(_enqueue_due_graph_draft_batches, app)
         except asyncio.CancelledError:
             raise
         except Exception:
@@ -598,7 +599,7 @@ async def _review_email_worker_loop(app: FastAPI) -> None:
     settings = app.state.settings
     while True:
         try:
-            processed = await asyncio.to_thread(_process_one_review_email, app)
+            processed = await run_background_tick(_process_one_review_email, app)
         except asyncio.CancelledError:
             raise
         except Exception:

@@ -471,42 +471,48 @@ class SQLAlchemyReviewEmailOutboxRepository(ReviewEmailOutboxRepository):
         )
         return email_delivery_from_model(row) if row is not None else None
 
-    def dead_letter_expired_leases(
+    def dead_letter_exhausted_deliveries(
         self,
         *,
         now: datetime,
         max_attempts: int,
     ) -> builtins.list[UUID]:
-        """Fail expired leases that already used ``max_attempts``; return their ids.
+        """Apply the current attempt limit to queued retries and expired leases.
 
-        Every claim counts as an attempt, including one whose worker died
-        before reporting a result, so such a delivery is dead-lettered as FAILED
-        (visible in the delivery list) instead of being re-leased forever. An
-        idle poll only reads: the write runs only when a row qualifies.
+        Leave live leases alone. An idle poll only reads.
         """
 
         if max_attempts < 1:
             raise ValueError("max_attempts must be at least 1.")
         self._session.flush()
         over_budget = and_(
-            _expired_lease(now),
+            or_(
+                _expired_lease(now),
+                ReviewEmailOutboxModel.status == ReviewEmailDeliveryStatus.RETRYABLE,
+            ),
             ReviewEmailOutboxModel.attempt_count >= max_attempts,
         )
-        candidate_ids = list(
-            self._session.scalars(select(ReviewEmailOutboxModel.delivery_id).where(over_budget))
-        )
+        candidates = self._session.execute(
+            select(
+                ReviewEmailOutboxModel.delivery_id,
+                ReviewEmailOutboxModel.status,
+                ReviewEmailOutboxModel.attempt_count,
+            ).where(over_budget)
+        ).all()
         dead_lettered: builtins.list[UUID] = []
-        for delivery_id in candidate_ids:
+        for delivery_id, status, attempts in candidates:
+            reason = (
+                f"Delivery lease expired after {attempts} attempt(s) without a reported result."
+                if status == ReviewEmailDeliveryStatus.SENDING
+                else f"Delivery retry limit reached after {attempts} attempt(s)."
+            )
             result = self._session.execute(
                 update(ReviewEmailOutboxModel)
                 .where(ReviewEmailOutboxModel.delivery_id == delivery_id)
                 .where(over_budget)
                 .values(
                     status=ReviewEmailDeliveryStatus.FAILED,
-                    last_error=(
-                        f"Delivery lease expired after {max_attempts} attempt(s) "
-                        "without a reported result."
-                    ),
+                    last_error=reason,
                     next_attempt_at=None,
                     claim_token=None,
                     claimed_at=None,
@@ -530,7 +536,7 @@ class SQLAlchemyReviewEmailOutboxRepository(ReviewEmailOutboxRepository):
         """Lease one due delivery without allowing two workers to own it.
 
         A stale lease is reclaimable only while it has attempts left; one that
-        used ``max_attempts`` waits for :meth:`dead_letter_expired_leases`.
+        used ``max_attempts`` waits for :meth:`dead_letter_exhausted_deliveries`.
         """
 
         if lease_until <= now:
@@ -549,11 +555,10 @@ class SQLAlchemyReviewEmailOutboxRepository(ReviewEmailOutboxRepository):
             ),
             ReviewEmailOutboxModel.next_attempt_at <= now,
         )
-        stale_claim = and_(
-            expired_lease,
+        eligible = and_(
+            or_(due_unclaimed, expired_lease),
             ReviewEmailOutboxModel.attempt_count < max_attempts,
         )
-        eligible = or_(due_unclaimed, stale_claim)
         candidate_stmt = (
             select(ReviewEmailOutboxModel)
             .where(eligible)

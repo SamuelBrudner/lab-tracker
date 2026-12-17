@@ -3,9 +3,18 @@ import * as React from "react";
 import { apiListRequest, buildApiPath, fetchAllPages } from "../shared/api.js";
 import { projects as projectsGateway } from "../shared/gateways/index.js";
 
+import { useProjectRequest } from "./useProjectRequest.js";
+
 const { useCallback, useEffect, useMemo, useRef, useState } = React;
 
 const LAST_PROJECT_STORAGE_KEY = "lab-tracker:last-used-project-id";
+const EMPTY_PROJECT = {
+  projectId: "",
+  questions: [],
+  datasets: [],
+  counts: { datasets: 0, notes: 0, questions: 0 },
+  collectionsLoaded: false,
+};
 
 function readStoredProjectId() {
   try {
@@ -55,31 +64,25 @@ function useProjectWorkspaceData({
       writeStoredProjectId(selectedProjectId);
     }
   }, [selectedProjectId]);
-  const [questions, setQuestions] = useState([]);
-  const [datasets, setDatasets] = useState([]);
-  const [projectCounts, setProjectCounts] = useState({
-    datasets: 0,
-    notes: 0,
-    questions: 0,
-  });
+  const [data, setData] = useState(EMPTY_PROJECT);
+  // Never expose actions on the previous project's records while loading
+  // the next one, including when the new request fails.
+  const { questions, datasets, counts: projectCounts, collectionsLoaded } =
+    data.projectId === selectedProjectId ? data : EMPTY_PROJECT;
   const projectsRequestRef = useRef(0);
-  const projectDataRequestRef = useRef(0);
+  const startRequest = useProjectRequest(selectedProjectId, token, enabled);
 
   const clearProjectState = useCallback(() => {
     setSelectedProjectId("");
-    setQuestions([]);
-    setDatasets([]);
-    setProjectCounts({ datasets: 0, notes: 0, questions: 0 });
+    setData(EMPTY_PROJECT);
   }, []);
 
   const refreshProjectData = useCallback(
     async (projectId) => {
-      if (!projectId) {
+      const isCurrent = startRequest(projectId);
+      if (!isCurrent) {
         return;
       }
-
-      const requestId = projectDataRequestRef.current + 1;
-      projectDataRequestRef.current = requestId;
       const [nextQuestions, nextDatasets, notePage] = await Promise.all([
         fetchAllPages(buildApiPath("/questions", { project_id: projectId }), { token }),
         fetchAllPages(buildApiPath("/datasets", { project_id: projectId }), { token }),
@@ -88,28 +91,30 @@ function useProjectWorkspaceData({
         }),
       ]);
 
-      if (projectDataRequestRef.current !== requestId) {
+      if (!isCurrent()) {
         return;
       }
-      setQuestions(nextQuestions);
-      setDatasets(nextDatasets);
-      setProjectCounts({
-        datasets: nextDatasets.length,
-        notes: notePage.meta.total,
-        questions: nextQuestions.length,
+      setData({
+        projectId,
+        questions: nextQuestions,
+        datasets: nextDatasets,
+        collectionsLoaded: true,
+        counts: {
+          datasets: nextDatasets.length,
+          notes: notePage.meta.total,
+          questions: nextQuestions.length,
+        },
       });
     },
-    [token]
+    [startRequest, token]
   );
 
   const refreshProjectCounts = useCallback(
     async (projectId, { clearCollections = false } = {}) => {
-      if (!projectId) {
+      const isCurrent = startRequest(projectId);
+      if (!isCurrent) {
         return;
       }
-
-      const requestId = projectDataRequestRef.current + 1;
-      projectDataRequestRef.current = requestId;
       const [questionPage, datasetPage, notePage] = await Promise.all([
         apiListRequest(buildApiPath("/questions", { project_id: projectId, limit: 1, offset: 0 }), {
           token,
@@ -122,20 +127,20 @@ function useProjectWorkspaceData({
         }),
       ]);
 
-      if (projectDataRequestRef.current !== requestId) {
+      if (!isCurrent()) {
         return;
       }
-      if (clearCollections) {
-        setQuestions([]);
-        setDatasets([]);
-      }
-      setProjectCounts({
-        datasets: datasetPage.meta.total,
-        notes: notePage.meta.total,
-        questions: questionPage.meta.total,
-      });
+      setData((current) => ({
+        ...(clearCollections || current.projectId !== projectId ? EMPTY_PROJECT : current),
+        projectId,
+        counts: {
+          datasets: datasetPage.meta.total,
+          notes: notePage.meta.total,
+          questions: questionPage.meta.total,
+        },
+      }));
     },
-    [token]
+    [startRequest, token]
   );
 
   const refreshProjects = useCallback(async () => {
@@ -167,7 +172,6 @@ function useProjectWorkspaceData({
   useEffect(() => {
     if (!enabled) {
       projectsRequestRef.current += 1;
-      projectDataRequestRef.current += 1;
       setProjects([]);
       setProjectsLoaded(false);
       clearProjectState();
@@ -197,10 +201,7 @@ function useProjectWorkspaceData({
 
   useEffect(() => {
     if (!enabled || !selectedProjectId) {
-      projectDataRequestRef.current += 1;
-      setQuestions([]);
-      setDatasets([]);
-      setProjectCounts({ datasets: 0, notes: 0, questions: 0 });
+      setData(EMPTY_PROJECT);
       return;
     }
 
@@ -253,6 +254,7 @@ function useProjectWorkspaceData({
 
   return {
     activeQuestions,
+    collectionsLoaded,
     datasets,
     noteCount: projectCounts.notes,
     projects,

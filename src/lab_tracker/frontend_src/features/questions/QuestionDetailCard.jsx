@@ -63,7 +63,7 @@ function QuestionDetailCard({
   setFlash = () => {},
 }) {
   const { data: question, error, loading } = useApiResource(
-    token && questionId ? `/questions/${questionId}` : "",
+    questionId ? `/questions/${questionId}` : "",
     token,
     "Failed to load question."
   );
@@ -76,14 +76,14 @@ function QuestionDetailCard({
   });
   const canWrite = question?.project_id ? questionAccess.canContribute : dashboardCanWrite;
   const { data: projectQuestions, error: projectQuestionsError } = useAllPagesResource(
-    token && question?.project_id
+    question?.project_id
       ? buildApiPath("/questions", { project_id: question.project_id })
       : "",
     token,
     "Failed to load project questions."
   );
   const { data: targetedNotes, error: targetedNotesError } = useAllPagesResource(
-    token && question?.project_id
+    question?.project_id
       ? buildApiPath("/notes", {
           project_id: question.project_id,
           target_entity_type: "question",
@@ -94,7 +94,7 @@ function QuestionDetailCard({
     "Failed to load targeted notes."
   );
   const { data: refactors } = useApiResource(
-    token && questionId
+    questionId
       ? buildApiPath(`/questions/${questionId}/refactors`, { limit: 50, offset: 0 })
       : "",
     token,
@@ -103,8 +103,14 @@ function QuestionDetailCard({
   const [refactorOpen, setRefactorOpen] = useState(false);
   // A double click must not send two refactor requests: the ref blocks the
   // second submit synchronously, the state disables the button.
-  const refactorInFlightRef = useRef(false);
+  const refactorInFlightRef = useRef(null);
   const [refactorSubmitting, setRefactorSubmitting] = useState(false);
+  useLayoutEffect(() => {
+    setRefactorSubmitting(false);
+    return () => {
+      refactorInFlightRef.current = null;
+    };
+  }, [questionId]);
   const [form, setForm] = useState({
     childQuestionIds: [],
     hypothesis: "",
@@ -208,7 +214,8 @@ function QuestionDetailCard({
       return;
     }
 
-    refactorInFlightRef.current = true;
+    const request = Symbol();
+    refactorInFlightRef.current = request;
     setRefactorSubmitting(true);
     setBusy(true);
     setFlash("", "");
@@ -229,16 +236,21 @@ function QuestionDetailCard({
         method: "POST",
         token,
       });
+      if (refactorInFlightRef.current !== request) return;
       setFlash("Question refactored.");
       const replacementId = result?.replacement_question?.question_id;
       if (replacementId) {
         navigate(`/app/questions/${replacementId}`);
       }
     } catch (err) {
-      setFlash("", err.message || "Failed to refactor question.");
+      if (refactorInFlightRef.current === request) {
+        setFlash("", err.message || "Failed to refactor question.");
+      }
     } finally {
-      refactorInFlightRef.current = false;
-      setRefactorSubmitting(false);
+      if (refactorInFlightRef.current === request) {
+        refactorInFlightRef.current = null;
+        setRefactorSubmitting(false);
+      }
       setBusy(false);
     }
   }

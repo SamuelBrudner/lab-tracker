@@ -4,8 +4,8 @@ import { fireEvent, render, screen, waitFor, within } from "@testing-library/rea
 import { describe, expect, it } from "vitest";
 
 import { createMemoryStorage, createUploadQueue } from "../../shared/upload-queue.js";
-import { apiResponse, errorResponse, installFetchMock } from "../../test/utils.js";
-import { PhotoImportPanel, summaryText } from "./PhotoImportPanel.jsx";
+import { apiResponse, errorResponse, installFetchMock, readFileBytes } from "../../test/utils.js";
+import { PhotoImportPanel } from "./PhotoImportPanel.jsx";
 
 const SESSION = {
   project_id: "project-1",
@@ -16,8 +16,18 @@ const SESSION = {
 };
 const TAKEN_AT = Date.parse("2026-09-28T09:30:00Z");
 
-function photo(name) {
-  return new File([`bytes of ${name}`], name, { type: "image/jpeg", lastModified: TAKEN_AT });
+function photo(name, minute = 0) {
+  return new File([new Uint8Array([255, 216, 0]), name, new Uint8Array([255, 217])], name, {
+    type: "image/jpeg",
+    lastModified: TAKEN_AT + minute * 60_000,
+  });
+}
+
+async function expectOriginal(upload, original) {
+  expect(upload.name).toBe(original.name);
+  expect(upload.file.type).toBe(original.type);
+  expect(await readFileBytes(upload.file)).toEqual(await readFileBytes(original));
+  expect(upload.metadata.captured_at).toBe(new Date(original.lastModified).toISOString());
 }
 
 function memoryQueue() {
@@ -27,7 +37,7 @@ function memoryQueue() {
   });
 }
 
-function installRoutes({ uploads, texts, failing = new Set(), offline = { value: false } }) {
+function installRoutes({ uploads, texts, attempts = [], failing = new Set(), offline = { value: false }, rejectFirstSummary = false }) {
   return installFetchMock([
     {
       method: "POST",
@@ -37,16 +47,19 @@ function installRoutes({ uploads, texts, failing = new Set(), offline = { value:
           throw new TypeError("Failed to fetch");
         }
         const body = request.init.body;
-        const name = body.get("file").name;
-        if (failing.has(name)) {
+        const file = body.get("file");
+        const upload = {
+          clientCaptureId: body.get("client_capture_id"),
+          file,
+          metadata: JSON.parse(body.get("metadata")),
+          name: file.name,
+          targets: JSON.parse(body.get("targets")),
+        };
+        attempts.push(upload);
+        if (failing.has(file.name)) {
           return errorResponse("Storage is full.", 507);
         }
-        uploads.push({
-          clientCaptureId: body.get("client_capture_id"),
-          metadata: JSON.parse(body.get("metadata")),
-          name,
-          targets: JSON.parse(body.get("targets")),
-        });
+        uploads.push(upload);
         return apiResponse({ note_id: `photo-note-${uploads.length}` }, 201);
       },
     },
@@ -58,6 +71,9 @@ function installRoutes({ uploads, texts, failing = new Set(), offline = { value:
           throw new TypeError("Failed to fetch");
         }
         texts.push(JSON.parse(request.init.body));
+        if (rejectFirstSummary && texts.length === 1) {
+          return errorResponse("Summary unavailable.", 503);
+        }
         return apiResponse({ note_id: `summary-${texts.length}` }, 201);
       },
     },
@@ -106,11 +122,8 @@ describe("PhotoImportPanel", () => {
     renderPanel();
 
     // A non-image that slipped past the picker's filter is left out.
-    pickPhotos([
-      photo("gel-1.jpg"),
-      new File(["plain"], "notes.txt", { type: "text/plain" }),
-      photo("gel-2.jpg"),
-    ]);
+    const images = [photo("gel-1.jpg"), photo("gel-2.jpg", 1)];
+    pickPhotos([images[0], new File(["plain"], "notes.txt", { type: "text/plain" }), images[1]]);
 
     await waitFor(() => expect(texts).toHaveLength(1));
     expect(uploads.map((upload) => upload.name)).toEqual(["gel-1.jpg", "gel-2.jpg"]);
@@ -118,6 +131,7 @@ describe("PhotoImportPanel", () => {
     expect(bundleIds.size).toBe(1);
     const [bundleId] = bundleIds;
     for (const [index, upload] of uploads.entries()) {
+      await expectOriginal(upload, images[index]);
       expect(upload.targets).toEqual([{ entity_id: "session-1", entity_type: "session" }]);
       expect(upload.metadata).toMatchObject({
         capture_channel: "import",
@@ -125,8 +139,6 @@ describe("PhotoImportPanel", () => {
         capture_import_total: 2,
         capture_kind: "image",
         capture_source: "mobile_capture",
-        // The photo's own clock, not the import time.
-        captured_at: "2026-09-28T09:30:00.000Z",
       });
     }
     expect(new Set(uploads.map((upload) => upload.clientCaptureId)).size).toBe(2);
@@ -149,15 +161,19 @@ describe("PhotoImportPanel", () => {
     const uploads = [];
     const texts = [];
     const failing = new Set(["gel-2.jpg"]);
-    const fetchMock = installRoutes({ uploads, texts, failing });
+    const attempts = [];
+    installRoutes({ uploads, texts, failing, attempts });
     renderPanel();
 
-    pickPhotos([photo("gel-1.jpg"), photo("gel-2.jpg"), photo("gel-3.jpg")]);
+    const retried = photo("gel-2.jpg", 1);
+    pickPhotos([photo("gel-1.jpg"), retried, photo("gel-3.jpg", 2)]);
 
     await waitFor(() => expect(texts).toHaveLength(1));
     expect(within(photoRow("gel-2.jpg")).getByText("Failed")).toBeInTheDocument();
     expect(within(photoRow("gel-2.jpg")).getByText(/Storage is full/)).toBeInTheDocument();
     expect(screen.getByText(/3 of 3 done · 2 uploaded · 1 failed/)).toBeInTheDocument();
+    expect(texts[0].raw_content).toContain("2 uploaded, 0 queued offline and 1 failed");
+    expect(texts[0].raw_content).toContain("gel-2.jpg (Failed)");
 
     failing.clear();
     fireEvent.click(screen.getByRole("button", { name: "Retry gel-2.jpg" }));
@@ -165,15 +181,29 @@ describe("PhotoImportPanel", () => {
     await waitFor(() =>
       expect(within(photoRow("gel-2.jpg")).getByText("Uploaded")).toBeInTheDocument()
     );
-    const attempts = fetchMock.mock.calls
-      .filter(([url]) => url === "/notes/upload-file")
-      .map(([, init]) => init.body)
-      .filter((body) => body.get("file").name === "gel-2.jpg")
-      .map((body) => body.get("client_capture_id"));
-    expect(attempts).toHaveLength(2);
-    expect(attempts[0]).toBe(attempts[1]);
+    expect(uploads.map((upload) => upload.name)).toEqual(["gel-1.jpg", "gel-3.jpg", "gel-2.jpg"]);
+    const secondPhoto = attempts.filter((upload) => upload.name === retried.name);
+    expect(secondPhoto).toHaveLength(2);
+    for (const upload of secondPhoto) await expectOriginal(upload, retried);
+    expect(secondPhoto[0].clientCaptureId).toBeTruthy();
+    expect(secondPhoto[1].clientCaptureId).toBe(secondPhoto[0].clientCaptureId);
     // The summary note was written once, not per retry.
     expect(texts).toHaveLength(1);
+  });
+
+  it("replays the initial summary unchanged when a rejected photo succeeds on retry", async () => {
+    const texts = [];
+    const failing = new Set(["gel-2.jpg"]);
+    installRoutes({ uploads: [], texts, failing, rejectFirstSummary: true });
+    renderPanel();
+
+    pickPhotos([photo("gel-1.jpg"), photo("gel-2.jpg")]);
+    expect(await screen.findByText(/summary note failed/)).toBeVisible();
+    failing.clear();
+    fireEvent.click(await screen.findByRole("button", { name: "Retry failed" }));
+    expect(await screen.findByText(/2 uploaded · summary note saved/)).toBeVisible();
+    expect(texts[0].raw_content).toContain("gel-2.jpg (Failed)");
+    expect(texts[1]).toEqual(texts[0]);
   });
 
   it("queues every photo and the summary offline", async () => {
@@ -184,7 +214,7 @@ describe("PhotoImportPanel", () => {
 
     pickPhotos([photo("gel-1.jpg"), photo("gel-2.jpg")]);
 
-    await waitFor(() => expect(screen.getByText(/2 queued offline/)).toBeInTheDocument());
+    expect(await screen.findByText(/2 queued offline · summary note queued offline/)).toBeVisible();
     const pending = await queue.listPending();
     expect(pending).toHaveLength(3);
     expect(pending.map((job) => job.endpoint)).toEqual([
@@ -196,6 +226,7 @@ describe("PhotoImportPanel", () => {
       { entity_id: "session-1", entity_type: "session" },
     ]);
     expect(pending[2].json.metadata.capture_import_summary).toBe(true);
+    expect(pending[2].json.raw_content).toContain("0 uploaded, 2 queued offline and 0 failed");
   });
 
   it("is unavailable without write access", () => {
@@ -205,9 +236,13 @@ describe("PhotoImportPanel", () => {
     expect(screen.getByRole("button", { name: "Import photos" })).toBeDisabled();
   });
 
-  it("names at most twenty files in the summary", () => {
-    const items = Array.from({ length: 23 }, (_, index) => ({ name: `p${index + 1}.jpg` }));
-    const text = summaryText({ items, sessionLabel: "", total: 23 });
+  it("names at most twenty files in the summary", async () => {
+    const texts = [];
+    installRoutes({ uploads: [], texts });
+    renderPanel();
+    pickPhotos(Array.from({ length: 23 }, (_, index) => photo(`p${index + 1}.jpg`)));
+    await waitFor(() => expect(texts).toHaveLength(1));
+    const text = texts[0].raw_content;
 
     expect(text).toContain("p20.jpg, and 3 more.");
     expect(text).not.toContain("p21.jpg");

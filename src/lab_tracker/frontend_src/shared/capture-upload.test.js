@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 
 import { ContractError } from "./contract.js";
-import { apiResponse, errorResponse, installFetchMock, textResponse } from "../test/utils.js";
+import { apiResponse, errorResponse, installFetchMock, offlinePost, textResponse } from "../test/utils.js";
 import { TEXT_NOTE_PATH, UPLOAD_FILE_PATH } from "./upload-queue.js";
 import {
   OFFLINE_QUEUED,
@@ -160,9 +160,7 @@ describe("uploadOrQueueRawFile", () => {
   });
 
   it("queues offline when the request fails with no HTTP status", async () => {
-    // No matching route -> fetch itself throws (a network-style failure with no
-    // .status), which is the only case that should fall back to the queue.
-    installFetchMock([]);
+    installFetchMock([offlinePost("/notes/upload-file")]);
     const queue = fakeQueue();
     const result = await uploadOrQueueRawFile({
       token: "t",
@@ -183,7 +181,7 @@ describe("uploadOrQueueRawFile", () => {
   });
 
   it("queues the composed captured_at, not the enqueue time, when offline", async () => {
-    installFetchMock([]);
+    installFetchMock([offlinePost("/notes/upload-file")]);
     const queue = fakeQueue();
     // Composed long before the (network-failed) upload attempt.
     const metadata = buildCaptureMetadata({
@@ -304,7 +302,7 @@ describe("createOrQueueTextCapture", () => {
   });
 
   it("queues under the caller's client capture id when one is given", async () => {
-    installFetchMock([]);
+    installFetchMock([offlinePost("/notes")]);
     const queue = fakeQueue();
     await createOrQueueTextCapture({
       token: "t",
@@ -319,7 +317,7 @@ describe("createOrQueueTextCapture", () => {
   });
 
   it("queues the JSON body offline when the request never reaches the server", async () => {
-    installFetchMock([]);
+    installFetchMock([offlinePost("/notes")]);
     const queue = fakeQueue();
     const result = await createOrQueueTextCapture({
       token: "t",
@@ -346,7 +344,7 @@ describe("createOrQueueTextCapture", () => {
   });
 
   it("keeps captured_at in a queued text capture", async () => {
-    installFetchMock([]);
+    installFetchMock([offlinePost("/notes")]);
     const queue = fakeQueue();
     const metadata = buildCaptureMetadata({
       captureMode: "text",
@@ -385,7 +383,7 @@ describe("createOrQueueTextCapture", () => {
   });
 
   it("rethrows the network failure when this browser has no offline queue", async () => {
-    installFetchMock([]);
+    installFetchMock([offlinePost("/notes")]);
     await expect(
       createOrQueueTextCapture({
         token: "t",

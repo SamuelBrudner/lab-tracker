@@ -20,9 +20,11 @@ import httpx
 
 from lab_tracker._version import UNKNOWN_VERSION
 from lab_tracker.assistant_next_questions import (
+    ANSWERING_CLAIM_STATUSES,
     OPEN_GOAL_STATUSES,
     OPEN_QUESTION_STATUSES,
     build_next_questions_payload,
+    project_ids_for_next_question_lookup,
 )
 from lab_tracker.client_release import ReleaseIdentity, installed_release
 from lab_tracker.file_watch import NotRegularFileError, open_regular_file
@@ -48,6 +50,7 @@ from lab_tracker.models import (
     SessionType,
     StoreCapability,
     StoreKind,
+    normalize_scalar_metadata,
 )
 from lab_tracker_client.transport import (
     MAX_UPLOAD_BYTES,
@@ -81,20 +84,21 @@ STORE_CAPABILITY_VALUES = tuple(capability.value for capability in StoreCapabili
 _STORE_AUTHORITY_DENIED_ERROR_CODE = "store_authority_denied"
 _MAX_STORE_AUTHORITY_GRANT_ID_LENGTH = 128
 
+# Prefer the record's own ID over its parent and optional change set.
 _ID_FIELDS = (
     "question_id",
     "note_id",
+    "output_id",
     "session_id",
     "dataset_id",
     "viz_id",
     "visualization_id",
     "analysis_id",
     "claim_id",
-    "change_set_id",
-    "output_id",
-    "store_id",
-    "project_id",
     "goal_id",
+    "store_id",
+    "change_set_id",
+    "project_id",
 )
 
 EVIDENCE_METADATA_KEYS = (
@@ -138,23 +142,35 @@ def connection_profile_path() -> Path:
     return root / "config.json"
 
 
-def load_connection_profile(path: Path | None = None) -> dict[str, str]:
+def load_connection_profile(
+    path: Path | None = None, *, base_url: str | None = None
+) -> dict[str, str]:
     """Read the persisted connection profile; fail-soft to an empty mapping.
 
     Environment variables always win in ``from_env``; the profile only fills
     gaps so hook-, scheduler-, and GUI-launched commands work without
     per-shell env exports. A missing or malformed file must never break a
-    consumer script, so every failure path returns ``{}``.
+    consumer script, so every failure path returns ``{}``. When a destination
+    is given, only its own profile may supply a credential or default project.
     """
 
     with suppress(Exception):
         payload = json.loads((path or connection_profile_path()).read_text(encoding="utf-8"))
         if isinstance(payload, dict):
-            return {
+            profile = {
                 str(key): value.strip()
                 for key, value in payload.items()
                 if isinstance(value, str) and value.strip()
             }
+            if base_url:
+                try:
+                    saved = normalize_instance_base_url(profile.get("base_url") or DEFAULT_BASE_URL)
+                except ValueError:
+                    saved = None
+                if saved != normalize_instance_base_url(base_url):
+                    profile.pop("access_token", None)
+                    profile.pop("default_project_id", None)
+            return profile
     return {}
 
 
@@ -272,7 +288,7 @@ class LTRecord(dict[str, Any]):
     @property
     def id(self) -> Any:
         for field_name in _ID_FIELDS:
-            if field_name in self:
+            if self.get(field_name) is not None:
                 return self[field_name]
         raise AttributeError("record does not include a known id field")
 
@@ -296,6 +312,13 @@ class EvidenceNoteIndex(Protocol):
     def get(self, key: EvidenceNoteKey, /) -> LTRecord | None: ...
 
     def __setitem__(self, key: EvidenceNoteKey, note: LTRecord, /) -> None: ...
+
+
+class _ProjectEvidenceIndex(dict[EvidenceNoteKey, LTRecord]):
+    def __init__(self, project_id: str) -> None:
+        super().__init__()
+        self.project_id = project_id
+
 
 # Sentinel distinguishing "caller did not supply this field" from an explicit
 # empty/None value, so get_or_create only compares fields the caller actually
@@ -331,6 +354,35 @@ def _derive_capture_id(*parts: str) -> str:
 
     digest = hashlib.sha256("\x1f".join(parts).encode("utf-8")).hexdigest()
     return f"gc:{digest[:64]}"
+
+
+def _match_or_creation_key(
+    records: Iterator[LTRecord], field: str, value: str, *scope: str
+) -> tuple[LTRecord | None, str]:
+    """A rename frees the name, but the old record still owns its retry key."""
+    base = _derive_capture_id(*scope, value)
+    occupied = set()
+    match = None
+    for record in records:
+        if record.get(field) == value:
+            if match is not None:
+                raise LTValidationError(
+                    f"Multiple {scope[0]} records match {field} {value!r}. "
+                    "Select the intended record by ID."
+                )
+            match = record
+        key = record.get("client_capture_id")
+        if isinstance(key, str) and key.startswith(base):
+            occupied.add(key)
+    if match is not None:
+        return match, base
+    # Concurrent callers seeing the same records choose the same free key.
+    key = base
+    generation = 0
+    while key in occupied:
+        generation += 1
+        key = f"{base}:{generation}"
+    return None, key
 
 
 @dataclass(frozen=True)
@@ -472,7 +524,6 @@ class LabTracker:
         a different server than the one the token was saved for.
         """
 
-        profile = load_connection_profile()
         canonical_env_url = os.getenv(BASE_URL_ENV)
         legacy_env_url = os.getenv(LEGACY_MCP_BASE_URL_ENV)
         env_base_url = None
@@ -483,6 +534,7 @@ class LabTracker:
                     (LEGACY_MCP_BASE_URL_ENV, legacy_env_url),
                 )
             )
+        profile = load_connection_profile(base_url=env_base_url)
         env_username = os.getenv("LAB_TRACKER_USERNAME") or os.getenv("LAB_TRACKER_MCP_USERNAME")
         profile_token = profile.get("access_token")
         profile_project_id = profile.get("default_project_id")
@@ -493,11 +545,6 @@ class LabTracker:
             )
         except ValueError:
             profile_base_url = DEFAULT_BASE_URL
-            profile_token = None
-            profile_project_id = None
-        if env_base_url and env_base_url != profile_base_url:
-            # The profile's token and project id belong to the profile's
-            # server; project ids are per-server, so neither carries over.
             profile_token = None
             profile_project_id = None
         if env_username:
@@ -575,7 +622,7 @@ class LabTracker:
         search: str | None = None,
         parent_question_id: str | None = None,
         ancestor_question_id: str | None = None,
-        limit: int = MAX_PAGE_SIZE,
+        limit: int | None = MAX_PAGE_SIZE,
         offset: int = 0,
     ) -> list[LTRecord]:
         resolved_status = _validate_optional_enum(
@@ -612,7 +659,7 @@ class LabTracker:
         until: str | None = None,
         target_entity_type: str | None = None,
         target_entity_id: str | None = None,
-        limit: int = MAX_PAGE_SIZE,
+        limit: int | None = MAX_PAGE_SIZE,
         offset: int = 0,
     ) -> list[LTRecord]:
         resolved_status = _validate_optional_enum(
@@ -955,17 +1002,30 @@ class LabTracker:
         project_id: str | None = None,
         limit: int = 5,
     ) -> JsonObject:
+        # The requested limit applies after ranking, across every page.
+        goal_path = "/goals" if project_id is None else f"/projects/{project_id}/goals"
         goals: list[JsonObject] = []
         for status in OPEN_GOAL_STATUSES:
-            goals.extend(self.list_goals(project_id=project_id, status=status))
+            goals.extend(self._iter_all(goal_path, params={"status": status}))
+        if not goals:
+            return build_next_questions_payload([], [], [], limit=limit)
 
-        project_ids = _project_ids_for_next_question_lookup(goals, project_id)
+        project_ids = project_ids_for_next_question_lookup(goals, project_id)
         questions: list[JsonObject] = []
         claims: list[JsonObject] = []
         for lookup_project_id in project_ids:
             for status in OPEN_QUESTION_STATUSES:
-                questions.extend(self.list_questions(project_id=lookup_project_id, status=status))
-            claims.extend(self.list_claims(project_id=lookup_project_id))
+                questions.extend(
+                    self._iter_all(
+                        "/questions", params={"project_id": lookup_project_id, "status": status}
+                    )
+                )
+            for status in ANSWERING_CLAIM_STATUSES:
+                claims.extend(
+                    self._iter_all(
+                        "/claims", params={"project_id": lookup_project_id, "status": status}
+                    )
+                )
 
         return build_next_questions_payload(goals, questions, claims, limit=limit)
 
@@ -1007,7 +1067,9 @@ class LabTracker:
             if status is not _UNSET
             else _UNSET
         )
-        existing = self.find_project_by_name(cleaned_name)
+        existing, capture_id = _match_or_creation_key(
+            self.iter_projects(), "name", cleaned_name, "project"
+        )
         if existing is not None:
             conflicts = _project_field_conflicts(
                 existing, description=description, status=resolved_status
@@ -1033,7 +1095,7 @@ class LabTracker:
                 "name": cleaned_name,
                 "description": "" if description is _UNSET else description,
                 "status": None if resolved_status is _UNSET else resolved_status,
-                "client_capture_id": _derive_capture_id("project", cleaned_name),
+                "client_capture_id": capture_id,
             },
         )
         record = self._data_record(payload)
@@ -1125,7 +1187,13 @@ class LabTracker:
             if status is not _UNSET
             else _UNSET
         )
-        existing = self.find_question_by_text(project_id, cleaned_text)
+        existing, capture_id = _match_or_creation_key(
+            self._iter_all("/questions", params={"project_id": str(project_id)}),
+            "text",
+            cleaned_text,
+            "question",
+            str(project_id),
+        )
         if existing is not None:
             conflicts = _question_field_conflicts(
                 existing,
@@ -1138,10 +1206,13 @@ class LabTracker:
                 if on_conflict == "update":
                     return GetOrCreateResult(
                         "updated",
-                        self._patch_question(
-                            existing.id,
-                            status=resolved_status,
-                            hypothesis=hypothesis,
+                        self._data_record(
+                            self._request(
+                                "PATCH",
+                                f"/questions/{existing.id}",
+                                json_payload={name: pair[1] for name, pair in conflicts.items()},
+                                preserve_json_nulls=True,
+                            )
                         ),
                     )
                 raise LTValidationError(
@@ -1164,30 +1235,11 @@ class LabTracker:
                 "parent_question_ids": (
                     [] if parent_question_ids is _UNSET else list(parent_question_ids or [])
                 ),
-                "client_capture_id": _derive_capture_id(
-                    "question", str(project_id), cleaned_text
-                ),
+                "client_capture_id": capture_id,
             },
         )
         record = self._data_record(payload)
         return GetOrCreateResult("created" if status_code == 201 else "reused", record)
-
-    def _patch_question(
-        self, question_id: Any, *, status: str | None | Any, hypothesis: str | None | Any
-    ) -> LTRecord:
-        payload: JsonObject = {}
-        if status is not _UNSET and status is not None:
-            payload["status"] = status
-        if hypothesis is not _UNSET:
-            payload["hypothesis"] = hypothesis
-        return self._data_record(
-            self._request(
-                "PATCH",
-                f"/questions/{_require_non_empty(str(question_id), 'question_id')}",
-                json_payload=payload,
-                preserve_json_nulls=True,
-            )
-        )
 
     def upsert_question(
         self,
@@ -1237,10 +1289,16 @@ class LabTracker:
 
     def find_note_by_marker(self, project_id: str, marker: str) -> LTRecord | None:
         cleaned = _require_non_empty(marker, "marker")
+        match = None
         for note in self._iter_all("/notes", params={"project_id": str(project_id)}):
             if first_line_marker(str(note.get("raw_content") or "")) == cleaned:
-                return note
-        return None
+                if match is not None:
+                    raise LTConflictError(
+                        "Multiple notes share this first-line marker. "
+                        "Choose the intended note by ID before editing or committing it."
+                    )
+                match = note
+        return match
 
     def find_evidence_note(
         self,
@@ -1281,7 +1339,7 @@ class LabTracker:
             from lab_tracker_client.evidence_index import CachedEvidenceNoteIndex
 
             return CachedEvidenceNoteIndex.load(self, project_id=project_id, cache_dir=cache_dir)
-        index: dict[EvidenceNoteKey, LTRecord] = {}
+        index = _ProjectEvidenceIndex(str(project_id))
         for note in self._iter_all("/notes", params={"project_id": str(project_id)}):
             key = _evidence_note_key(note)
             if key is not None:
@@ -1299,6 +1357,9 @@ class LabTracker:
         transcribed_text: str | None = None,
     ) -> LTRecord:
         """Find or create a note by its first-line marker.
+
+        On a matching staged note, add supplied targets and merge metadata.
+        Omitted fields stay unchanged. Reviewed notes require an explicit edit.
 
         When ``status`` is omitted the record inherits the server's canonical
         staged default (``NoteStatus.STAGED``); consumers and agents must not
@@ -1325,7 +1386,38 @@ class LabTracker:
                     "content. Use a unique marker or update the existing note "
                     f"explicitly. Marker: {marker!r}."
                 )
-            return existing
+            patch: JsonObject = {}
+            prior_targets = existing.get("targets") or []
+            additions = [target for target in resolved_targets if target not in prior_targets]
+            if additions:
+                patch["targets"] = [*prior_targets, *additions]
+            if resolved_metadata:
+                try:
+                    updates = normalize_scalar_metadata(
+                        resolved_metadata, preserve_evidence_id=True
+                    )
+                except ValueError as exc:
+                    raise LTValidationError(str(exc)) from exc
+                prior = existing.get("metadata") or {}
+                if any(prior.get(key) != value for key, value in updates.items()):
+                    patch["metadata"] = {**prior, **updates}
+            if (
+                transcribed_text is not None
+                and transcribed_text.strip() != (existing.get("transcribed_text") or "")
+            ):
+                patch["transcribed_text"] = transcribed_text
+            if resolved_status and resolved_status != existing.get("status"):
+                patch["status"] = resolved_status
+            if not patch:
+                return existing
+            if existing.get("status") != NoteStatus.STAGED.value:
+                raise LTConflictError(
+                    "A reviewed note already uses this marker. Edit that note explicitly "
+                    "or use a new marker."
+                )
+            return self._data_record(
+                self._request("PATCH", f"/notes/{existing.id}", json_payload=patch)
+            )
         return self._data_record(
             self._request(
                 "POST",
@@ -1631,9 +1723,16 @@ class LabTracker:
             str(evidence_metadata["evidence_source_external_id"]),
             str(evidence_metadata["evidence_content_hash"]),
         )
-        if evidence_note_index is not None:
-            existing = evidence_note_index.get(evidence_key)
-        else:
+        # An index only covers the project that supplied it. On a mismatch
+        # neither trust a hit nor add the new project's note to the old index.
+        if getattr(evidence_note_index, "project_id", str(project_id)) != str(project_id):
+            evidence_note_index = None
+        existing = (
+            evidence_note_index.get(evidence_key) if evidence_note_index is not None else None
+        )
+        if existing is not None and str(existing.get("project_id", project_id)) != str(project_id):
+            evidence_note_index = None
+        if evidence_note_index is None:
             existing = self.find_evidence_note(
                 project_id=project_id,
                 source_provider=evidence_key[0],
@@ -1723,9 +1822,11 @@ class LabTracker:
         path: str,
         *,
         params: JsonObject | None = None,
-        limit: int = MAX_PAGE_SIZE,
+        limit: int | None = MAX_PAGE_SIZE,
         offset: int = 0,
     ) -> list[LTRecord]:
+        if limit is None:
+            return list(self._iter_all(path, params=params, offset=offset))
         page_size = _validate_limit(limit)
         current_offset = _validate_offset(offset)
         items: list[LTRecord] = []
@@ -2274,7 +2375,7 @@ def _project_field_conflicts(
     conflicts: dict[str, tuple[Any, Any]] = {}
     if description is not _UNSET:
         existing_desc = str(existing.get("description") or "")
-        supplied_desc = str(description or "")
+        supplied_desc = str(description or "").strip()
         if existing_desc != supplied_desc:
             conflicts["description"] = (existing_desc, supplied_desc)
     if status is not _UNSET and status is not None:
@@ -2305,7 +2406,7 @@ def _question_field_conflicts(
         existing_hyp = str(existing.get("hypothesis") or "").strip()
         supplied_hyp = str(hypothesis or "").strip()
         if existing_hyp != supplied_hyp:
-            conflicts["hypothesis"] = (existing_hyp, supplied_hyp)
+            conflicts["hypothesis"] = (existing_hyp, hypothesis)
     if parent_question_ids is not _UNSET:
         existing_parents = {str(item) for item in (existing.get("parent_question_ids") or [])}
         supplied_parents = {str(item) for item in (parent_question_ids or [])}
@@ -2327,18 +2428,6 @@ def _validate_offset(offset: int) -> int:
     if offset < 0:
         raise LTValidationError("offset must be 0 or greater.")
     return offset
-
-
-def _project_ids_for_next_question_lookup(
-    goals: list[JsonObject],
-    project_id: str | None,
-) -> list[str | None]:
-    if project_id is not None:
-        return [project_id]
-    goal_project_ids = sorted(
-        {str(goal["project_id"]) for goal in goals if goal.get("project_id") is not None}
-    )
-    return goal_project_ids or [None]
 
 
 def _require_non_empty(value: str, field_name: str) -> str:

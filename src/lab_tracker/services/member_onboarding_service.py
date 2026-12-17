@@ -307,8 +307,6 @@ class MemberOnboardingService(BaseService):
         if draft is not None and draft.status != GraphChangeSetStatus.FAILED:
             raise ConflictError("An AI alignment already exists for this checkpoint.")
 
-        resolved_at = utc_now()
-        expected_updated_at = checkpoint.updated_at
         resolution_records: list[dict[str, Any]] = []
         added_targets: list[EntityRef] = []
         with self.application_transaction():
@@ -329,6 +327,7 @@ class MemberOnboardingService(BaseService):
             if draft is not None and draft.status != GraphChangeSetStatus.FAILED:
                 raise ConflictError("An AI alignment already exists for this checkpoint.")
             expected_updated_at = checkpoint.updated_at
+            resolved_at = utc_now()
             for item in sorted(payload.resolutions, key=lambda value: value.question_index):
                 question: Question | None = None
                 if item.action == "link_existing":
@@ -396,7 +395,9 @@ class MemberOnboardingService(BaseService):
                     and current.metadata.get(ALIGNMENT_PAYLOAD_HASH_KEY) == payload_hash
                 ):
                     return self.get_member_onboarding(project_id, actor=actor)
-                raise ConflictError("The checkpoint alignment has already been finalized.")
+                if current.metadata.get(ALIGNMENT_MODE_KEY):
+                    raise ConflictError("The checkpoint alignment has already been finalized.")
+                raise ConflictError("The checkpoint changed. Reload it and retry alignment.")
             checkpoint = finalized
             self.record_usage_event(
                 verb=UsageEventVerb.REVIEW,

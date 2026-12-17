@@ -42,6 +42,7 @@ from lab_tracker.services.shared import (
 )
 
 if TYPE_CHECKING:
+    from lab_tracker.repository import LabTrackerRepository
     from lab_tracker.services.analysis_service import AnalysisService
     from lab_tracker.services.entity_version_service import EntityVersionService
 
@@ -138,14 +139,7 @@ class ClaimService(BaseService):
                 origin_prompt_version=origin_prompt_version,
             )
             with self.unit_of_work() as repository:
-                repository.claims.save(claim)
-                self.versions.record_entity_version(
-                    repository,
-                    entity_type=EntityType.CLAIM,
-                    entity_id=claim.claim_id,
-                    entity=claim,
-                    actor=actor,
-                )
+                self._save_claim(repository, claim, actor=actor, change_set_id=change_set_id)
         return claim
 
     def get_claim(self, claim_id: UUID) -> Claim:
@@ -403,15 +397,46 @@ class ClaimService(BaseService):
             return claim
         claim.updated_at = utc_now()
         with self.unit_of_work() as repository:
-            repository.claims.save(claim)
-            self.versions.record_entity_version(
-                repository,
-                entity_type=EntityType.CLAIM,
-                entity_id=claim.claim_id,
-                entity=claim,
-                actor=actor,
-            )
+            self._save_claim(repository, claim, actor=actor, change_set_id=change_set_id)
         return claim
+
+    def _save_claim(
+        self,
+        repository: LabTrackerRepository,
+        claim: Claim,
+        *,
+        actor: AuthContext | None,
+        change_set_id: UUID | None = None,
+    ) -> None:
+        repository.claims.save(claim)
+        self.versions.record_entity_version(
+            repository,
+            entity_type=EntityType.CLAIM,
+            entity_id=claim.claim_id,
+            entity=claim,
+            change_set_id=change_set_id,
+            actor=actor,
+        )
+
+    def detach_deleted_analysis(
+        self, repository: LabTrackerRepository, analysis_id: UUID, *, actor: AuthContext | None
+    ) -> None:
+        """Check and version support changes under the analysis deletion's project lock."""
+        claims, _ = repository.query_claims(analysis_id=analysis_id)
+        for claim in claims:
+            claim.supported_by_analysis_ids.remove(analysis_id)
+            if (
+                claim.status not in {ClaimStatus.PROPOSED, ClaimStatus.REJECTED}
+                and not claim.supported_by_dataset_ids
+                and not claim.supported_by_analysis_ids
+            ):
+                raise ValidationError(
+                    "Analysis cannot be deleted while it is the last support link "
+                    "for a non-proposed claim."
+                )
+        for claim in claims:
+            claim.updated_at = utc_now()
+            self._save_claim(repository, claim, actor=actor)
 
     def delete_claim(self, claim_id: UUID, *, actor: AuthContext | None = None) -> Claim:
         located_claim = self.get_claim(claim_id)

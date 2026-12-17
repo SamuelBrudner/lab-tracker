@@ -60,13 +60,17 @@ The wrapper records the command, run id, parsed Slurm job id, git commit, dirty
 state, working directory, and stdout/stderr excerpt. It also exports
 `LAB_TRACKER_HPC_RUN_ID`, `LAB_TRACKER_HPC_OUTBOX`, and `LAB_TRACKER_HPC_CONFIG`
 to the submission command. Slurm's default `--export=ALL` behavior passes those
-through to the job.
+through to the job. The wrapper passes each argument to the scheduler,
+including empty arguments. Lab Tracker masks recognized credentials in
+the saved command, scheduler output and manifest log excerpts. It also
+cleans artifact URLs. Keep secrets out of arguments and URLs when possible.
+The command still prints the scheduler's original output in your terminal.
 
 For a job the scheduler accepted, the wrapper also writes a **run manifest**
 into the submit directory: `.lab-tracker/hpc-runs/job-<job id>.json` (with a
 `.<cluster>` suffix when `sbatch --parsable -M` printed one). It records the
-run id, job id, config path, resolved outbox, the explicit
-`--project`/`--question`/`--dataset`/`--tag` values, and the `lt` executable
+run id, job id, cluster, scheduler, config path, resolved outbox, project and question defaults,
+the explicit `--project`/`--question`/`--dataset`/`--tag` values, and the `lt` executable
 that submitted the job. Slurm sets `SLURM_SUBMIT_DIR` and `SLURM_JOB_ID` in
 every job even under `--export=NONE`, so `lt hpc begin` and `lt hpc finish`
 inside such a job find their run, config and outbox through the manifest when
@@ -90,6 +94,12 @@ lt hpc finish --run "$LAB_TRACKER_HPC_RUN_ID" --exit-code "$status" \
   --metric "heldout_accuracy=0.91"
 exit "$status"
 ```
+
+With a job manifest, a manual or automatic finish uses the project and
+question saved at submission. Changing the defaults while a job runs
+leaves those choices intact. A manual finish can override them. A default
+question stays marked as a default. Without an explicit state, a nonzero
+exit code means the job failed, including when the code comes from a manifest.
 
 `finish` can also include log excerpts (the last 4,000 characters, with
 tokens, passwords and `user:password@` URLs scrubbed):
@@ -192,12 +202,21 @@ Then scan the folder:
 lt hpc watch --root /scratch/snb6/project-runs
 ```
 
+Two runs with distinct IDs such as `batch+1` and `batch-1` stay separate even
+when their manifest contents match. When both `run_id` and `event_id` are
+absent, Lab Tracker uses the full path to tell runs apart. Two folders
+named `output` can each supply a note. With `--limit`, each scan counts
+only new manifests toward the limit.
+
 The HPC watch command writes the same HPC outbox event format as the wrapper and
 hook modes. Generic `lt watch --mode manifest` uses
 `lab-tracker-evidence.json`; `lt hpc watch` keeps the HPC-specific
 `lab-tracker-hpc-run.json` manifest for compatibility.
 
 ## Sync And Review
+
+Run `lt hpc sync --dry-run` to preview the queue without uploading or moving
+files. It reports unreadable events so you can inspect them before a real sync.
 
 Sync outbox events when the login node or workstation can reach Lab Tracker:
 

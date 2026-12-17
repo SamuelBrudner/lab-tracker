@@ -4,7 +4,7 @@ import { act, fireEvent, render, screen, waitFor } from "@testing-library/react"
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { createMemoryStorage, createUploadQueue } from "../../shared/upload-queue.js";
-import { apiResponse, errorResponse, installFetchMock } from "../../test/utils.js";
+import { apiResponse, errorResponse, installFetchMock, readFileBytes } from "../../test/utils.js";
 import { DEBRIEF_PROMPTS, SessionDebrief } from "./SessionDebrief.jsx";
 
 const SESSION = {
@@ -36,7 +36,10 @@ class FakeMediaRecorder {
 
   stop() {
     this.state = "inactive";
-    this.listeners.dataavailable?.({ data: new Blob(["debrief audio"], { type: this.mimeType }) });
+    for (const bytes of [[0, 1, 255], [42, 128], []]) {
+      const data = new Blob([new Uint8Array(bytes)], { type: this.mimeType });
+      this.listeners.dataavailable?.({ data });
+    }
     this.listeners.stop?.();
   }
 }
@@ -97,7 +100,7 @@ afterEach(() => {
 });
 
 describe("SessionDebrief", () => {
-  it("asks the three prompts and records one staged debrief memo for the session", async () => {
+  it("asks the three prompts and saves the complete recording as one staged session memo", async () => {
     installMicrophone();
     const uploads = [];
     installUploadRoute({ uploads });
@@ -116,6 +119,7 @@ describe("SessionDebrief", () => {
     expect(uploads[0].projectId).toBe("project-1");
     expect(uploads[0].targets).toEqual([{ entity_id: "session-1", entity_type: "session" }]);
     expect(uploads[0].file.name).toBe("session-debrief.webm");
+    expect(await readFileBytes(uploads[0].file)).toEqual(new Uint8Array([0, 1, 255, 42, 128]));
     expect(uploads[0].metadata).toMatchObject({
       capture_channel: "debrief",
       capture_kind: "voice",
@@ -171,7 +175,7 @@ describe("SessionDebrief", () => {
     ]);
   });
 
-  it("retries a failed upload as an exact replay: same capture id, same metadata", async () => {
+  it("retries the original debrief with the complete recording and session details", async () => {
     // The first attempt may have stored the note before failing in transit;
     // the server accepts a replay only if every field matches.
     const fail = { value: true };
@@ -185,8 +189,9 @@ describe("SessionDebrief", () => {
       },
     });
 
+    const bytes = new Uint8Array([0, 8, 255, 0, 16, 31, 64]);
     fireEvent.change(screen.getByLabelText("Record debrief"), {
-      target: { files: [new File(["m4a"], "Recording.m4a", { type: "audio/mp4" })] },
+      target: { files: [new File([bytes], "Recording.m4a", { type: "audio/mp4" })] },
     });
     expect(await screen.findByText("Upload rejected.")).toBeInTheDocument();
 
@@ -194,6 +199,8 @@ describe("SessionDebrief", () => {
     fireEvent.click(screen.getByRole("button", { name: "Retry upload" }));
 
     expect(await screen.findByText("Debrief saved for review.")).toBeInTheDocument();
+    expect(uploads).toHaveLength(1);
+    expect(await readFileBytes(uploads[0].file)).toEqual(bytes);
     const attempts = fetchMock.mock.calls.map(([, init]) => init.body);
     expect(attempts).toHaveLength(2);
     expect(attempts[1].get("client_capture_id")).toBe(attempts[0].get("client_capture_id"));

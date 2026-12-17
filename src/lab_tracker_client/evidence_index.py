@@ -185,6 +185,10 @@ class CachedEvidenceNoteIndex:
         index._save()
         return index
 
+    @property
+    def project_id(self) -> str:
+        return self._project_id
+
     def get(self, key: EvidenceNoteKey, /) -> LTRecord | None:
         note = self._fresh.get(key)
         if note is not None:

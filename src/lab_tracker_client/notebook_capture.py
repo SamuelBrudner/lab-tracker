@@ -81,7 +81,7 @@ _LOOSE_FOLDER_REMEDY = "Set LAB_TRACKER_PROJECT_ID for the Jupyter server."
 _IMPORT_PATTERN = re.compile(r"^\s*(?:from\s+([A-Za-z_][\w.]*)\s+import|import\s+([\w., ]+))")
 _DEFINE_PATTERN = re.compile(r"^\s*(?:async\s+def|def|class)\s+([A-Za-z_]\w*)")
 _URL_PATTERN = re.compile(r"\b[A-Za-z][A-Za-z0-9+.-]*://[^\s<>()\[\]\"'`]+")
-_DATA_URI_PATTERN = re.compile(r"data:[\w.+-]+/[\w.+-]+;base64,[A-Za-z0-9+/=\s]+")
+_DATA_URI_PATTERN = re.compile(r"data:[\w.+-]+/[\w.+-]+;base64,[A-Za-z0-9+/=]+")
 _PY_HOOK_PATTERN = re.compile(r"^\s*c\.\w+\.post_save_hook\s*=\s*(.+?)\s*$", re.MULTILINE)
 _WARNED: set[str] = set()
 
@@ -171,6 +171,7 @@ def record_notebook_save(
             capture_kind=NOTEBOOK_CAPTURE_KIND,
             adapter=NOTEBOOK_ADAPTER,
             sink=_watch.SINK_STAGED_NOTE,
+            context={"project_id": capture_project.project_id},
         ),
         _outbox_for(root),
     )
@@ -679,13 +680,16 @@ def jupyter_hook_status() -> dict[str, Any]:
     path = jupyter_hook_config_path()
     installed = False
     up_to_date: bool | None = None
-    conflict = False
-    if path.exists():
+    conflict = path.is_symlink() or path.exists()
+    if not path.is_symlink() and path.is_file():
         content = ""
         with suppress(OSError, UnicodeDecodeError):
             content = path.read_text(encoding="utf-8")
         installed = _enables_this_extension(content)
-        conflict = not installed
+        # The extension may be enabled in a file shared with other settings.
+        # Only the single-purpose file belongs to this installer.
+        if installed:
+            conflict = json.loads(content) != json.loads(jupyter_hook_source())
         up_to_date = content == jupyter_hook_source() if installed else None
     return {
         "config_file": str(path),
@@ -721,6 +725,11 @@ def install_jupyter_hook(*, dry_run: bool = False, uninstall: bool = False) -> d
             "Another post_save_hook is configured; it is kept, and Lab Tracker's hook "
             "is registered alongside it."
         )
+    if status["conflict"]:
+        raise LTValidationError(
+            f"Refusing to change {path}. It is linked or contains settings "
+            "not written by Lab Tracker. Move it aside and run this again."
+        )
     if uninstall:
         if not status["installed"]:
             payload["action"] = "absent"
@@ -729,11 +738,6 @@ def install_jupyter_hook(*, dry_run: bool = False, uninstall: bool = False) -> d
         if not dry_run:
             path.unlink()
         return payload
-    if status["conflict"]:
-        raise LTValidationError(
-            f"{path} exists and does not enable {EXTENSION_MODULE}; it was not written "
-            "by Lab Tracker, so it is left alone. Move it aside and run this again."
-        )
     if status["installed"] and status["up_to_date"]:
         payload["action"] = "current"
         return payload

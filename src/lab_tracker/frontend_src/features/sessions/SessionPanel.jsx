@@ -34,6 +34,9 @@ function SessionPanel({
   const [debriefSession, setDebriefSession] = useState(null);
 
   async function closeSession(session) {
+    if (!canWrite || session.project_id !== selectedProjectId) {
+      return;
+    }
     const closed = await onCloseSession(session.session_id, session.project_id);
     if (closed) {
       setDebriefSession(typeof closed === "object" ? closed : session);
@@ -81,8 +84,9 @@ function SessionPanel({
         instruments via QR or direct entry.
       </p>
 
-      {debriefSession && canWrite ? (
+      {debriefSession && debriefSession.project_id === selectedProjectId && canWrite ? (
         <SessionDebrief
+          key={debriefSession.session_id}
           token={token}
           ownerId={ownerId}
           projectId={debriefSession.project_id}

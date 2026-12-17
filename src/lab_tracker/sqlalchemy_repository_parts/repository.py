@@ -20,6 +20,7 @@ from lab_tracker.db_models import (
     ClaimEdgeModel,
     ClaimModel,
     DatasetModel,
+    ExperimentModel,
     ExplorationNodeModel,
     NoteModel,
     QuestionModel,
@@ -63,7 +64,11 @@ from lab_tracker.models import (
     Visualization,
 )
 from lab_tracker.reference_registry import BlockingReference, DeletableEntity
-from lab_tracker.sqlalchemy_mappers import session_from_model
+from lab_tracker.sqlalchemy_mappers import (
+    claim_edge_from_model,
+    experiment_from_model,
+    session_from_model,
+)
 
 from .analyses import (
     SQLAlchemyAnalysisRepository,
@@ -239,6 +244,9 @@ class SQLAlchemyLabTrackerRepository:
                 connection.exec_driver_sql("BEGIN")
         with self._session.begin_nested():
             yield
+
+    def user_role(self, user_id: UUID) -> str | None:
+        return self._session.scalar(select(UserModel.role).where(UserModel.user_id == user_id))
 
     def user_exists(self, user_id: UUID) -> bool:
         return self._session.get(UserModel, str(user_id)) is not None
@@ -746,6 +754,15 @@ class SQLAlchemyLabTrackerRepository:
         if project_ids is not None and not project_ids:
             return RecordExportRecords()
         project_filter = [str(project_id) for project_id in project_ids or set()]
+        experiment_rows = self._session.scalars(
+            self._attributed_record_statement(
+                ExperimentModel,
+                created_by_column=ExperimentModel.created_by,
+                user_id_column=ExperimentModel.created_by_user_id,
+                user_id=user_id,
+                project_filter=project_filter,
+            ).order_by(ExperimentModel.created_at, ExperimentModel.experiment_id)
+        ).all()
         question_rows = list(
             self._session.scalars(
                 self._attributed_record_statement(
@@ -830,11 +847,13 @@ class SQLAlchemyLabTrackerRepository:
         )
         claims = self.claims.claims_from_rows(claim_rows)
         claim_ids = {claim.claim_id for claim in claims}
-        claim_edges = self._claim_edges_for_record_claims(
+        claim_edges = self._claim_edges_for_user_export(
             claim_ids,
+            user_id=user_id,
             project_filter=project_filter,
         )
         return RecordExportRecords(
+            experiments=[experiment_from_model(row) for row in experiment_rows],
             questions=self.questions.questions_from_rows(question_rows),
             datasets=self.datasets.datasets_from_rows(dataset_rows),
             sessions=[session_from_model(row) for row in session_rows],
@@ -930,16 +949,21 @@ class SQLAlchemyLabTrackerRepository:
             stmt = stmt.where(AnalysisModel.project_id.in_(project_filter))
         return stmt
 
-    def _claim_edges_for_record_claims(
+    def _claim_edges_for_user_export(
         self,
         claim_ids: set[UUID],
         *,
+        user_id: UUID,
         project_filter: list[str],
     ) -> list[ClaimEdge]:
-        if not claim_ids:
-            return []
+        # Include a person's own links even when both claims belong to others.
         stmt = select(ClaimEdgeModel).where(
             or_(
+                self._attribution_predicate(
+                    created_by_column=ClaimEdgeModel.created_by,
+                    user_id_column=ClaimEdgeModel.created_by_user_id,
+                    user_id=user_id,
+                ),
                 ClaimEdgeModel.claim_id.in_([str(claim_id) for claim_id in claim_ids]),
                 ClaimEdgeModel.target_claim_id.in_([str(claim_id) for claim_id in claim_ids]),
             )
@@ -950,13 +974,7 @@ class SQLAlchemyLabTrackerRepository:
                 ClaimModel.claim_id == ClaimEdgeModel.claim_id,
             ).where(ClaimModel.project_id.in_(project_filter))
         stmt = stmt.order_by(ClaimEdgeModel.created_at, ClaimEdgeModel.edge_id)
-        rows = list(self._session.scalars(stmt))
-        edges: list[ClaimEdge] = []
-        for row in rows:
-            edge = self.claim_edges.get(ensure_uuid(row.edge_id))
-            if edge is not None:
-                edges.append(edge)
-        return edges
+        return [claim_edge_from_model(row) for row in self._session.scalars(stmt)]
 
     @staticmethod
     def _attribution_predicate(
@@ -1178,6 +1196,7 @@ class SQLAlchemyLabTrackerRepository:
         until: datetime | None = None,
         client_capture_id: str | None = None,
         capture_bundle_id: str | None = None,
+        capture_source: str | None = None,
         evidence_content_hash: str | None = None,
         target_entity_type: str | None = None,
         target_entity_id: UUID | None = None,
@@ -1196,6 +1215,7 @@ class SQLAlchemyLabTrackerRepository:
             until=until,
             client_capture_id=client_capture_id,
             capture_bundle_id=capture_bundle_id,
+            capture_source=capture_source,
             evidence_content_hash=evidence_content_hash,
             target_entity_type=target_entity_type,
             target_entity_id=target_entity_id,
@@ -1462,6 +1482,7 @@ class SQLAlchemyLabTrackerRepository:
         *,
         project_id: UUID | None = None,
         project_ids: set[UUID] | None = None,
+        accessible_project_ids: set[UUID] | None = None,
         goal_type: str | None = None,
         status: str | None = None,
         target_entity_type: str | None = None,
@@ -1474,6 +1495,7 @@ class SQLAlchemyLabTrackerRepository:
         return self.goals.query(
             project_id=project_id,
             project_ids=project_ids,
+            accessible_project_ids=accessible_project_ids,
             goal_type=goal_type,
             status=status,
             target_entity_type=target_entity_type,

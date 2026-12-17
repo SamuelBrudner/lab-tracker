@@ -7,55 +7,47 @@ import { apiResponse, errorResponse, installFetchMock } from "../test/utils.js";
 import { UsersPage } from "./users.jsx";
 
 describe("UsersPage invitations", () => {
-  it("creates an email-ready invitation link", async () => {
+  it("creates an email-ready link and clears it when the invitation is revoked", async () => {
     const setBusy = vi.fn();
     const setFlash = vi.fn();
-    const fetchMock = installFetchMock([
+    const invitationId = "11111111-1111-4111-8111-111111111111";
+    let invitation;
+    installFetchMock([
       {
         match: "/auth/users?limit=200&offset=0",
         response: apiResponse([], 200, { limit: 200, offset: 0, total: 0 }),
       },
       {
         match: "/auth/invitations?limit=200&offset=0",
-        response: [
-          apiResponse([], 200, { limit: 200, offset: 0, total: 0 }),
-          apiResponse(
-            [
-              {
-                created_at: "2026-06-16T12:00:00Z",
-                email: "member@example.org",
-                expires_at: "2026-06-22T12:00:00Z",
-                invitation_id: "11111111-1111-4111-8111-111111111111",
-                role: "editor",
-                status: "pending",
-              },
-            ],
-            200,
-            { limit: 200, offset: 0, total: 1 }
-          ),
-        ],
+        response: () => apiResponse(invitation ? [invitation] : []),
       },
       {
         match: "/auth/invitations",
         method: "POST",
-        response: (request) => {
-          expect(JSON.parse(request.init.body)).toEqual({
-            email: "member@example.org",
-            role: "editor",
-          });
-          return apiResponse(
-            {
-              created_at: "2026-06-16T12:00:00Z",
-              email: "member@example.org",
-              expires_at: "2026-06-22T12:00:00Z",
-              invitation_id: "11111111-1111-4111-8111-111111111111",
-              invite_url: "https://lab.example.org/app/#invite=signed-token",
-              mailto_url: "mailto:member%40example.org?subject=Lab%20Tracker%20invitation",
-              role: "editor",
-              status: "pending",
-            },
-            201
-          );
+        response: ({ init }) => {
+          if (new Headers(init.headers).get("Authorization") !== "Bearer admin-token") {
+            return errorResponse("Unauthorized", 401);
+          }
+          invitation = {
+            ...JSON.parse(init.body),
+            created_at: "2026-06-16T12:00:00Z",
+            expires_at: "2026-06-22T12:00:00Z",
+            invitation_id: invitationId,
+            status: "pending",
+          };
+          return apiResponse({
+            ...invitation,
+            invite_url: "https://lab.example.org/app/#invite=signed-token",
+            mailto_url: "mailto:member%40example.org?subject=Lab%20Tracker%20invitation",
+          }, 201);
+        },
+      },
+      {
+        match: `/auth/invitations/${invitationId}`,
+        method: "DELETE",
+        response: () => {
+          invitation = { ...invitation, status: "revoked", revoked_at: "2026-06-16T12:01:00Z" };
+          return apiResponse(invitation);
         },
       },
     ]);
@@ -68,7 +60,7 @@ describe("UsersPage invitations", () => {
       target: { value: "member@example.org" },
     });
     fireEvent.change(screen.getByLabelText("Global role"), {
-      target: { value: "editor" },
+      target: { value: "viewer" },
     });
     fireEvent.click(screen.getByRole("button", { name: "Create invite" }));
 
@@ -76,18 +68,19 @@ describe("UsersPage invitations", () => {
     expect(
       await screen.findByDisplayValue("https://lab.example.org/app/#invite=signed-token")
     ).toBeInTheDocument();
-    expect(await screen.findByRole("button", { name: "Revoke invite" })).toBeInTheDocument();
+    expect(await screen.findByText("pending")).toBeVisible();
+    expect(screen.getByText("Role: viewer")).toBeVisible();
     expect(screen.getByRole("link", { name: "Email invite" })).toHaveAttribute(
       "href",
       "mailto:member%40example.org?subject=Lab%20Tracker%20invitation"
     );
-    expect(fetchMock).toHaveBeenCalledWith(
-      "/auth/invitations",
-      expect.objectContaining({
-        headers: expect.objectContaining({ Authorization: "Bearer admin-token" }),
-        method: "POST",
-      })
-    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Revoke invite" }));
+    expect(await screen.findByText("revoked")).toBeVisible();
+    expect(screen.getByText("member@example.org")).toBeVisible();
+    expect(screen.queryByRole("button", { name: "Revoke invite" })).not.toBeInTheDocument();
+    expect(screen.queryByLabelText("Invite link")).not.toBeInTheDocument();
+    expect(screen.queryByRole("link", { name: "Email invite" })).not.toBeInTheDocument();
   });
 });
 
@@ -133,13 +126,18 @@ describe("UsersPage password reset", () => {
   });
 
   it("clears the typed password once the reset succeeds", async () => {
-    const setFlash = renderResetPage(apiResponse(listedUser));
+    let reset;
+    const setFlash = renderResetPage(({ init }) => {
+      reset = JSON.parse(init.body);
+      return apiResponse(listedUser);
+    });
 
     const input = await screen.findByLabelText("New password");
     fireEvent.change(input, { target: { value: "a-long-enough-password" } });
     fireEvent.click(screen.getByRole("button", { name: "Reset password" }));
 
     await waitFor(() => expect(setFlash).toHaveBeenLastCalledWith("Password reset."));
+    expect(reset).toEqual({ password: "a-long-enough-password" });
     await waitFor(() => expect(screen.getByLabelText("New password")).toHaveValue(""));
   });
 });

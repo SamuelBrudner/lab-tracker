@@ -2,24 +2,23 @@ import * as React from "react";
 
 import { buildApiPath, fetchAllPages } from "../shared/api.js";
 
-const { useCallback, useEffect, useRef, useState } = React;
+import { useProjectRequest } from "./useProjectRequest.js";
+
+const { useCallback, useEffect, useState } = React;
 
 function useProjectSessionData({ token, selectedProjectId, setFlash, enabled = true }) {
   const [sessions, setSessions] = useState([]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
-  const requestRef = useRef(0);
+  const [loadedProject, setLoadedProject] = useState("");
+  const startRequest = useProjectRequest(selectedProjectId, token, enabled);
 
   const refreshActiveSessions = useCallback(
     async (projectId = selectedProjectId) => {
-      if (!projectId) {
-        setSessions([]);
-        setError("");
+      const isCurrent = startRequest(projectId);
+      if (!isCurrent) {
         return [];
       }
-
-      const requestId = requestRef.current + 1;
-      requestRef.current = requestId;
       setLoading(true);
       setError("");
       try {
@@ -30,14 +29,14 @@ function useProjectSessionData({ token, selectedProjectId, setFlash, enabled = t
           }),
           { token }
         );
-        if (requestRef.current !== requestId) {
+        if (!isCurrent()) {
           return items;
         }
         const nextItems = Array.isArray(items) ? items : [];
         setSessions(nextItems);
         return nextItems;
       } catch (err) {
-        if (requestRef.current === requestId) {
+        if (isCurrent()) {
           const nextError = err.message || "Unable to load active sessions.";
           setSessions([]);
           setError(nextError);
@@ -45,17 +44,18 @@ function useProjectSessionData({ token, selectedProjectId, setFlash, enabled = t
         }
         return [];
       } finally {
-        if (requestRef.current === requestId) {
+        if (isCurrent()) {
+          setLoadedProject(projectId);
           setLoading(false);
         }
       }
     },
-    [selectedProjectId, setFlash, token]
+    [selectedProjectId, setFlash, startRequest, token]
   );
 
   useEffect(() => {
     if (!enabled || !selectedProjectId) {
-      requestRef.current += 1;
+      setLoadedProject("");
       setLoading(false);
       setError("");
       setSessions([]);
@@ -67,9 +67,9 @@ function useProjectSessionData({ token, selectedProjectId, setFlash, enabled = t
 
   return {
     error,
-    loading,
+    loading: loading || Boolean(enabled && selectedProjectId && loadedProject !== selectedProjectId),
     refreshActiveSessions,
-    sessions,
+    sessions: loadedProject === selectedProjectId ? sessions : [],
     setSessions,
   };
 }

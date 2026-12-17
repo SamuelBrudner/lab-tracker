@@ -46,6 +46,47 @@ import { apiRequest } from "./shared/api.js";
 
 function App({ onReloadForUpdate = null }) {
   const { navigate, replace, route } = useAppRoute();
+  const [busy, setBusy] = React.useState(false);
+  const [message, setMessage] = React.useState("");
+  const [error, setError] = React.useState("");
+
+  const setFlash = React.useCallback((nextMessage, nextError = "") => {
+    setMessage(nextMessage);
+    setError(nextError);
+  }, []);
+
+  const auth = useAuthSession({ replace, setBusy, setFlash });
+  // Sign-out and account changes discard all in-memory editors, including
+  // forms on routes the new user hasn't visited. Token refresh keeps them.
+  return (
+    <AccountWorkspace
+      key={auth.authEnabled && !auth.token ? "" : auth.user?.user_id || ""}
+      auth={auth}
+      busy={busy}
+      error={error}
+      message={message}
+      navigate={navigate}
+      onReloadForUpdate={onReloadForUpdate}
+      replace={replace}
+      route={route}
+      setBusy={setBusy}
+      setFlash={setFlash}
+    />
+  );
+}
+
+function AccountWorkspace({
+  auth,
+  busy,
+  error,
+  message,
+  navigate,
+  onReloadForUpdate,
+  replace,
+  route,
+  setBusy,
+  setFlash,
+}) {
   const isHomeRoute = route.kind === "home";
   const isMemberOnboardingRoute = route.kind === "member-onboarding";
   const captureProjectId = (() => {
@@ -60,18 +101,15 @@ function App({ onReloadForUpdate = null }) {
   })();
   // `/app/capture?kiosk=1`: the bench scan station, with no app chrome.
   const isKioskCapture = route.kind === "capture" && isKioskSearch();
+  const isFocusedReviewRoute = route.kind === "batch";
+  const showDashboard =
+    !isKioskCapture &&
+    route.kind !== "graph" &&
+    !isFocusedReviewRoute &&
+    route.kind !== "setup" &&
+    !isMemberOnboardingRoute;
   const needsProjectData =
     isHomeRoute || route.kind === "capture" || route.kind === "batches" || isMemberOnboardingRoute;
-  const [busy, setBusy] = React.useState(false);
-  const [message, setMessage] = React.useState("");
-  const [error, setError] = React.useState("");
-
-  const setFlash = React.useCallback((nextMessage, nextError = "") => {
-    setMessage(nextMessage);
-    setError(nextError);
-  }, []);
-
-  const auth = useAuthSession({ replace, setBusy, setFlash });
   const apiEnabled = auth.authChecked && (!auth.authEnabled || Boolean(auth.token));
   const ownerId = auth.user?.user_id || "";
   React.useEffect(() => {
@@ -130,17 +168,17 @@ function App({ onReloadForUpdate = null }) {
     token: auth.token,
   });
   const workspaceForms = useProjectWorkspaceForms({
+    collectionsLoaded: workspaceData.collectionsLoaded,
     questions: workspaceData.questions,
+    selectedProjectId: workspaceData.selectedProjectId,
   });
-  // One sequenced access boundary for the dashboard-selected project. Late
-  // members responses for a previously-selected project can no longer overwrite
-  // the current project's role, and controls deny while access is unknown.
   const scopedProjectId =
     (isMemberOnboardingRoute ? route.projectId : captureProjectId) || workspaceData.selectedProjectId;
   const projectAccess = useProjectAccess(scopedProjectId, {
     token: auth.token,
     user: auth.user,
     enabled: apiEnabled,
+    includeMembers: showDashboard,
   });
   const projectMembers = projectAccess.members;
   const selectedProjectRole = projectAccess.role;
@@ -218,10 +256,6 @@ function App({ onReloadForUpdate = null }) {
     setBusy,
     setFlash,
     setSelectedProjectId: workspaceData.setSelectedProjectId,
-    projectName: workspaceForms.projectName,
-    setProjectName: workspaceForms.setProjectName,
-    projectDescription: workspaceForms.projectDescription,
-    setProjectDescription: workspaceForms.setProjectDescription,
   });
   const questionActions = useQuestionActions({
     token: auth.token,
@@ -231,12 +265,10 @@ function App({ onReloadForUpdate = null }) {
     setBusy,
     setFlash,
     questionText: workspaceForms.questionText,
-    setQuestionText: workspaceForms.setQuestionText,
+    clearSavedQuestion: workspaceForms.clearSavedQuestion,
     questionType: workspaceForms.questionType,
     questionHypothesis: workspaceForms.questionHypothesis,
-    setQuestionHypothesis: workspaceForms.setQuestionHypothesis,
     questionParentIds: workspaceForms.questionParentIds,
-    setQuestionParentIds: workspaceForms.setQuestionParentIds,
   });
   const noteActions = useNoteActions({
     token: auth.token,
@@ -248,12 +280,6 @@ function App({ onReloadForUpdate = null }) {
     setFlash,
     noteText: workspaceForms.noteText,
     setNoteText: workspaceForms.setNoteText,
-    uploadFile: workspaceForms.uploadFile,
-    setUploadFile: workspaceForms.setUploadFile,
-    uploadTranscript: workspaceForms.uploadTranscript,
-    setUploadTranscript: workspaceForms.setUploadTranscript,
-    uploadTargetQuestionId: workspaceForms.uploadTargetQuestionId,
-    setUploadTargetQuestionId: workspaceForms.setUploadTargetQuestionId,
   });
   const sessionActions = useSessionActions({
     token: auth.token,
@@ -286,6 +312,7 @@ function App({ onReloadForUpdate = null }) {
   });
   const dashboardProps = {
     projects: workspaceData.projects,
+    projectLocked: Boolean(captureProjectId),
     questionCount: workspaceData.questionCount,
     datasetCount: workspaceData.datasetCount,
     noteCount: workspaceData.noteCount,
@@ -293,15 +320,17 @@ function App({ onReloadForUpdate = null }) {
     onSelectedProjectChange: (event) => workspaceData.setSelectedProjectId(event.target.value),
     canWrite: auth.canWrite,
     busy,
-    projectName: workspaceForms.projectName,
-    projectDescription: workspaceForms.projectDescription,
-    onProjectNameChange: (event) => workspaceForms.setProjectName(event.target.value),
+    projectName: projectActions.projectName,
+    projectDescription: projectActions.projectDescription,
+    onProjectNameChange: (event) => projectActions.setProjectName(event.target.value),
     onProjectDescriptionChange: (event) =>
-      workspaceForms.setProjectDescription(event.target.value),
+      projectActions.setProjectDescription(event.target.value),
+    onRestoreProjectDescription: projectActions.setProjectDescription,
     onCreateProject: projectActions.handleCreateProject,
     onOpenGraph: () => navigate("/app/graph"),
     onOpenBatches: () => navigate("/app/batches"),
     projectMembers,
+    membersError: projectAccess.membersError,
     canManageProjectMembers,
     memberUsername,
     memberRole,
@@ -313,7 +342,6 @@ function App({ onReloadForUpdate = null }) {
   };
 
   const isCaptureRoute = route.kind === "capture";
-  const isFocusedReviewRoute = route.kind === "batch";
   const contextualProjectReady = isContextualProjectReady({
     projectId: captureProjectId || (isMemberOnboardingRoute ? route.projectId : ""),
     projects: workspaceData.projects,
@@ -404,6 +432,7 @@ function App({ onReloadForUpdate = null }) {
               selectedProjectId={captureProjectId || workspaceData.selectedProjectId}
               onSelectedProjectChange={workspaceData.setSelectedProjectId}
               sessions={sessionData.sessions}
+              sessionsLoading={sessionData.loading}
               navigate={navigate}
             />
           ) : isCaptureRoute && contextualProjectReady ? (
@@ -418,11 +447,11 @@ function App({ onReloadForUpdate = null }) {
               questions={workspaceData.questions}
               datasets={workspaceData.datasets}
               sessions={sessionData.sessions}
+              sessionsLoading={sessionData.loading}
               navigate={navigate}
               setBusy={setBusy}
               setFlash={setFlash}
               refreshProjectCounts={workspaceData.refreshProjectCounts}
-              refreshRecentNotes={noteData.refreshRecentNotes}
             />
           ) : isCaptureRoute ? (
             <article className="card span-12">
@@ -450,6 +479,7 @@ function App({ onReloadForUpdate = null }) {
               projectAccess={{
                 canContribute: canContributeToProject,
                 canManageMembers: canManageProjectMembers,
+                membersError: projectAccess.membersError,
                 memberRole,
                 memberUsername,
                 onAddMember: handleAddProjectMember,
@@ -460,16 +490,9 @@ function App({ onReloadForUpdate = null }) {
                 role: selectedProjectRole,
               }}
             />
-          ) : isKioskCapture ||
-            route.kind === "graph" ||
-            isFocusedReviewRoute ||
-            route.kind === "setup" ||
-            isMemberOnboardingRoute ? null : (
-            // The graph explorer has its own project picker and fills the
-            // viewport; stacking the Dashboard card (second picker, New
-            // Project + member forms) next to it just buries the canvas.
+          ) : showDashboard ? (
             <Dashboard {...dashboardProps} />
-          )}
+          ) : null}
 
           {route.kind === "setup" ? (
             <OnboardingPage
@@ -640,6 +663,7 @@ function App({ onReloadForUpdate = null }) {
 
           {route.kind === "session" ? (
             <SessionDetailCard
+              key={route.sessionId}
               token={auth.token}
               sessionId={route.sessionId}
               user={auth.user}
@@ -664,6 +688,7 @@ function App({ onReloadForUpdate = null }) {
 
           {route.kind === "visualization" ? (
             <VisualizationDetailCard
+              key={route.vizId}
               token={auth.token}
               vizId={route.vizId}
               navigate={navigate}

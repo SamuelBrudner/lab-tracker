@@ -19,7 +19,7 @@ function StagedDatasetItem({
   const handleToggleFiles = async () => {
     const nextExpanded = !expanded;
     setExpanded(nextExpanded);
-    if (nextExpanded && (!fileState || (!fileState.loaded && !fileState.loading))) {
+    if (nextExpanded && !fileState?.loading && (!fileState?.loaded || fileState.error)) {
       await onLoadDatasetFiles(dataset.dataset_id);
     }
   };

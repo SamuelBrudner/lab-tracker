@@ -1,4 +1,4 @@
-"""Test-only ASGI app with deterministic member-onboarding AI proposals."""
+"""Test-only ASGI app with deterministic onboarding and note proposals."""
 
 from __future__ import annotations
 
@@ -7,11 +7,10 @@ import os
 from typing import Any
 
 from lab_tracker.app import create_app
+from tests.support.drafts_patches import draft_patch
 
 if os.environ.get("LAB_TRACKER_E2E_FAKE_ONBOARDING_PROVIDER") != "true":
-    raise RuntimeError(
-        "The deterministic onboarding provider is restricted to explicit E2E runs."
-    )
+    raise RuntimeError("The deterministic onboarding provider is restricted to explicit E2E runs.")
 
 
 class DeterministicOnboardingDraftClient:
@@ -27,6 +26,17 @@ class DeterministicOnboardingDraftClient:
         graph_context: dict[str, Any],
         **_: Any,
     ) -> dict[str, Any]:
+        if "checkpoint_note_id" not in graph_context:
+            # A question with supporting evidence, plus a separate decision.
+            patch = draft_patch(str(graph_context["project"]["id"]))
+            question = patch["operations"][0]
+            payload = json.loads(question["payload_json"])
+            payload["text"] = "When should we repeat the trial?"
+            patch["operations"].append(
+                {**question, "client_ref": "repeat", "payload_json": json.dumps(payload)}
+            )
+            return patch
+
         project_id = str(graph_context["project_id"])
         checkpoint_id = str(graph_context["checkpoint_note_id"])
         live_questions = list(graph_context.get("live_questions") or [])

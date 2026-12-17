@@ -176,7 +176,7 @@ describe("captureSetupTips", () => {
     expect(bare).toMatchObject({ sessionLabel: "", explanation: "", command: "", doc: "" });
   });
 
-  // graph-drafts.test.jsx renders a six-capture tip and checks it links only
+  // capture-setup-tips.test.jsx renders a six-capture tip and checks it links only
   // the first five, so the cap is pinned by behaviour there.
   it("cites each capture once, whatever the case of its id", () => {
     const lower = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";

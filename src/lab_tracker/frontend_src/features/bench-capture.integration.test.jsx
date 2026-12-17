@@ -1,6 +1,6 @@
 import * as React from "react";
 
-import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { indexedDB as fakeIndexedDB } from "fake-indexeddb";
 
 import { App } from "../app-shell.jsx";
@@ -8,7 +8,7 @@ import { buildApiPath } from "../shared/api.js";
 import { TOKEN_STORAGE_KEY } from "../shared/constants.js";
 import { resetUploadQueueForTests } from "../shared/register-sw.js";
 import { DB_NAME, STORE } from "../shared/share-target-inbox.js";
-import { installFetchMock } from "../test/utils.js";
+import { installAppFetchMock } from "../test/utils.js";
 import {
   activeSessionsPath,
   apiResponse,
@@ -19,6 +19,7 @@ import {
   note,
   noteCountPath,
   paged,
+  pendingNotesPath,
   project,
   projectGraph,
   projectGraphPath,
@@ -47,13 +48,17 @@ function captureRoutes(createdNotes) {
       match: buildApiPath("/graph-drafts", { project_id: PROJECT_ID, limit: 10 }),
       response: paged([]),
     },
-    { match: buildApiPath("/notes", { project_id: PROJECT_ID, limit: 10 }), response: paged([]) },
+    { match: pendingNotesPath(PROJECT_ID), response: paged([]) },
     { match: captureAnalysesPath(PROJECT_ID), response: paged([]) },
     { match: captureClaimsPath(PROJECT_ID), response: paged([]) },
     { match: projectGraphPath(PROJECT_ID, "evidence"), response: apiResponse(projectGraph()) },
     {
-      match: /^\/projects\/project-1\/(members|access)/,
-      response: apiResponse([{ role: "owner", user_id: "user-1" }]),
+      match: "/projects/project-1/access",
+      response: apiResponse({ role: "owner", project_id: PROJECT_ID }),
+    },
+    {
+      match: /^\/projects\/project-1\/members/,
+      response: paged([]),
     },
     {
       method: "POST",
@@ -92,6 +97,86 @@ async function parkShare(share) {
 }
 
 describe("bench capture in the app", () => {
+  it.each(["kiosk=1", "capture_channel=nfc"])(
+    "keeps the session link when input arrives before the session list (%s)",
+    async (channel) => {
+      localStorage.setItem(TOKEN_STORAGE_KEY, "token-linked");
+      window.history.replaceState({}, "",
+        `/app/capture?project_id=${PROJECT_ID}&session_id=session-1&${channel}`
+      );
+      const created = [];
+      let release;
+      const delayed = new Promise((resolve) => { release = resolve; });
+      installAppFetchMock([
+        { match: activeSessionsPath(PROJECT_ID), response: () => delayed },
+        ...captureRoutes(created),
+      ]);
+      render(<App />);
+      await screen.findByText("Checking the linked session…");
+      const kiosk = channel === "kiosk=1";
+      const input = screen.getByLabelText(kiosk ? /scan a barcode/i : "Message or hint");
+      fireEvent.change(input, { target: { value: "EARLY" } });
+      if (kiosk) {
+        fireEvent.submit(input.closest("form"));
+        expect(screen.getByText("Waiting for session")).toBeVisible();
+      } else {
+        expect(screen.getByRole("button", { name: "Save capture" })).toBeDisabled();
+      }
+      expect(created).toEqual([]);
+      await act(async () => release(paged([SESSION])));
+      if (!kiosk) {
+        const save = screen.getByRole("button", { name: "Save capture" });
+        await waitFor(() => expect(save).toBeEnabled());
+        fireEvent.click(save);
+      }
+      await waitFor(() => expect(created).toHaveLength(1));
+      expect(created[0].targets).toEqual([{ entity_type: "session", entity_id: "session-1" }]);
+      expect(created[0].raw_content).toContain("EARLY");
+    }
+  );
+
+  it("holds scans for an unavailable link until the person chooses how to proceed", async () => {
+    localStorage.setItem(TOKEN_STORAGE_KEY, "token-linked");
+    window.history.replaceState({}, "",
+      `/app/capture?project_id=${PROJECT_ID}&session_id=closed-session&kiosk=1`
+    );
+    const created = [];
+    installAppFetchMock(captureRoutes(created));
+    render(<App />);
+    const proceed = await screen.findByRole("button", { name: "Continue without a session" });
+    const input = screen.getByLabelText(/scan a barcode/i);
+    fireEvent.change(input, { target: { value: "NO-SESSION" } });
+    fireEvent.submit(input.closest("form"));
+    expect(screen.getByText("Waiting for session")).toBeVisible();
+    expect(created).toEqual([]);
+    fireEvent.click(proceed);
+    await waitFor(() => expect(created).toHaveLength(1));
+    expect(created[0].targets).toEqual([]);
+    expect(input).toHaveFocus();
+  });
+
+  it("keeps the typed note while the person replaces an unavailable session link", async () => {
+    localStorage.setItem(TOKEN_STORAGE_KEY, "token-linked");
+    window.history.replaceState({}, "",
+      `/app/capture?project_id=${PROJECT_ID}&session_id=closed-session&capture_channel=nfc`
+    );
+    const created = [];
+    installAppFetchMock(captureRoutes(created));
+    render(<App />);
+    await screen.findByText(/linked session is unavailable/i);
+    fireEvent.change(screen.getByLabelText("Message or hint"), { target: { value: "Keep me" } });
+    const save = screen.getByRole("button", { name: "Save capture" });
+    expect(save).toBeDisabled();
+    fireEvent.change(screen.getByLabelText("Session (optional)"), { target: { value: "session-1" } });
+    expect(save).toBeEnabled();
+    fireEvent.click(save);
+    expect(await screen.findByText("Capture saved for review.")).toBeVisible();
+    expect(created).toMatchObject([{
+      raw_content: "Keep me",
+      targets: [{ entity_type: "session", entity_id: "session-1" }],
+    }]);
+  });
+
   it("runs a chrome-free kiosk that stages each scan into the chosen session", async () => {
     localStorage.setItem(TOKEN_STORAGE_KEY, "token-kiosk");
     window.history.replaceState(
@@ -100,7 +185,7 @@ describe("bench capture in the app", () => {
       `/app/capture?kiosk=1&project_id=${PROJECT_ID}&session_id=session-1`
     );
     const createdNotes = [];
-    installFetchMock(captureRoutes(createdNotes));
+    installAppFetchMock(captureRoutes(createdNotes));
 
     const { container } = render(<App />);
 
@@ -131,21 +216,21 @@ describe("bench capture in the app", () => {
     localStorage.setItem(TOKEN_STORAGE_KEY, "token-kiosk-editor");
     window.history.replaceState({}, "", `/app/capture?kiosk=1&project_id=${PROJECT_ID}`);
     const createdNotes = [];
-    let releaseMembers;
-    const membersResponse = new Promise((resolve) => {
-      releaseMembers = () =>
-        resolve(apiResponse([{ role: "contributor", user_id: "user-1" }]));
+    let releaseAccess;
+    const accessResponse = new Promise((resolve) => {
+      releaseAccess = () =>
+        resolve(apiResponse({ role: "contributor", project_id: PROJECT_ID }));
     });
     const routes = captureRoutes(createdNotes).map((route) => {
       if (route.match === "/auth/me") {
         return { ...route, response: apiResponse({ role: "editor", username: "tech" }) };
       }
-      if (String(route.match).includes("members")) {
-        return { ...route, response: () => membersResponse };
+      if (route.match === "/projects/project-1/access") {
+        return { ...route, response: () => accessResponse };
       }
       return route;
     });
-    installFetchMock(routes);
+    installAppFetchMock(routes);
 
     render(<App />);
 
@@ -157,7 +242,7 @@ describe("bench capture in the app", () => {
     expect(await screen.findByText("Waiting for access")).toBeInTheDocument();
     expect(createdNotes).toEqual([]);
 
-    releaseMembers();
+    releaseAccess();
 
     await waitFor(() => expect(createdNotes).toHaveLength(1));
     expect(createdNotes[0].metadata).toMatchObject({
@@ -175,7 +260,7 @@ describe("bench capture in the app", () => {
       `/app/capture?project_id=${PROJECT_ID}&session_id=session-1&capture_channel=nfc`
     );
     const createdNotes = [];
-    installFetchMock(captureRoutes(createdNotes));
+    installAppFetchMock(captureRoutes(createdNotes));
 
     render(<App />);
 
@@ -204,7 +289,7 @@ describe("bench capture in the app", () => {
     window.history.replaceState({}, "", `/app/capture?project_id=${PROJECT_ID}&session_id=session-1`);
     const createdNotes = [];
     try {
-      installFetchMock(captureRoutes(createdNotes));
+      installAppFetchMock(captureRoutes(createdNotes));
 
       render(<App />);
 
@@ -241,7 +326,7 @@ describe("bench capture in the app", () => {
   it("offers photo import and a debrief once a session is selected on the capture page", async () => {
     localStorage.setItem(TOKEN_STORAGE_KEY, "token-tools");
     window.history.replaceState({}, "", `/app/capture?project_id=${PROJECT_ID}`);
-    installFetchMock(captureRoutes([]));
+    installAppFetchMock(captureRoutes([]));
 
     render(<App />);
 

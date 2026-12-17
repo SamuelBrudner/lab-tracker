@@ -11,16 +11,6 @@ TargetKey = tuple[EntityType, UUID]
 _GOAL_TARGET_QUERY_CHUNK_SIZE = 400
 
 
-def remove_goal_links_to_entity(
-    repository: LabTrackerRepository,
-    *,
-    entity_type: EntityType,
-    entity_id: UUID,
-) -> None:
-    """Remove goal links whose target entity is about to be deleted."""
-    remove_goal_links_to_targets(repository, {(entity_type, entity_id)})
-
-
 def remove_goal_links_to_project_contents(
     repository: LabTrackerRepository,
     *,

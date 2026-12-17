@@ -39,6 +39,22 @@ RESEARCH_FACING_DECISION_POLICY = (
     "in it."
 )
 
+OUTBOX_PREVIEW = (
+    "`lt outbox sync --dry-run` checks queued events without uploading or moving "
+    "files. It can read the server and reports unreadable events in place. "
+    "Changing the saved server clears its old token and default project. "
+    "Queued MATLAB saves stay separate by project and keep their preview limit. "
+    "Each project watching a file gets its own note. Saved relative folders start "
+    "at the checkout. Manifest notes always start staged. Only request a draft "
+    "with the user's consent. A manifest cannot opt in. Queued agent files and "
+    "notebook pages keep their original project. Agent captures follow the same "
+    "exclusions as scans. Check the project and question before submitting an "
+    "HPC job. Its finish uses the saved choices. With `lt watch run --limit 10`, "
+    "unchanged captures do not use up the batch. The watch, repo and HPC queues "
+    "share the sync limit. Each queue tries pending uploads before failed ones. "
+    "Check `errors` for failed files. Keep `lt capture file --output` separate from the input."
+)
+
 COMMIT_CAPTURE_RECOVERY_POLICY = (
     "When a commit made during an agent task reports that Lab Tracker capture "
     "timed out, failed to sync, or left a queued event, treat the result as "
@@ -54,6 +70,7 @@ AGENT_SESSION_CAPTURE_DISCOVERY_POLICY = (
     "`lt doctor` and `lt setup status` explain optional Claude Code session capture. "
     "When capture is missing, offer `lt setup agent-hooks --dry-run` so the person "
     "can review the personal hooks before choosing `lt setup agent-hooks --yes`. "
+    "A refresh keeps the team's chosen hooks. "
     "These hooks stage bounded, redacted session summaries and watched-file captures "
     "for human review; the full transcript stays local. Delivery requires a bound "
     "project and a server connection with a Read + stage evidence token. "
@@ -148,6 +165,7 @@ MCP_SERVER_INSTRUCTIONS = " ".join(
         "pipeline, and cluster runs; coding-agent sessions; bench and server "
         "channels); read-only `lt setup status` is safe to consult.",
         EMPTY_PROJECT_ORIENTATION_POLICY,
+        OUTBOX_PREVIEW,
         AGENT_SESSION_CAPTURE_DISCOVERY_POLICY,
         CLIENT_MAINTENANCE_POLICY,
         CONNECTION_RECOVERY_POLICY,
@@ -200,6 +218,7 @@ def managed_agent_activation_block() -> str:
             "everything else, and every such accept is recorded as auto_accepted.",
             "",
             COMMIT_CAPTURE_RECOVERY_POLICY,
+            OUTBOX_PREVIEW,
             "",
             "If Lab Tracker is unavailable or ambiguous, say that explicitly and "
             "proceed without graph context. Do not create or mutate Lab Tracker "
@@ -279,6 +298,8 @@ def code_facing_idioms(*, symbols: Iterable[str] | None = None) -> str:
         "also require `--yes`. Status and previews are safe to consult; a "
         "person approves each applying command.",
         "",
+        OUTBOX_PREVIEW,
+        "",
         "Command-line capture needs no code changes once the checkout is bound "
         "to a project: `lt run --output <dir> -- <command>` records one analysis "
         "run and the files it wrote without changing its exit status, `lt "
@@ -302,7 +323,9 @@ def code_facing_idioms(*, symbols: Iterable[str] | None = None) -> str:
                 "`capture_figures()`: saved figure bytes keep their full "
                 "`evidence_content_hash`, while Lab Tracker receives only a "
                 "bounded review image or pointer note. `run_context()` contributes "
-                "scalar git/run metadata without creating Analysis records.",
+                "scalar git/run metadata without creating Analysis records. "
+                "In `capture()` and `capture_figures()`, stay inside the capture "
+                "folder. Set `logical_prefix=\"\"` to keep older relative file IDs.",
             ]
         )
     if "autotrack" in symbol_set:

@@ -20,7 +20,7 @@ Evidence identity contract: repo notes use ``evidence_source_provider="git"``
 and ``evidence_source_external_id=<normalized-remote>@<commit>`` — shared
 between :func:`lab_tracker_client.repo.event_source_external_id` and
 ``scripts/create-analysis-graph-draft.py`` so both producers dedup to one
-identity per commit (see ``tests/test_repo_bridge.py`` for the contract test).
+identity per commit (see ``tests/integrations/test_repo_bridge.py`` for the contract test).
 """
 
 from __future__ import annotations
@@ -183,7 +183,7 @@ def _sanitize_remote_url(remote: str) -> str:
     sanitised remotes: a credentialed remote read from note metadata must not
     be copied into Analysis artifact metadata. Mirrors
     ``lab_tracker_client.gitinfo.sanitize_remote_url`` (the server package
-    does not import the client); ``tests/test_repo_bridge.py`` pins the two
+    does not import the client); ``tests/integrations/test_repo_bridge.py`` pins the two
     together. All userinfo is dropped from non-ssh scheme URLs, ssh URLs keep
     only the login name, query strings and fragments are dropped, and scp-like
     addressing and local paths are returned unchanged.

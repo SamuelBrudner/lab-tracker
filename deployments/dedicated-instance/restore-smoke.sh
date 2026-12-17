@@ -26,9 +26,23 @@ esac
 database_dump="${backup_dir}/postgres.dump"
 app_archive="${backup_dir}/app-data.tar.gz"
 manifest="${backup_dir}/MANIFEST.sha256"
-test -f "${database_dump}"
-test -f "${app_archive}"
-test -f "${manifest}"
+for asset in "${database_dump}" "${app_archive}" "${manifest}"; do
+  if [ ! -s "${asset}" ] || [ ! -f "${asset}" ] || [ -L "${asset}" ]; then
+    echo "Expected a nonempty regular backup file: ${asset}" >&2
+    exit 1
+  fi
+done
+# Both checksum tools check only the files listed. Require the complete pair
+# before asking either tool to read any paths from the manifest.
+if ! awk '
+  length($1) != 64 || $1 ~ /[^0-9a-fA-F]/ || NF != 2 { bad = 1 }
+  $2 ~ /^\*?postgres\.dump$/ { db++ }
+  $2 ~ /^\*?app-data\.tar\.gz$/ { files++ }
+  END { exit (bad || NR != 2 || db != 1 || files != 1) }
+' "${manifest}"; then
+  echo "Backup manifest must cover postgres.dump and app-data.tar.gz exactly once." >&2
+  exit 1
+fi
 if command -v sha256sum >/dev/null 2>&1; then
   (
     cd "${backup_dir}"
@@ -58,18 +72,25 @@ scratch_database="restore_smoke_db"
 scratch_user="restore_smoke_user"
 scratch_password="restore-smoke-${scratch_suffix}"
 
-cleanup() {
-  if [ -n "${restore_log:-}" ]; then
-    rm -f "${restore_log}"
+remove_scratch() {
+  if ! "$@" >/dev/null; then
+    echo "Scratch cleanup failed. Check remaining resources and retry: $*" >&2
+    status=1
   fi
-  docker rm -f "${postgres_container}" >/dev/null 2>&1 || true
-  docker volume rm "${postgres_volume}" "${app_volume}" >/dev/null 2>&1 || true
-  docker network rm "${network}" >/dev/null 2>&1 || true
 }
 cleanup_on_exit() {
   status="$?"
   trap - 0 1 2 15
-  cleanup
+  if [ -n "${restore_log:-}" ]; then
+    remove_scratch rm -f "${restore_log}"
+  fi
+  remove_scratch docker rm -f "${postgres_container}"
+  remove_scratch docker volume rm "${postgres_volume}"
+  remove_scratch docker volume rm "${app_volume}"
+  remove_scratch docker network rm "${network}"
+  if [ "${status}" -eq 0 ]; then
+    echo "Disposable restore succeeded for ${backup_dir} (${restored_entries} app-data entries)."
+  fi
   exit "${status}"
 }
 trap 'exit 1' 1 2 15
@@ -210,4 +231,4 @@ if [ "${restored_entries}" -lt 1 ]; then
   exit 1
 fi
 
-echo "Disposable restore succeeded for ${backup_dir} (${restored_entries} app-data entries)."
+exit 0

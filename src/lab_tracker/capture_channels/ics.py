@@ -259,10 +259,17 @@ def _event(properties: dict[str, tuple[dict[str, str], str]], zone: tzinfo) -> I
     if "DTEND" in properties:
         end_params, end_value = properties["DTEND"]
         end, _ = parse_ics_datetime(end_value, end_params, default_zone=zone)
-    elif "DURATION" in properties:
-        end = start + parse_duration(properties["DURATION"][1])
     else:
-        end = start + timedelta(days=1) if all_day else start
+        duration = (
+            parse_duration(properties["DURATION"][1])
+            if "DURATION" in properties
+            else timedelta(days=1 if all_day else 0)
+        )
+        # Calendar days span 23 or 25 hours when the local clocks change.
+        if all_day:
+            end = (start.astimezone(zone) + duration).astimezone(timezone.utc)
+        else:
+            end = start + duration
     if end < start:
         raise IcsParseError("DTEND precedes DTSTART.")
     recurrence_id = None

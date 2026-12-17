@@ -26,7 +26,8 @@ test("a prefixed AppLink works for SPA and copied-link navigation", async ({
   await sessionLink.click();
 
   await expect(page).toHaveURL(copiedUrl);
-  await expect(page.getByRole("heading", { name: "Session Detail" })).toBeVisible();
+  const sessionId = href.split("/").at(-1);
+  await expect(page.getByText(sessionId, { exact: true })).toBeVisible();
   expect(
     await page.evaluate(() => window.__labTrackerPrefixNavigationMarker)
   ).toBe("same-document");
@@ -35,7 +36,5 @@ test("a prefixed AppLink works for SPA and copied-link navigation", async ({
   await copiedPage.goto(copiedUrl);
 
   await expect(copiedPage).toHaveURL(copiedUrl);
-  await expect(
-    copiedPage.getByRole("heading", { name: "Session Detail" })
-  ).toBeVisible();
+  await expect(copiedPage.getByText(sessionId, { exact: true })).toBeVisible();
 });

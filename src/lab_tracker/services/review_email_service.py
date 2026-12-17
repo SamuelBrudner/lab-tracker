@@ -6,6 +6,7 @@ import logging
 from datetime import datetime, timedelta
 from email.headerregistry import Address
 from email.utils import quote
+from typing import Final
 from uuid import UUID, uuid4
 
 from lab_tracker.errors import NotFoundError, ValidationError
@@ -19,11 +20,12 @@ from lab_tracker.models import (
     utc_now,
 )
 from lab_tracker.services.base import BaseService, ServiceContext
+from lab_tracker.services.project_authorization import ProjectAuthorizationPolicy
 
 logger = logging.getLogger(__name__)
 
-REVIEW_READY_EVENT = "review_ready"
-TEST_EVENT = "test"
+REVIEW_READY_EVENT: Final = "review_ready"
+TEST_EVENT: Final = "test"
 REVIEW_EMAIL_IDEMPOTENCY_VERSION = "v1"
 DEFAULT_CLAIM_LEASE_SECONDS = 300
 DEFAULT_MAX_ATTEMPTS = 8
@@ -70,10 +72,12 @@ class ReviewEmailService(BaseService):
         self,
         context: ServiceContext,
         *,
+        authorization: ProjectAuthorizationPolicy,
         max_attempts: int = DEFAULT_MAX_ATTEMPTS,
         delivery_enabled: bool = False,
     ) -> None:
         super().__init__(context)
+        self.authorization = authorization
         self.max_attempts = max(1, max_attempts)
         self.delivery_enabled = bool(delivery_enabled)
 
@@ -177,14 +181,13 @@ class ReviewEmailService(BaseService):
             return None
         claimed_at = now or utc_now()
         with self.unit_of_work():
-            dead_lettered = self.repository.review_email_outbox.dead_letter_expired_leases(
+            dead_lettered = self.repository.review_email_outbox.dead_letter_exhausted_deliveries(
                 now=claimed_at,
                 max_attempts=self.max_attempts,
             )
         for delivery_id in dead_lettered:
             logger.warning(
-                "Review email delivery %s failed: its lease expired after %d attempt(s) "
-                "without a reported result.",
+                "Review email delivery %s failed after reaching the limit of %d attempt(s).",
                 delivery_id,
                 self.max_attempts,
             )
@@ -201,14 +204,31 @@ class ReviewEmailService(BaseService):
                 return None
             if delivery.event_type != REVIEW_READY_EVENT:
                 return delivery
-            if not self._draft_still_waiting(delivery):
+            draft = (
+                self.repository.graph_change_sets.get(delivery.change_set_id)
+                if delivery.change_set_id is not None
+                else None
+            )
+            if draft is None or draft.status != GraphChangeSetStatus.READY:
                 self.cancel(
                     delivery.delivery_id,
                     claim_token=claim_token,
                     reason="The draft is no longer waiting for review.",
                 )
                 continue
-            if self._preference_still_allows(delivery):
+            recipient = delivery.recipient_user_id
+            if (
+                recipient is None
+                or recipient != draft.review_assignee_user_id
+                or not self.authorization.readable_projects_for_user(recipient, {draft.project_id})
+            ):
+                self.cancel(
+                    delivery.delivery_id,
+                    claim_token=claim_token,
+                    reason="The recipient no longer has access to this review.",
+                )
+                continue
+            if self._preference_still_allows(delivery, draft):
                 return delivery
             self.cancel(
                 delivery.delivery_id,
@@ -318,24 +338,9 @@ class ReviewEmailService(BaseService):
             raise ValidationError("Review email delivery lease is no longer active.")
         return delivery
 
-    def _draft_still_waiting(self, delivery: ReviewEmailDelivery) -> bool:
-        """A cue is for a ready draft; one committed or rejected meanwhile is dropped.
-
-        The delegated-curation pass can commit a batch draft right after the
-        cue was queued, so the check happens at send time, not enqueue time.
-        """
-
-        if delivery.change_set_id is None:
-            return False
-        change_set = self.repository.graph_change_sets.get(delivery.change_set_id)
-        return change_set is not None and change_set.status == GraphChangeSetStatus.READY
-
-    def _preference_still_allows(self, delivery: ReviewEmailDelivery) -> bool:
-        if delivery.recipient_user_id is None or delivery.change_set_id is None:
-            return False
-        change_set = self.repository.graph_change_sets.get(delivery.change_set_id)
-        if change_set is None:
-            return False
+    def _preference_still_allows(
+        self, delivery: ReviewEmailDelivery, change_set: GraphChangeSet
+    ) -> bool:
         settings = self.repository.get_graph_draft_batch_settings_by_project(
             change_set.project_id,
             user_id=delivery.recipient_user_id,

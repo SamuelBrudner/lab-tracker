@@ -1,7 +1,5 @@
-// Shared test fixtures for the frontend: API path builders, entity
-// factories, and response helpers. Imported by App.test.jsx (shell journeys)
-// and by feature-scoped integration tests so route mocks stay identical and
-// installFetchMock's unexpected-request strictness is preserved everywhere.
+// Shared entity and response fixtures for full-app journeys.
+// Each test opts into the routes it expects.
 import { buildApiPath } from "../shared/api.js";
 import { apiResponse as rawApiResponse } from "./utils.js";
 
@@ -84,7 +82,17 @@ function noteCountPath(projectId) {
 }
 
 function recentNotesPath(projectId) {
-  return buildApiPath("/notes", { limit: 5, offset: 0, project_id: projectId });
+  return buildApiPath("/notes", { limit: 5, offset: 0, project_id: projectId, recent_first: true });
+}
+
+function pendingNotesPath(projectId) {
+  return buildApiPath("/notes", {
+    limit: 10,
+    offset: 0,
+    project_id: projectId,
+    recent_first: true,
+    capture_source: "mobile_capture",
+  });
 }
 
 function targetedQuestionNotesPath(projectId, questionId) {
@@ -149,7 +157,7 @@ function visualizationsPath(analysisId) {
 }
 
 function projectMembersPath(projectId) {
-  return buildApiPath(`/projects/${projectId}/members`, { limit: 200 });
+  return buildApiPath(`/projects/${projectId}/members`, { limit: 200, offset: 0 });
 }
 
 function projectGraphPath(projectId, view = "evidence") {
@@ -396,6 +404,7 @@ export {
   projectGraph,
   projectGraphMermaidPath,
   projectGraphPath,
+  pendingNotesPath,
   projectMembersPath,
   projectsPath,
   question,

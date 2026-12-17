@@ -5,12 +5,12 @@ from __future__ import annotations
 from datetime import datetime
 from uuid import UUID
 
-from fastapi import APIRouter
+from fastapi import APIRouter, Response
 from starlette import status as http_status
 from starlette.requests import Request
 
 from lab_tracker.api import LabTrackerAPI
-from lab_tracker.models import Analysis, AnalysisStatus, UsageEventResourceType
+from lab_tracker.models import Analysis, AnalysisStatus, EntityType, UsageEventResourceType
 from lab_tracker.patching import provided_fields
 from lab_tracker.schemas import (
     AnalysisCommitRequest,
@@ -47,22 +47,36 @@ def build_analyses_router(api: LabTrackerAPI) -> APIRouter:
         "/analyses",
         response_model=Envelope[Analysis],
         status_code=http_status.HTTP_201_CREATED,
+        responses={
+            200: {"model": Envelope[Analysis], "description": "Previously saved record."},
+            409: {"description": "The same client_capture_id was used with different data."},
+        },
     )
-    def create_analysis(payload: AnalysisCreate, request: Request):
+    def create_analysis(payload: AnalysisCreate, request: Request, response: Response):
         actor = actor_from_request(request)
-        analysis = api_from_request(request, api).create_analysis(
-            project_id=payload.project_id,
-            dataset_ids=payload.dataset_ids,
-            method_hash=payload.method_hash,
-            code_version=payload.code_version,
-            environment_hash=payload.environment_hash,
-            external_artifacts=payload.external_artifacts,
-            status=payload.status or analysis_default_status(),
-            terminal_reason=payload.terminal_reason,
+        request_api = api_from_request(request, api)
+        result = handlers_from_request(request).creates.create_once(
+            payload,
             actor=actor,
-            **stamp_kwargs(origin_stamp(actor, payload.origin)),
+            kind=EntityType.ANALYSIS,
+            create=lambda: request_api.create_analysis(
+                project_id=payload.project_id,
+                dataset_ids=payload.dataset_ids,
+                method_hash=payload.method_hash,
+                code_version=payload.code_version,
+                environment_hash=payload.environment_hash,
+                external_artifacts=payload.external_artifacts,
+                status=payload.status or analysis_default_status(),
+                terminal_reason=payload.terminal_reason,
+                actor=actor,
+                **stamp_kwargs(origin_stamp(actor, payload.origin)),
+            ),
+            load=request_api.get_analysis,
+            entity_id=lambda record: record.analysis_id,
         )
-        return Envelope(data=analysis)
+        if result.reused:
+            response.status_code = http_status.HTTP_200_OK
+        return Envelope(data=result.entity)
 
     @router.get("/analyses", response_model=ListEnvelope[Analysis])
     def list_analyses(

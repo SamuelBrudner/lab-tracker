@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from typing import Final
 from uuid import UUID
 
@@ -67,13 +67,13 @@ def is_member_checkpoint(note: Note) -> bool:
     return note.metadata.get(CHECKPOINT_ROLE_KEY) == CHECKPOINT_ROLE
 
 
-def has_reserved_note_metadata(metadata: dict[str, object] | None) -> bool:
+def has_reserved_note_metadata(metadata: Mapping[str, object] | None) -> bool:
     """Only ``member_onboarding_*`` keys are the guided workflow's to write."""
 
     return any(str(key).strip().startswith(ONBOARDING_METADATA_PREFIX) for key in metadata or {})
 
 
-def validate_scheduled_draft_policy(metadata: dict[str, object] | None) -> None:
+def validate_scheduled_draft_policy(metadata: Mapping[str, object] | None) -> None:
     """Reject a ``scheduled_graph_draft_policy`` outside its admitted values."""
 
     if not metadata or SCHEDULED_DRAFT_POLICY_KEY not in metadata:

@@ -94,7 +94,13 @@ function AfterCommitActions({ token, currentChangeSetId, navigate, backPath }) {
   );
 }
 
-function GraphDraftDetailCard({
+// A different draft owns a different editor, including pending saves and
+// review shortcuts. Never reuse the previous draft's state on a history jump.
+function GraphDraftDetailCard(props) {
+  return <DraftReview key={props.changeSetId} {...props} />;
+}
+
+function DraftReview({
   token,
   changeSetId,
   navigate,

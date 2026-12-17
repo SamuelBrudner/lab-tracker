@@ -6,7 +6,7 @@ from collections import defaultdict
 from datetime import datetime
 from uuid import UUID
 
-from sqlalchemy import ColumnElement, or_, select, update
+from sqlalchemy import ColumnElement, and_, or_, select, update
 from sqlalchemy.orm import Session as OrmSession
 
 from lab_tracker.db_models import (
@@ -23,7 +23,7 @@ from lab_tracker.db_models import (
     VisualizationModel,
 )
 from lab_tracker.db_types import ensure_uuid
-from lab_tracker.models import Analysis, Claim, ClaimEdge, Visualization
+from lab_tracker.models import Analysis, AnalysisStatus, Claim, ClaimEdge, Visualization
 from lab_tracker.repository import EntityRepository
 from lab_tracker.sqlalchemy_mappers import (
     analysis_dataset_models,
@@ -202,12 +202,17 @@ class SQLAlchemyAnalysisRepository(EntityRepository[Analysis]):
         if status is not None:
             stmt = stmt.where(AnalysisModel.status == status)
             count_stmt = count_stmt.where(AnalysisModel.status == status)
+        timestamp = (
+            AnalysisModel.committed_at
+            if status == AnalysisStatus.COMMITTED.value
+            else AnalysisModel.created_at
+        )
         if since is not None:
-            stmt = stmt.where(AnalysisModel.created_at >= since)
-            count_stmt = count_stmt.where(AnalysisModel.created_at >= since)
+            stmt = stmt.where(timestamp >= since)
+            count_stmt = count_stmt.where(timestamp >= since)
         if until is not None:
-            stmt = stmt.where(AnalysisModel.created_at < until)
-            count_stmt = count_stmt.where(AnalysisModel.created_at < until)
+            stmt = stmt.where(timestamp < until)
+            count_stmt = count_stmt.where(timestamp < until)
         if created_by is not None:
             stmt = stmt.where(AnalysisModel.executed_by_user_id == created_by)
             count_stmt = count_stmt.where(AnalysisModel.executed_by_user_id == created_by)
@@ -361,8 +366,9 @@ class SQLAlchemyClaimRepository(EntityRepository[Claim]):
             stmt = stmt.where(ClaimModel.status == status)
             count_stmt = count_stmt.where(ClaimModel.status == status)
         if created_by is not None:
-            created_by_clause = or_(
-                ClaimModel.created_by_user_id == created_by,
+            # Only legacy claims without an author ID need the fallback.
+            # Citing another person's evidence does not make them the author.
+            legacy_author = or_(
                 ClaimModel.created_by == created_by,
                 ClaimModel.claim_id.in_(
                     select(ClaimDatasetModel.claim_id)
@@ -380,6 +386,10 @@ class SQLAlchemyClaimRepository(EntityRepository[Claim]):
                     )
                     .where(AnalysisModel.executed_by_user_id == created_by)
                 ),
+            )
+            created_by_clause = or_(
+                ClaimModel.created_by_user_id == created_by,
+                and_(ClaimModel.created_by_user_id.is_(None), legacy_author),
             )
             stmt = stmt.where(created_by_clause)
             count_stmt = count_stmt.where(created_by_clause)

@@ -1,97 +1,61 @@
-"""Per-domain delegation mixins for LabTrackerAPI.
-
-Split out of api.py to keep the facade file cohesive and give each domain
-its own edit locality. These are mixins: LabTrackerAPI inherits them, so
-``self`` exposes the composed services and the usage-telemetry helpers
-(``_with_usage_event``, ``record_usage_event``) defined on the facade.
-"""
+"""Questions on the public LabTrackerAPI."""
 
 from __future__ import annotations
 
-from collections.abc import Callable
-from typing import TYPE_CHECKING, Any, TypeVar
+from typing import TYPE_CHECKING
 from uuid import UUID
 
-from lab_tracker.api_parts._base import _first_uuid
-from lab_tracker.auth import AuthContext
+from lab_tracker.api_parts._base import expose, tracked
 from lab_tracker.models import (
     Question,
     QuestionRefactor,
     UsageEventResourceType,
     UsageEventVerb,
 )
-
-if TYPE_CHECKING:
-    from lab_tracker.services import QuestionService, ServiceContext
-
-UsageResultT = TypeVar("UsageResultT")
+from lab_tracker.services import QuestionService, ServiceContext
 
 
 class QuestionsApiMixin:
     if TYPE_CHECKING:
-        questions: QuestionService
         _service_context: ServiceContext
 
-        def _with_usage_event(
-            self,
-            action: Callable[[], UsageResultT],
-            *,
-            verb: UsageEventVerb,
-            resource_type: UsageEventResourceType,
-            actor: AuthContext | None = None,
-            resource_id: UUID | None = None,
-            project_id: UUID | None = None,
-            resource_id_attr: str | None = None,
-            project_id_attr: str | None = "project_id",
-        ) -> UsageResultT: ...
+    create_question = tracked(
+        lambda api: api.questions,
+        QuestionService.create_question,
+        verb=UsageEventVerb.CREATE,
+        resource_type=UsageEventResourceType.QUESTION,
+        resource_id_attr="question_id",
+    )
 
-    def create_question(self, *args: Any, **kwargs: Any) -> Any:
-        return self._with_usage_event(
-            lambda: self.questions.create_question(*args, **kwargs),
-            verb=UsageEventVerb.CREATE,
-            resource_type=UsageEventResourceType.QUESTION,
-            actor=kwargs.get("actor"),
-            resource_id_attr="question_id",
-        )
+    create_question_result = tracked(
+        lambda api: api.questions,
+        QuestionService.create_question_result,
+        verb=UsageEventVerb.CREATE,
+        resource_type=UsageEventResourceType.QUESTION,
+        resource_id_attr="question_id",
+    )
 
-    def create_question_result(self, *args: Any, **kwargs: Any) -> Any:
-        return self._with_usage_event(
-            lambda: self.questions.create_question_result(*args, **kwargs),
-            verb=UsageEventVerb.CREATE,
-            resource_type=UsageEventResourceType.QUESTION,
-            actor=kwargs.get("actor"),
-            resource_id_attr="question_id",
-        )
+    get_question = expose(lambda api: api.questions, QuestionService.get_question)
 
-    def get_question(self, question_id: UUID) -> Question:
-        return self.questions.get_question(question_id)
+    get_question_for_read = expose(lambda api: api.questions, QuestionService.get_question_for_read)
 
-    def get_question_for_read(
-        self,
-        question_id: UUID,
-        *,
-        actor: AuthContext | None = None,
-    ) -> Question:
-        return self.questions.get_question_for_read(question_id, actor=actor)
+    list_questions = expose(lambda api: api.questions, QuestionService.list_questions)
 
-    def list_questions(self, *args: Any, **kwargs: Any) -> Any:
-        return self.questions.list_questions(*args, **kwargs)
+    list_questions_filtered = expose(
+        lambda api: api.questions, QuestionService.list_questions_filtered
+    )
 
-    def list_questions_filtered(self, *args: Any, **kwargs: Any) -> Any:
-        return self.questions.list_questions_filtered(*args, **kwargs)
+    update_question = tracked(
+        lambda api: api.questions,
+        QuestionService.update_question,
+        verb=UsageEventVerb.UPDATE,
+        resource_type=UsageEventResourceType.QUESTION,
+        resource_id_arg="question_id",
+    )
 
-    def update_question(self, *args: Any, **kwargs: Any) -> Any:
-        return self._with_usage_event(
-            lambda: self.questions.update_question(*args, **kwargs),
-            verb=UsageEventVerb.UPDATE,
-            resource_type=UsageEventResourceType.QUESTION,
-            actor=kwargs.get("actor"),
-            resource_id=_first_uuid(args),
-            resource_id_attr="question_id",
-        )
-
-    def list_question_refactors(self, *args: Any, **kwargs: Any) -> Any:
-        return self.questions.list_question_refactors(*args, **kwargs)
+    list_question_refactors = expose(
+        lambda api: api.questions, QuestionService.list_question_refactors
+    )
 
     def list_question_refactors_page(
         self,
@@ -108,25 +72,22 @@ class QuestionsApiMixin:
             offset=offset,
         )
 
-    def refactor_question(self, *args: Any, **kwargs: Any) -> Any:
-        return self._with_usage_event(
-            lambda: self.questions.refactor_question(*args, **kwargs),
-            verb=UsageEventVerb.UPDATE,
-            resource_type=UsageEventResourceType.QUESTION_REFACTOR,
-            actor=kwargs.get("actor"),
-            resource_id=_first_uuid(args),
-            project_id_attr=None,
-        )
+    refactor_question = tracked(
+        lambda api: api.questions,
+        QuestionService.refactor_question,
+        verb=UsageEventVerb.UPDATE,
+        resource_type=UsageEventResourceType.QUESTION_REFACTOR,
+        resource_id_arg="question_id",
+        project_id_attr=None,
+    )
 
-    def delete_question(self, *args: Any, **kwargs: Any) -> Any:
-        return self._with_usage_event(
-            lambda: self.questions.delete_question(*args, **kwargs),
-            verb=UsageEventVerb.DELETE,
-            resource_type=UsageEventResourceType.QUESTION,
-            actor=kwargs.get("actor"),
-            resource_id=_first_uuid(args),
-            resource_id_attr="question_id",
-        )
+    delete_question = tracked(
+        lambda api: api.questions,
+        QuestionService.delete_question,
+        verb=UsageEventVerb.DELETE,
+        resource_type=UsageEventResourceType.QUESTION,
+        resource_id_arg="question_id",
+    )
 
     def search_questions(
         self,

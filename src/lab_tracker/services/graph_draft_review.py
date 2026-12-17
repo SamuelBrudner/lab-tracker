@@ -65,7 +65,10 @@ from lab_tracker.services.graph_draft_triage_review import (
     decide_graph_draft_clarification,
     decide_graph_draft_group,
 )
-from lab_tracker.services.graph_draft_validation import ensure_graph_change_set_revisable
+from lab_tracker.services.graph_draft_validation import (
+    ensure_compatible_note_targets,
+    ensure_graph_change_set_revisable,
+)
 from lab_tracker.services.shared import UserExistenceReader, actor_user_id, user_fk_for
 
 _REVISION_ATTACHMENT_EVIDENCE_MESSAGE = (
@@ -326,7 +329,8 @@ class GraphDraftReviewCoordinator(BaseService):
             return change_set
         if change_set.purpose == GraphDraftPurpose.MEMBER_CHECKPOINT_ALIGNMENT:
             self._validate_member_onboarding_change_set(change_set)
-        self._stamp_operation_acceptance(change_set, operation, acceptance_mode, actor)
+        if operation.status != before.status or operation.payload != before.payload:
+            self._stamp_operation_acceptance(change_set, operation, acceptance_mode, actor)
         operation.updated_at = utc_now()
         change_set.updated_at = utc_now()
         self.records.save_graph_change_set(change_set)
@@ -404,6 +408,11 @@ class GraphDraftReviewCoordinator(BaseService):
             operation.updated_at = utc_now()
             accepted_any = True
         if accepted_any:
+            ensure_compatible_note_targets(
+                operation
+                for operation in change_set.operations
+                if operation.status == GraphChangeOperationStatus.ACCEPTED
+            )
             change_set.updated_at = utc_now()
             self.records.save_graph_change_set(change_set)
         return change_set

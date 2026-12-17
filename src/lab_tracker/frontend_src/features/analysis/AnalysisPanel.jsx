@@ -88,7 +88,7 @@ function AnalysisVisualizationSection({ analysisId, onLoadVisualizations, state,
   const handleToggle = async () => {
     const nextExpanded = !expanded;
     setExpanded(nextExpanded);
-    if (nextExpanded && (!state || (!state.loaded && !state.loading))) {
+    if (nextExpanded && !state?.loading && (!state?.loaded || state.error)) {
       await onLoadVisualizations(analysisId);
     }
   };

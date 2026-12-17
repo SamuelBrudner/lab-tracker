@@ -48,6 +48,7 @@ _BASE_URL_LINE_PATTERN = re.compile(
 _SH_SINGLE_QUOTED = r"'(?P<value>(?:[^']|'\\'')*)'"
 _REPO_LT_LINE_PATTERN = re.compile(r"^\s*\[ -n \"\$LT\" \] \|\| LT=" + _SH_SINGLE_QUOTED, re.M)
 _REPO_BASE_URL_LINE_PATTERN = re.compile(r"^\s*LAB_TRACKER_BASE_URL=" + _SH_SINGLE_QUOTED, re.M)
+_REPO_CONFIG_LINE_PATTERN = re.compile(r"^\s*LAB_TRACKER_REPO_CONFIG=" + _SH_SINGLE_QUOTED, re.M)
 _ACTION_NAMES = {
     # ``lt hooks install`` has always reported ``created`` for a fresh hook.
     repo_capture.HOOK_ACTION_INSTALLED: "created",
@@ -110,20 +111,24 @@ def install_hook(
     repo_root, hook_path = hook_path_for_repo(repo)
     resolved_lt = lt_path or _default_lt_path()
     existing = _read_hook(hook_path)
-    legacy_present = _require_paired_markers(existing, hook_path, HOOK_BLOCK_BEGIN, HOOK_BLOCK_END)
-    _require_paired_markers(existing, hook_path, REPO_HOOK_BLOCK_BEGIN, REPO_HOOK_BLOCK_END)
+    blocks = managed_hook_blocks(existing, hook_path)
+    current = existing[blocks[REPO_HOOK_BLOCK_BEGIN]] if REPO_HOOK_BLOCK_BEGIN in blocks else ""
+    legacy = existing[blocks[HOOK_BLOCK_BEGIN]] if HOOK_BLOCK_BEGIN in blocks else ""
     carried_project: str | None = None
     carried_base_url: str | None = None
-    if legacy_present:
-        # A legacy PS1-installed block may be the repo's ONLY project/URL
-        # binding; replacing it wholesale would silently kill capture. Carry
-        # the baked defaults forward unless the caller overrides them.
+    if current:
+        # Replacing an executable must not change the project or server.
+        if config_path is None:
+            config_path = _pinned_config(current)
+        if base_url is None:
+            base_url = carried_base_url = _pinned_base_url(current)
+    elif legacy:
         if project_id is None:
-            match = _PROJECT_LINE_PATTERN.search(existing)
+            match = _PROJECT_LINE_PATTERN.search(legacy)
             carried_project = (match.group("value").strip() or None) if match else None
             project_id = carried_project
         if base_url is None:
-            match = _BASE_URL_LINE_PATTERN.search(existing)
+            match = _BASE_URL_LINE_PATTERN.search(legacy)
             carried_base_url = (match.group("value").strip() or None) if match else None
             base_url = carried_base_url
         _require_safe_carried_value("project id", carried_project, "--project")
@@ -239,17 +244,22 @@ def uninstall_hook(*, repo: str | Path = ".", dry_run: bool = False) -> JsonObje
         "hook_path": str(hook_path),
         "dry_run": dry_run,
     }
-    removed_blocks: list[str] = []
+    sections = _hook_sections(existing, hook_path)
+    removed_blocks = [
+        name
+        for begin, name in (
+            (REPO_HOOK_BLOCK_BEGIN, REMOVED_BLOCK_REPO),
+            (HOOK_BLOCK_BEGIN, REMOVED_BLOCK_LEGACY),
+        )
+        if any(marker == begin for marker, _ in sections)
+    ]
+    # Strip every complete block, including duplicates from a merge.
     remainder = existing
-    for name, begin, end in (
-        (REMOVED_BLOCK_REPO, REPO_HOOK_BLOCK_BEGIN, REPO_HOOK_BLOCK_END),
-        (REMOVED_BLOCK_LEGACY, HOOK_BLOCK_BEGIN, HOOK_BLOCK_END),
-    ):
-        if not _require_paired_markers(remainder, hook_path, begin, end):
-            continue
-        pattern = re.compile(re.escape(begin) + r".*?" + re.escape(end) + r"\n?", re.DOTALL)
-        remainder = pattern.sub("", remainder, count=1)
-        removed_blocks.append(name)
+    for _, span in reversed(sections):
+        stop = span.stop
+        if remainder.startswith("\n", stop):
+            stop += 1
+        remainder = remainder[: span.start] + remainder[stop:]
     payload["removed_blocks"] = removed_blocks
     if not removed_blocks:
         payload["action"] = "absent"
@@ -265,44 +275,47 @@ def uninstall_hook(*, repo: str | Path = ".", dry_run: bool = False) -> JsonObje
     if only_shebang:
         hook_path.unlink()
     else:
-        cleaned = remainder.replace("\r\n", "\n").rstrip() + "\n"
-        hook_path.write_text(cleaned, encoding="utf-8", newline="\n")
+        hook_path.write_text(remainder, encoding="utf-8", newline="\n")
     return payload
 
 
 def hook_status(*, repo: str | Path = ".") -> JsonObject:
     repo_root, hook_path = hook_path_for_repo(repo)
     existing = _read_hook(hook_path)
-    repo_begin = REPO_HOOK_BLOCK_BEGIN in existing
-    repo_end = REPO_HOOK_BLOCK_END in existing
-    legacy_begin = HOOK_BLOCK_BEGIN in existing
-    legacy_end = HOOK_BLOCK_END in existing
-    lt_path = hook_lt_path(existing)
+    try:
+        # Even a duplicated block still runs on commit.
+        blocks = dict(_hook_sections(existing, hook_path))
+        malformed = False
+    except LTValidationError:
+        blocks = {}
+        malformed = True
+    current = existing[blocks[REPO_HOOK_BLOCK_BEGIN]] if REPO_HOOK_BLOCK_BEGIN in blocks else ""
+    legacy = existing[blocks[HOOK_BLOCK_BEGIN]] if HOOK_BLOCK_BEGIN in blocks else ""
+    lt_path = hook_lt_path(current or legacy)
     lt_path_exists: bool | None = None
     if lt_path is not None:
         with suppress(OSError):
             lt_path_exists = Path(lt_path).exists()
-    config_path = repo_capture.find_config_path(start=repo_root)
+    config_path = _pinned_config(current) or repo_capture.find_config_path(start=repo_root)
     baked_project_id: str | None = None
     if config_path is not None:
         with suppress(Exception):
             baked_project_id = repo_capture.load_config(config_path=config_path).project_id
     if baked_project_id is None:
-        project_match = _PROJECT_LINE_PATTERN.search(existing)
+        project_match = _PROJECT_LINE_PATTERN.search(legacy)
         baked_project_id = project_match.group("value") if project_match else None
-    base_url_match = _REPO_BASE_URL_LINE_PATTERN.search(existing)
-    baked_base_url = _sh_unquote(base_url_match.group("value")) if base_url_match else None
+    baked_base_url = _pinned_base_url(current)
     if baked_base_url is None:
-        legacy_url = _BASE_URL_LINE_PATTERN.search(existing)
+        legacy_url = _BASE_URL_LINE_PATTERN.search(legacy)
         baked_base_url = legacy_url.group("value") if legacy_url else None
     return {
         "command": "hooks-status",
         "repo": str(repo_root),
         "hook_path": str(hook_path),
         "hook_present": hook_path.exists(),
-        "managed_block_present": repo_begin and repo_end,
-        "legacy_block_present": legacy_begin and legacy_end,
-        "markers_unpaired": (repo_begin != repo_end) or (legacy_begin != legacy_end),
+        "managed_block_present": bool(current),
+        "legacy_block_present": bool(legacy),
+        "markers_unpaired": malformed,
         "lt_path": lt_path,
         "lt_path_exists": lt_path_exists,
         "config": str(config_path) if config_path is not None else None,
@@ -397,21 +410,52 @@ def _read_hook(hook_path: Path) -> str:
         ) from exc
 
 
-def _require_paired_markers(existing: str, hook_path: Path, begin: str, end: str) -> bool:
-    """True when both markers are present in order; raise on corruption.
+def _pinned_config(current: str) -> Path | None:
+    match = _REPO_CONFIG_LINE_PATTERN.search(current)
+    return Path(_sh_unquote(match.group("value"))) if match else None
 
-    A lone or reversed marker means a hand-mangled hook; rewriting around it
-    with a DOTALL regex could delete user content, so refuse instead.
-    """
 
-    has_begin = begin in existing
-    has_end = end in existing
-    if has_begin != has_end or (has_begin and existing.index(begin) > existing.index(end)):
+def _pinned_base_url(current: str) -> str | None:
+    match = _REPO_BASE_URL_LINE_PATTERN.search(current)
+    return _sh_unquote(match.group("value")) if match else None
+
+
+def _hook_sections(existing: str, hook_path: Path) -> list[tuple[str, slice]]:
+    """Match complete marker lines. Never span nested or out-of-order blocks."""
+    ends = {REPO_HOOK_BLOCK_BEGIN: REPO_HOOK_BLOCK_END, HOOK_BLOCK_BEGIN: HOOK_BLOCK_END}
+    sections: list[tuple[str, slice]] = []
+    active = ""
+    start = offset = 0
+    for line in existing.splitlines(keepends=True):
+        marker = line.rstrip("\r\n")
+        if marker in ends:
+            if active:
+                raise LTValidationError(f"Nested Lab Tracker hook markers in {hook_path}.")
+            active, start = marker, offset
+        elif marker in ends.values():
+            if ends.get(active) != marker:
+                raise LTValidationError(
+                    f"Lab Tracker hook markers are unpaired or out of order in {hook_path}."
+                )
+            sections.append((active, slice(start, offset + len(marker))))
+            active = ""
+        offset += len(line)
+    if active:
         raise LTValidationError(
-            f"post-commit hook has unpaired Lab Tracker markers: {hook_path}. "
-            "Repair or remove the markers manually before re-running."
+            f"Post-commit hook has unpaired Lab Tracker markers in {hook_path}."
         )
-    return has_begin and has_end
+    return sections
+
+
+def managed_hook_blocks(existing: str, hook_path: Path) -> dict[str, slice]:
+    """An install must have only one source for each set of saved defaults."""
+    sections = _hook_sections(existing, hook_path)
+    blocks = dict(sections)
+    if len(blocks) != len(sections):
+        raise LTValidationError(
+            f"Duplicate Lab Tracker blocks in {hook_path}. Uninstall the hook before reinstalling."
+        )
+    return blocks
 
 
 def _default_lt_path() -> str:

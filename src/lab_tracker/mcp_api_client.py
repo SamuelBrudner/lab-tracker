@@ -24,6 +24,7 @@ from lab_tracker.assistant_next_questions import (
     OPEN_GOAL_STATUSES,
     OPEN_QUESTION_STATUSES,
     build_next_questions_payload,
+    project_ids_for_next_question_lookup,
 )
 from lab_tracker.instance_url import (
     BASE_URL_ENV,
@@ -867,7 +868,7 @@ class LabTrackerAPIClient:
         for goal_status in OPEN_GOAL_STATUSES:
             goals.extend(collect("goals", self.list_goals, project_id, goal_status))
 
-        project_ids = _project_ids_for_next_question_lookup(goals, project_id)
+        project_ids = project_ids_for_next_question_lookup(goals, project_id)
         questions: list[JsonObject] = []
         claims: list[JsonObject] = []
         for lookup_project_id in project_ids:
@@ -1366,7 +1367,7 @@ class LabTrackerAPIClient:
         entity_type: str,
         entity_id: str,
         relation: str,
-        link_status: str | None = "candidate",
+        link_status: str | None = None,
         slot: str | None = None,
     ) -> JsonObject:
         return self._request(
@@ -1872,18 +1873,6 @@ def _collect_list_pages(
         rows.extend(page)
         if not page or len(rows) >= total or len(rows) >= max_rows:
             return rows, total
-
-
-def _project_ids_for_next_question_lookup(
-    goals: list[JsonObject],
-    project_id: str | None,
-) -> list[str | None]:
-    if project_id is not None:
-        return [project_id]
-    goal_project_ids = sorted(
-        {str(goal["project_id"]) for goal in goals if goal.get("project_id") is not None}
-    )
-    return goal_project_ids or [None]
 
 
 def _response_json(response: httpx.Response) -> JsonObject:

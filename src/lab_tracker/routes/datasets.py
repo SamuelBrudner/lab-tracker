@@ -5,12 +5,12 @@ from __future__ import annotations
 from datetime import datetime
 from uuid import UUID
 
-from fastapi import APIRouter
+from fastapi import APIRouter, Response
 from starlette import status as http_status
 from starlette.requests import Request
 
 from lab_tracker.api import LabTrackerAPI
-from lab_tracker.models import Dataset, DatasetStatus, UsageEventResourceType
+from lab_tracker.models import Dataset, DatasetStatus, EntityType, UsageEventResourceType
 from lab_tracker.patching import provided_fields
 from lab_tracker.schemas import DatasetCreate, DatasetUpdate, Envelope, ListEnvelope
 
@@ -40,21 +40,35 @@ def build_datasets_router(api: LabTrackerAPI) -> APIRouter:
         "/datasets",
         response_model=Envelope[Dataset],
         status_code=http_status.HTTP_201_CREATED,
+        responses={
+            200: {"model": Envelope[Dataset], "description": "Previously saved record."},
+            409: {"description": "The same client_capture_id was used with different data."},
+        },
     )
-    def create_dataset(payload: DatasetCreate, request: Request):
+    def create_dataset(payload: DatasetCreate, request: Request, response: Response):
         actor = actor_from_request(request)
-        dataset = api_from_request(request, api).create_dataset(
-            project_id=payload.project_id,
-            primary_question_id=payload.primary_question_id,
-            secondary_question_ids=payload.secondary_question_ids,
-            status=payload.status or dataset_default_status(),
-            terminal_reason=payload.terminal_reason,
-            commit_manifest=payload.commit_manifest,
-            commit_hash=payload.commit_hash,
+        request_api = api_from_request(request, api)
+        result = handlers_from_request(request).creates.create_once(
+            payload,
             actor=actor,
-            **stamp_kwargs(origin_stamp(actor, payload.origin)),
+            kind=EntityType.DATASET,
+            create=lambda: request_api.create_dataset(
+                project_id=payload.project_id,
+                primary_question_id=payload.primary_question_id,
+                secondary_question_ids=payload.secondary_question_ids,
+                status=payload.status or dataset_default_status(),
+                terminal_reason=payload.terminal_reason,
+                commit_manifest=payload.commit_manifest,
+                commit_hash=payload.commit_hash,
+                actor=actor,
+                **stamp_kwargs(origin_stamp(actor, payload.origin)),
+            ),
+            load=request_api.get_dataset,
+            entity_id=lambda record: record.dataset_id,
         )
-        return Envelope(data=dataset)
+        if result.reused:
+            response.status_code = http_status.HTTP_200_OK
+        return Envelope(data=result.entity)
 
     @router.get("/datasets", response_model=ListEnvelope[Dataset])
     def list_datasets(

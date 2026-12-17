@@ -118,9 +118,7 @@ def _origin_domain_kwargs(row) -> dict[str, object]:
 def _origin_model_kwargs(entity) -> dict[str, object]:
     return {
         "origin": entity.origin.value,
-        "change_set_id": (
-            entity.change_set_id if entity.change_set_id is not None else None
-        ),
+        "change_set_id": entity.change_set_id,
         "origin_provider": entity.origin_provider,
         "origin_model": entity.origin_model,
         "origin_prompt_version": entity.origin_prompt_version,
@@ -129,9 +127,7 @@ def _origin_model_kwargs(entity) -> dict[str, object]:
 
 def _apply_origin_to_model(row, entity) -> None:
     row.origin = entity.origin.value
-    row.change_set_id = (
-        entity.change_set_id if entity.change_set_id is not None else None
-    )
+    row.change_set_id = entity.change_set_id
     row.origin_provider = entity.origin_provider
     row.origin_model = entity.origin_model
     row.origin_prompt_version = entity.origin_prompt_version
@@ -193,30 +189,9 @@ def project_membership_to_model(membership: ProjectMembership) -> ProjectMembers
         user_id=membership.user_id,
         role=membership.role.value,
         created_by=membership.created_by,
-        created_by_user_id=(
-            membership.created_by_user_id
-            if membership.created_by_user_id is not None
-            else None
-        ),
+        created_by_user_id=membership.created_by_user_id,
         created_at=membership.created_at,
         updated_at=membership.updated_at,
-    )
-
-
-def project_membership_from_model(row: ProjectMembershipModel) -> ProjectMembership:
-    username = getattr(row, "username", None)
-    user_global_role = getattr(row, "user_global_role", None)
-    return ProjectMembership(
-        membership_id=row.membership_id,
-        project_id=row.project_id,
-        user_id=row.user_id,
-        role=row.role,
-        username=username,
-        user_global_role=user_global_role,
-        created_by=row.created_by,
-        created_by_user_id=(row.created_by_user_id if row.created_by_user_id else None),
-        created_at=row.created_at,
-        updated_at=row.updated_at,
     )
 
 
@@ -228,11 +203,7 @@ def apply_project_membership_to_model(
     row.user_id = membership.user_id
     row.role = membership.role.value
     row.created_by = membership.created_by
-    row.created_by_user_id = (
-        membership.created_by_user_id
-        if membership.created_by_user_id is not None
-        else None
-    )
+    row.created_by_user_id = membership.created_by_user_id
     row.created_at = membership.created_at
     row.updated_at = membership.updated_at
 
@@ -247,22 +218,10 @@ def question_to_model(question: Question) -> QuestionModel:
         status=question.status.value,
         client_capture_id=question.client_capture_id,
         terminal_reason=question.terminal_reason,
-        superseded_by_question_id=(
-            question.superseded_by_question_id
-            if question.superseded_by_question_id is not None
-            else None
-        ),
-        supersedes_question_id=(
-            question.supersedes_question_id
-            if question.supersedes_question_id is not None
-            else None
-        ),
+        superseded_by_question_id=question.superseded_by_question_id,
+        supersedes_question_id=question.supersedes_question_id,
         created_by=question.created_by,
-        created_by_user_id=(
-            question.created_by_user_id
-            if question.created_by_user_id is not None
-            else None
-        ),
+        created_by_user_id=question.created_by_user_id,
         **_origin_model_kwargs(question),
         created_at=question.created_at,
         updated_at=question.updated_at,
@@ -316,20 +275,10 @@ def apply_question_to_model(row: QuestionModel, question: Question) -> None:
     row.status = question.status.value
     row.client_capture_id = question.client_capture_id
     row.terminal_reason = question.terminal_reason
-    row.superseded_by_question_id = (
-        question.superseded_by_question_id
-        if question.superseded_by_question_id is not None
-        else None
-    )
-    row.supersedes_question_id = (
-        question.supersedes_question_id
-        if question.supersedes_question_id is not None
-        else None
-    )
+    row.superseded_by_question_id = question.superseded_by_question_id
+    row.supersedes_question_id = question.supersedes_question_id
     row.created_by = question.created_by
-    row.created_by_user_id = (
-        question.created_by_user_id if question.created_by_user_id is not None else None
-    )
+    row.created_by_user_id = question.created_by_user_id
     _apply_origin_to_model(row, question)
     row.created_at = question.created_at
     row.updated_at = question.updated_at
@@ -346,11 +295,7 @@ def question_refactor_to_model(refactor: QuestionRefactor) -> QuestionRefactorMo
         replacement_snapshot=dict(refactor.replacement_snapshot),
         relationship_changes=dict(refactor.relationship_changes),
         created_by=refactor.created_by,
-        created_by_user_id=(
-            refactor.created_by_user_id
-            if refactor.created_by_user_id is not None
-            else None
-        ),
+        created_by_user_id=refactor.created_by_user_id,
         created_at=refactor.created_at,
     )
 
@@ -383,9 +328,7 @@ def apply_question_refactor_to_model(
     row.replacement_snapshot = dict(refactor.replacement_snapshot)
     row.relationship_changes = dict(refactor.relationship_changes)
     row.created_by = refactor.created_by
-    row.created_by_user_id = (
-        refactor.created_by_user_id if refactor.created_by_user_id is not None else None
-    )
+    row.created_by_user_id = refactor.created_by_user_id
     row.created_at = refactor.created_at
 
 
@@ -458,19 +401,11 @@ def dataset_to_model(dataset: Dataset) -> DatasetModel:
         manifest_nwb_metadata=dict(manifest.nwb_metadata),
         manifest_bids_metadata=dict(manifest.bids_metadata),
         manifest_note_ids=[str(note_id) for note_id in manifest.note_ids],
-        manifest_source_session_id=(
-            manifest.source_session_id
-            if manifest.source_session_id is not None
-            else None
-        ),
+        manifest_source_session_id=manifest.source_session_id,
         status=dataset.status.value,
         terminal_reason=dataset.terminal_reason,
         created_by=dataset.created_by,
-        created_by_user_id=(
-            dataset.created_by_user_id
-            if dataset.created_by_user_id is not None
-            else None
-        ),
+        created_by_user_id=dataset.created_by_user_id,
         **_origin_model_kwargs(dataset),
         created_at=dataset.created_at,
         updated_at=dataset.updated_at,
@@ -559,15 +494,11 @@ def apply_dataset_to_model(row: DatasetModel, dataset: Dataset) -> None:
     row.manifest_nwb_metadata = dict(manifest.nwb_metadata)
     row.manifest_bids_metadata = dict(manifest.bids_metadata)
     row.manifest_note_ids = [str(note_id) for note_id in manifest.note_ids]
-    row.manifest_source_session_id = (
-        manifest.source_session_id if manifest.source_session_id is not None else None
-    )
+    row.manifest_source_session_id = manifest.source_session_id
     row.status = dataset.status.value
     row.terminal_reason = dataset.terminal_reason
     row.created_by = dataset.created_by
-    row.created_by_user_id = (
-        dataset.created_by_user_id if dataset.created_by_user_id is not None else None
-    )
+    row.created_by_user_id = dataset.created_by_user_id
     _apply_origin_to_model(row, dataset)
     row.created_at = dataset.created_at
     row.updated_at = dataset.updated_at
@@ -593,13 +524,9 @@ def note_to_model(note: Note) -> NoteModel:
         archived_reason=note.archived_reason.value if note.archived_reason is not None else None,
         archived_at=note.archived_at,
         archived_by=note.archived_by,
-        archived_by_user_id=(
-            note.archived_by_user_id if note.archived_by_user_id is not None else None
-        ),
+        archived_by_user_id=note.archived_by_user_id,
         created_by=note.created_by,
-        created_by_user_id=(
-            note.created_by_user_id if note.created_by_user_id is not None else None
-        ),
+        created_by_user_id=note.created_by_user_id,
         **_origin_model_kwargs(note),
         created_at=note.created_at,
         updated_at=note.updated_at,
@@ -682,13 +609,9 @@ def apply_note_to_model(row: NoteModel, note: Note) -> None:
     row.archived_reason = note.archived_reason.value if note.archived_reason is not None else None
     row.archived_at = note.archived_at
     row.archived_by = note.archived_by
-    row.archived_by_user_id = (
-        note.archived_by_user_id if note.archived_by_user_id is not None else None
-    )
+    row.archived_by_user_id = note.archived_by_user_id
     row.created_by = note.created_by
-    row.created_by_user_id = (
-        note.created_by_user_id if note.created_by_user_id is not None else None
-    )
+    row.created_by_user_id = note.created_by_user_id
     _apply_origin_to_model(row, note)
     row.created_at = note.created_at
     row.updated_at = note.updated_at
@@ -784,12 +707,9 @@ def analysis_to_model(analysis: Analysis) -> AnalysisModel:
         environment_hash=analysis.environment_hash,
         external_artifacts=_external_artifacts_to_json(analysis.external_artifacts),
         executed_by=analysis.executed_by,
-        executed_by_user_id=(
-            analysis.executed_by_user_id
-            if analysis.executed_by_user_id is not None
-            else None
-        ),
+        executed_by_user_id=analysis.executed_by_user_id,
         executed_at=analysis.executed_at,
+        committed_at=analysis.committed_at,
         status=analysis.status.value,
         terminal_reason=analysis.terminal_reason,
         **_origin_model_kwargs(analysis),
@@ -814,6 +734,7 @@ def analysis_from_model(
         executed_by=row.executed_by,
         executed_by_user_id=(row.executed_by_user_id if row.executed_by_user_id else None),
         executed_at=row.executed_at,
+        committed_at=row.committed_at,
         status=row.status,
         terminal_reason=getattr(row, "terminal_reason", None),
         **_origin_domain_kwargs(row),
@@ -839,12 +760,9 @@ def apply_analysis_to_model(row: AnalysisModel, analysis: Analysis) -> None:
     row.environment_hash = analysis.environment_hash
     row.external_artifacts = _external_artifacts_to_json(analysis.external_artifacts)
     row.executed_by = analysis.executed_by
-    row.executed_by_user_id = (
-        analysis.executed_by_user_id
-        if analysis.executed_by_user_id is not None
-        else None
-    )
+    row.executed_by_user_id = analysis.executed_by_user_id
     row.executed_at = analysis.executed_at
+    row.committed_at = analysis.committed_at
     row.status = analysis.status.value
     row.terminal_reason = analysis.terminal_reason
     _apply_origin_to_model(row, analysis)
@@ -865,9 +783,7 @@ def claim_to_model(claim: Claim) -> ClaimModel:
         refuting_outcome=claim.refuting_outcome,
         external_citations=_external_artifacts_to_json(claim.external_citations),
         created_by=claim.created_by,
-        created_by_user_id=(
-            claim.created_by_user_id if claim.created_by_user_id is not None else None
-        ),
+        created_by_user_id=claim.created_by_user_id,
         **_origin_model_kwargs(claim),
         created_at=claim.created_at,
         updated_at=claim.updated_at,
@@ -946,9 +862,7 @@ def apply_claim_to_model(row: ClaimModel, claim: Claim) -> None:
     row.refuting_outcome = claim.refuting_outcome
     row.external_citations = _external_artifacts_to_json(claim.external_citations)
     row.created_by = claim.created_by
-    row.created_by_user_id = (
-        claim.created_by_user_id if claim.created_by_user_id is not None else None
-    )
+    row.created_by_user_id = claim.created_by_user_id
     _apply_origin_to_model(row, claim)
     row.created_at = claim.created_at
     row.updated_at = claim.updated_at
@@ -961,10 +875,9 @@ def claim_edge_to_model(edge: ClaimEdge) -> ClaimEdgeModel:
         target_claim_id=edge.target_claim_id,
         relation=edge.relation.value,
         created_by=edge.created_by,
-        created_by_user_id=(
-            edge.created_by_user_id if edge.created_by_user_id is not None else None
-        ),
+        created_by_user_id=edge.created_by_user_id,
         created_at=edge.created_at,
+        reassigned_at=edge.reassigned_at,
     )
 
 
@@ -979,6 +892,7 @@ def claim_edge_from_model(row: ClaimEdgeModel) -> ClaimEdge:
             row.created_by_user_id if getattr(row, "created_by_user_id", None) else None
         ),
         created_at=row.created_at,
+        reassigned_at=row.reassigned_at,
     )
 
 
@@ -987,10 +901,9 @@ def apply_claim_edge_to_model(row: ClaimEdgeModel, edge: ClaimEdge) -> None:
     row.target_claim_id = edge.target_claim_id
     row.relation = edge.relation.value
     row.created_by = edge.created_by
-    row.created_by_user_id = (
-        edge.created_by_user_id if edge.created_by_user_id is not None else None
-    )
+    row.created_by_user_id = edge.created_by_user_id
     row.created_at = edge.created_at
+    row.reassigned_at = edge.reassigned_at
 
 
 def provenance_link_to_model(link: ProvenanceLink) -> ProvenanceLinkModel:
@@ -1008,14 +921,10 @@ def provenance_link_to_model(link: ProvenanceLink) -> ProvenanceLinkModel:
         origin=link.origin.value,
         acceptance_mode=link.acceptance_mode.value if link.acceptance_mode is not None else None,
         accepted_by=link.accepted_by,
-        accepted_by_user_id=(
-            link.accepted_by_user_id if link.accepted_by_user_id is not None else None
-        ),
+        accepted_by_user_id=link.accepted_by_user_id,
         accepted_at=link.accepted_at,
         created_by=link.created_by,
-        created_by_user_id=(
-            link.created_by_user_id if link.created_by_user_id is not None else None
-        ),
+        created_by_user_id=link.created_by_user_id,
         created_at=link.created_at,
         updated_at=link.updated_at,
     )
@@ -1038,9 +947,7 @@ def provenance_link_from_model(row: ProvenanceLinkModel) -> ProvenanceLink:
         content_hash=row.content_hash,
         status=row.status,
         origin=row.origin,
-        acceptance_mode=(
-            row.acceptance_mode if row.acceptance_mode is not None else None
-        ),
+        acceptance_mode=row.acceptance_mode,
         accepted_by=row.accepted_by,
         accepted_by_user_id=(
             row.accepted_by_user_id if row.accepted_by_user_id else None
@@ -1068,14 +975,10 @@ def apply_provenance_link_to_model(row: ProvenanceLinkModel, link: ProvenanceLin
     row.origin = link.origin.value
     row.acceptance_mode = link.acceptance_mode.value if link.acceptance_mode is not None else None
     row.accepted_by = link.accepted_by
-    row.accepted_by_user_id = (
-        link.accepted_by_user_id if link.accepted_by_user_id is not None else None
-    )
+    row.accepted_by_user_id = link.accepted_by_user_id
     row.accepted_at = link.accepted_at
     row.created_by = link.created_by
-    row.created_by_user_id = (
-        link.created_by_user_id if link.created_by_user_id is not None else None
-    )
+    row.created_by_user_id = link.created_by_user_id
     row.updated_at = link.updated_at
 
 
@@ -1107,22 +1010,10 @@ def exploration_node_to_model(node: ExplorationNode) -> ExplorationNodeModel:
         lesson=node.lesson,
         tooling_context=node.tooling_context,
         trigger=node.trigger,
-        invalidates_node_id=(
-            node.invalidates_node_id
-            if node.invalidates_node_id is not None
-            else None
-        ),
-        invalidates_claim_id=(
-            node.invalidates_claim_id
-            if node.invalidates_claim_id is not None
-            else None
-        ),
+        invalidates_node_id=node.invalidates_node_id,
+        invalidates_claim_id=node.invalidates_claim_id,
         created_by=node.created_by,
-        created_by_user_id=(
-            node.created_by_user_id
-            if node.created_by_user_id is not None
-            else None
-        ),
+        created_by_user_id=node.created_by_user_id,
         **_origin_model_kwargs(node),
         created_at=node.created_at,
         updated_at=node.updated_at,
@@ -1197,16 +1088,10 @@ def apply_exploration_node_to_model(
     row.lesson = node.lesson
     row.tooling_context = node.tooling_context
     row.trigger = node.trigger
-    row.invalidates_node_id = (
-        node.invalidates_node_id if node.invalidates_node_id is not None else None
-    )
-    row.invalidates_claim_id = (
-        node.invalidates_claim_id if node.invalidates_claim_id is not None else None
-    )
+    row.invalidates_node_id = node.invalidates_node_id
+    row.invalidates_claim_id = node.invalidates_claim_id
     row.created_by = node.created_by
-    row.created_by_user_id = (
-        node.created_by_user_id if node.created_by_user_id is not None else None
-    )
+    row.created_by_user_id = node.created_by_user_id
     _apply_origin_to_model(row, node)
     row.created_at = node.created_at
     row.updated_at = node.updated_at
@@ -1240,17 +1125,11 @@ def entity_version_to_model(version: EntityVersion) -> EntityVersionModel:
         entity_id=version.entity_id,
         version_number=version.version_number,
         snapshot=dict(version.snapshot),
-        change_set_id=(
-            version.change_set_id if version.change_set_id is not None else None
-        ),
+        change_set_id=version.change_set_id,
         committed_at=version.committed_at,
         created_at=version.created_at,
         created_by=version.created_by,
-        created_by_user_id=(
-            version.created_by_user_id
-            if version.created_by_user_id is not None
-            else None
-        ),
+        created_by_user_id=version.created_by_user_id,
     )
 
 
@@ -1277,22 +1156,18 @@ def apply_entity_version_to_model(
     row.entity_id = version.entity_id
     row.version_number = version.version_number
     row.snapshot = dict(version.snapshot)
-    row.change_set_id = (
-        version.change_set_id if version.change_set_id is not None else None
-    )
+    row.change_set_id = version.change_set_id
     row.committed_at = version.committed_at
     row.created_at = version.created_at
     row.created_by = version.created_by
-    row.created_by_user_id = (
-        version.created_by_user_id if version.created_by_user_id is not None else None
-    )
+    row.created_by_user_id = version.created_by_user_id
 
 
 def data_store_to_model(store: DataStore) -> DataStoreModel:
     return DataStoreModel(
         store_id=store.store_id,
-        project_id=store.project_id if store.project_id is not None else None,
-        group_id=store.group_id if store.group_id is not None else None,
+        project_id=store.project_id,
+        group_id=store.group_id,
         name=store.name,
         kind=store.kind.value,
         capabilities=[capability.value for capability in store.capabilities],
@@ -1303,11 +1178,7 @@ def data_store_to_model(store: DataStore) -> DataStoreModel:
         authority_grant_fingerprint=store.authority_grant_fingerprint,
         is_default=store.is_default,
         created_by=store.created_by,
-        created_by_user_id=(
-            store.created_by_user_id
-            if store.created_by_user_id is not None
-            else None
-        ),
+        created_by_user_id=store.created_by_user_id,
         created_at=store.created_at,
         updated_at=store.updated_at,
     )
@@ -1361,7 +1232,7 @@ def evidence_bundle_record_from_model(row: EvidenceBundleModel) -> EvidenceBundl
 def goal_to_model(goal: Goal) -> GoalModel:
     return GoalModel(
         goal_id=goal.goal_id,
-        project_id=goal.project_id if goal.project_id is not None else None,
+        project_id=goal.project_id,
         goal_type=goal.goal_type.value,
         title=goal.title,
         summary=goal.summary,
@@ -1370,9 +1241,7 @@ def goal_to_model(goal: Goal) -> GoalModel:
         external_ref=goal.external_ref,
         attributes=dict(goal.attributes),
         created_by=goal.created_by,
-        created_by_user_id=(
-            goal.created_by_user_id if goal.created_by_user_id is not None else None
-        ),
+        created_by_user_id=goal.created_by_user_id,
         **_origin_model_kwargs(goal),
         created_at=goal.created_at,
         updated_at=goal.updated_at,
@@ -1386,7 +1255,7 @@ def goal_from_model(
 ) -> Goal:
     return Goal(
         goal_id=row.goal_id,
-        project_id=row.project_id if row.project_id is not None else None,
+        project_id=row.project_id,
         goal_type=row.goal_type,
         title=row.title,
         summary=row.summary or "",
@@ -1404,7 +1273,7 @@ def goal_from_model(
 
 
 def apply_goal_to_model(row: GoalModel, goal: Goal) -> None:
-    row.project_id = goal.project_id if goal.project_id is not None else None
+    row.project_id = goal.project_id
     row.goal_type = goal.goal_type.value
     row.title = goal.title
     row.summary = goal.summary
@@ -1413,9 +1282,7 @@ def apply_goal_to_model(row: GoalModel, goal: Goal) -> None:
     row.external_ref = goal.external_ref
     row.attributes = dict(goal.attributes)
     row.created_by = goal.created_by
-    row.created_by_user_id = (
-        goal.created_by_user_id if goal.created_by_user_id is not None else None
-    )
+    row.created_by_user_id = goal.created_by_user_id
     _apply_origin_to_model(row, goal)
     row.created_at = goal.created_at
     row.updated_at = goal.updated_at
@@ -1448,9 +1315,7 @@ def goal_link_to_model(link: GoalLink) -> GoalLinkModel:
         link_status=link.link_status.value,
         slot=link.slot or "",
         created_by=link.created_by,
-        created_by_user_id=(
-            link.created_by_user_id if link.created_by_user_id is not None else None
-        ),
+        created_by_user_id=link.created_by_user_id,
         created_at=link.created_at,
     )
 
@@ -1478,11 +1343,7 @@ def visualization_to_model(visualization: Visualization) -> VisualizationModel:
         ),
         asset_checksum=visualization.asset.checksum if visualization.asset is not None else None,
         created_by=visualization.created_by,
-        created_by_user_id=(
-            visualization.created_by_user_id
-            if visualization.created_by_user_id is not None
-            else None
-        ),
+        created_by_user_id=visualization.created_by_user_id,
         **_origin_model_kwargs(visualization),
         created_at=visualization.created_at,
         updated_at=visualization.updated_at,
@@ -1550,11 +1411,7 @@ def apply_visualization_to_model(row: VisualizationModel, visualization: Visuali
     )
     row.asset_checksum = visualization.asset.checksum if visualization.asset is not None else None
     row.created_by = visualization.created_by
-    row.created_by_user_id = (
-        visualization.created_by_user_id
-        if visualization.created_by_user_id is not None
-        else None
-    )
+    row.created_by_user_id = visualization.created_by_user_id
     _apply_origin_to_model(row, visualization)
     row.created_at = visualization.created_at
     row.updated_at = visualization.updated_at

@@ -1,4 +1,5 @@
 import * as React from "react";
+import { dashboardPanels } from "../test/background.js";
 
 import {
   fireEvent,
@@ -12,7 +13,7 @@ import { App } from "../app-shell.jsx";
 
 import { TOKEN_STORAGE_KEY } from "../shared/constants.js";
 
-import { installFetchMock } from "../test/utils.js";
+import { installAppFetchMock } from "../test/utils.js";
 
 import {
   activeSessionsPath,
@@ -56,7 +57,8 @@ describe("App", () => {
       executedAt: "2026-04-20T03:00:00Z",
     });
 
-    const fetchMock = installFetchMock([
+    const fetchMock = installAppFetchMock([
+      ...dashboardPanels("project-1"),
       {
         match: "/auth/me",
         response: apiResponse({ role: "admin", username: "sam" }),

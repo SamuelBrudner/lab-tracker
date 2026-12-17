@@ -10,7 +10,7 @@ const { useEffect, useMemo, useState } = React;
 
 function DatasetDetailCard({ token, datasetId, projects, navigate, onSetActiveProject }) {
   const { data: dataset, error, loading } = useApiResource(
-    token && datasetId ? `/datasets/${datasetId}` : "",
+    datasetId ? `/datasets/${datasetId}` : "",
     token,
     "Failed to load dataset.",
     { validate: datasetShape }
@@ -26,7 +26,7 @@ function DatasetDetailCard({ token, datasetId, projects, navigate, onSetActivePr
 
   useEffect(() => {
     let canceled = false;
-    if (!token || !dataset || dataset.status === "committed") {
+    if (!dataset || dataset.status === "committed") {
       setFileState({ loading: false, error: "", items: [] });
       return () => {
         canceled = true;

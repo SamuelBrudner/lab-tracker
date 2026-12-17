@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import difflib
 import json
+import math
 import os
 import sys
 from collections.abc import Callable
@@ -270,7 +271,9 @@ def _build_parser() -> argparse.ArgumentParser:
             "review gate); pass --status committed to commit explicitly."
         ),
     )
-    note_parser.add_argument("--metadata", help="JSON object of scalar metadata.")
+    note_parser.add_argument(
+        "--metadata", type=_note_metadata, help="JSON object of scalar metadata."
+    )
     note_parser.set_defaults(func=_cmd_note)
 
     quick_parser = subcommands.add_parser("quick", help="Upload a quick text capture.")
@@ -577,7 +580,10 @@ def _add_setup_parsers(subcommands: argparse._SubParsersAction) -> None:
         "--interval-minutes",
         type=int,
         default=schedule_helpers.DEFAULT_INTERVAL_MINUTES,
-        help=f"Recurrence interval. Defaults to {schedule_helpers.DEFAULT_INTERVAL_MINUTES}.",
+        help=(
+            f"Recurrence interval. Defaults to {schedule_helpers.DEFAULT_INTERVAL_MINUTES}. "
+            "Cron accepts 1, 2, 3, 4, 5, 6, 10, 12, 15, 20 or 30 minutes."
+        ),
     )
     schedule_parser.add_argument(
         "--lt-path",
@@ -933,18 +939,15 @@ def _add_watch_parsers(subcommands: argparse._SubParsersAction) -> None:
     scan_parser.add_argument(
         "--mode",
         choices=sorted(watch_capture.ALLOWED_MODES),
-        default=watch_capture.MODE_FILES,
-        help="Capture mode. Defaults to files.",
+        help="Override the saved mode. Defaults to files for a one-off root.",
     )
     scan_parser.add_argument(
         "--sink",
         choices=sorted(watch_capture.ALLOWED_SINKS),
-        default=watch_capture.SINK_STAGED_NOTE,
-        help="Sync sink for captured events. Defaults to staged-note.",
+        help="Override the saved sink. Defaults to staged-note for a one-off root.",
     )
     scan_parser.add_argument(
         "--pattern",
-        default=watch_capture.DEFAULT_MANIFEST_PATTERN,
         help=f"Manifest filename pattern. Defaults to {watch_capture.DEFAULT_MANIFEST_PATTERN}.",
     )
     scan_parser.add_argument(
@@ -974,7 +977,7 @@ def _add_watch_parsers(subcommands: argparse._SubParsersAction) -> None:
         help="Evidence source provider for files mode. Defaults to local-folder.",
     )
     scan_parser.add_argument("--adapter", help="Adapter identifier recorded in metadata.")
-    scan_parser.add_argument("--limit", type=int, help="Maximum items to process.")
+    scan_parser.add_argument("--limit", type=int, help="Maximum new or restored captures to queue.")
     scan_parser.add_argument("--dry-run", action="store_true")
     scan_parser.add_argument(
         "--fail-silent",
@@ -1255,7 +1258,7 @@ def _add_hpc_parsers(subcommands: argparse._SubParsersAction) -> None:
         default=DEFAULT_MANIFEST_PATTERN,
         help=f"Manifest filename pattern. Defaults to {DEFAULT_MANIFEST_PATTERN}.",
     )
-    watch_parser.add_argument("--limit", type=int, help="Maximum manifests to process.")
+    watch_parser.add_argument("--limit", type=int, help="Maximum new manifests to queue.")
     watch_parser.add_argument("--dry-run", action="store_true")
     watch_parser.set_defaults(func=_cmd_hpc_watch, needs_client=False)
 
@@ -1563,29 +1566,29 @@ def _cmd_watch_scan(args: argparse.Namespace) -> Any:
         if not args.root:
             raise
         config = watch_capture.WatchConfig(project_id=args.project)
+    overrides = {
+        "mode": args.mode,
+        "sink": args.sink,
+        "pattern": args.pattern,
+        "include": args.include,
+        "exclude": args.exclude,
+        "project_id": args.project,
+        "question_id": args.question,
+        "dataset_ids": args.dataset,
+        "tags": args.tag,
+        "session_id": args.session,
+        "source_provider": args.provider,
+        "adapter": args.adapter,
+    }
     if not args.root:
         return watch_capture.scan_configured(
             config,
+            overrides={key: value for key, value in overrides.items() if value},
             dry_run=args.dry_run,
             limit=args.limit,
         )
-    return watch_capture.scan_watch(
-        config,
-        mode=args.mode,
-        root=args.root,
-        sink=args.sink,
-        pattern=args.pattern,
-        include_patterns=args.include or None,
-        exclude_patterns=args.exclude or None,
-        limit=args.limit,
-        project_id=args.project,
-        question_id=args.question,
-        dataset_ids=args.dataset,
-        tags=args.tag,
-        session_id=args.session,
-        source_provider=args.provider,
-        adapter=args.adapter,
-        dry_run=args.dry_run,
+    return watch_capture.scan_entry(
+        config, overrides, root=args.root, dry_run=args.dry_run, limit=args.limit
     )
 
 
@@ -2035,24 +2038,19 @@ def _agent_context_change_payload(
 def _cmd_watch_run(client: LabTracker, args: argparse.Namespace) -> Any:
     config = watch_capture.load_config(config_path=args.config)
     scan = watch_capture.scan_configured(config, limit=args.limit)
-    sync = watch_capture.sync_outbox(
+    assert config.config_path is not None  # load_config always records it
+    root = repo_registry.repo_root_for_config(config.config_path)
+    adapters = _resolve_adapter_outboxes(root, str(config.config_path))
+    sync, *other_results = _sync_adapters(
         client,
-        config,
+        adapters,
+        dry_run=False,
         request_draft=args.request_draft,
         limit=args.limit,
+        scheduled_watch=config,
     )
-    # The scheduled `lt watch run --fail-silent` is the one drain for the
-    # repository: after the watch outbox, empty the repo and hpc outboxes of the
-    # same repo (the watch outbox was just drained, so it is left out here).
-    assert config.config_path is not None  # load_config always records it
-    outbox_sync = _drain_adapter_outboxes(
-        client,
-        repo_registry.repo_root_for_config(config.config_path),
-        watch_config=args.config,
-        dry_run=False,
-        request_draft=False,
-        limit=args.limit,
-        adapters=("repo", "hpc"),
+    outbox_sync = _outbox_sync_summary(
+        root, adapters[1:], other_results, dry_run=False, request_draft=False
     )
     return {
         "command": "watch-run",
@@ -2093,9 +2091,12 @@ def _cmd_setup_autotrack(args: argparse.Namespace) -> Any:
             "lt setup autotrack writes an IPython startup file; "
             "pass --yes to consent or --dry-run to preview."
         )
-    return autotrack_helpers.install_ipython_startup(
-        dry_run=args.dry_run, uninstall=args.uninstall
-    )
+    try:
+        return autotrack_helpers.install_ipython_startup(
+            dry_run=args.dry_run, uninstall=args.uninstall
+        )
+    except LTValidationError as exc:
+        raise SystemExit(f"lt setup autotrack: {exc}") from None
 
 
 def _cmd_setup_schedule(args: argparse.Namespace) -> Any:
@@ -2287,39 +2288,69 @@ def _config_errors(adapters: list[_AdapterOutbox]) -> list[JsonObject]:
     ]
 
 
-def _drain_adapter_outboxes(
+def _sync_adapters(
     client: LabTracker,
-    repo_root: Path,
+    adapters: list[_AdapterOutbox],
     *,
-    watch_config: str | None,
     dry_run: bool,
     request_draft: bool,
     limit: int | None,
-    adapters: tuple[str, ...] = OUTBOX_ADAPTERS,
-) -> JsonObject:
-    """Drain every existing adapter outbox of ``repo_root``; never create one."""
-
-    resolved = _resolve_adapter_outboxes(repo_root, watch_config, adapters)
-    entries: list[JsonObject] = []
-    for adapter in resolved:
-        if not adapter.outbox.exists():
-            # Draining would mkdir the outbox (the drain lock lives inside it);
-            # an adapter this repo never used must leave no trace.
-            entries.append(
-                {"adapter": adapter.adapter, "outbox": str(adapter.outbox), "skipped": "absent"}
+    scheduled_watch: watch_capture.WatchConfig | None = None,
+) -> list[JsonObject]:
+    """Share one attempt budget while preserving the usual reporting order."""
+    if limit is not None and limit < 0:
+        raise SystemExit("--limit must be 0 or greater.")
+    remaining = limit
+    order = adapters
+    if limit is not None:
+        order = sorted(adapters, key=lambda item: _outbox.last_attempt_ns(item.outbox))
+    entries: dict[str, JsonObject] = {}
+    for adapter in order:
+        name = adapter.adapter
+        draft = request_draft and (scheduled_watch is None or name == "watch")
+        present = adapter.outbox.exists()
+        if not present or remaining == 0:
+            result = _outbox.drain_summary(
+                command=f"{name}-sync",
+                outbox=adapter.outbox,
+                dry_run=dry_run,
+                request_draft=draft,
+                results=[],
+                errors=[],
             )
-            continue
-        result = adapter.sync(
-            client,
-            adapter.outbox,
-            dry_run=dry_run,
-            request_draft=request_draft,
-            limit=limit,
-        )
-        entry: JsonObject = {"adapter": adapter.adapter, "config": adapter.config, **result}
+            result["skipped"] = "limit" if present else "absent"
+        elif scheduled_watch is not None and name == "watch":
+            result = watch_capture.sync_outbox(
+                client,
+                scheduled_watch,
+                request_draft=draft,
+                limit=remaining,
+            )
+        else:
+            result = adapter.sync(
+                client,
+                adapter.outbox,
+                dry_run=dry_run,
+                request_draft=draft,
+                limit=remaining,
+            )
+        if remaining is not None:
+            # The processed count also includes previously delivered events.
+            remaining -= int(result.get("attempted", 0))
+        entries[name] = {"adapter": name, "config": adapter.config, **result}
         if adapter.config_error:
-            entry["config_error"] = adapter.config_error
-        entries.append(entry)
+            entries[name]["config_error"] = adapter.config_error
+    return [entries[item.adapter] for item in adapters]
+
+
+def _outbox_sync_summary(
+    repo_root: Path,
+    resolved: list[_AdapterOutbox],
+    entries: list[JsonObject],
+    *,
+    dry_run: bool,
+    request_draft: bool,
+) -> JsonObject:
     payload: JsonObject = {
         "command": "outbox-sync",
         "repo": str(repo_root),
@@ -2343,24 +2374,46 @@ def _drain_adapter_outboxes(
 
 
 def _cmd_outbox_sync(client: LabTracker, args: argparse.Namespace) -> Any:
-    return _drain_adapter_outboxes(
-        client,
-        _outbox_repo_root(args.repo),
-        watch_config=args.config,
-        dry_run=args.dry_run,
-        request_draft=args.request_draft,
-        limit=args.limit,
+    root = _outbox_repo_root(args.repo)
+    adapters = _resolve_adapter_outboxes(root, args.config)
+    entries = _sync_adapters(
+        client, adapters, dry_run=args.dry_run, request_draft=args.request_draft, limit=args.limit
     )
+    return _outbox_sync_summary(
+        root, adapters, entries, dry_run=args.dry_run, request_draft=args.request_draft
+    )
+
+
+def _note_metadata(text: str) -> JsonObject:
+    def unique_fields(pairs: list[tuple[str, Any]]) -> JsonObject:
+        fields: JsonObject = {}
+        for key, value in pairs:
+            name = key.strip()
+            if not name or name in fields:
+                raise ValueError(f"empty or repeated key {key!r}")
+            if not isinstance(value, (str, int, float)) or (
+                isinstance(value, float) and not math.isfinite(value)
+            ):
+                raise ValueError(f"{key!r} must be text, a finite number or a boolean")
+            fields[name] = value
+        return fields
+
+    try:
+        result = json.loads(text, object_pairs_hook=unique_fields)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from None
+    if not isinstance(result, dict):
+        raise argparse.ArgumentTypeError("expected a JSON object")
+    return result
 
 
 def _cmd_note(client: LabTracker, args: argparse.Namespace) -> Any:
     content = args.text if args.text is not None else Path(args.file).read_text(encoding="utf-8")
-    metadata = json.loads(args.metadata) if args.metadata else None
     return client.upsert_note(
         project_id=args.project,
         content=content,
         targets=[_target(value) for value in args.target],
-        metadata=metadata,
+        metadata=args.metadata,
         status=args.status,
     )
 
@@ -2603,11 +2656,12 @@ def _cmd_list_questions(client: LabTracker, args: argparse.Namespace) -> Any:
         project_id=args.project,
         status=args.status,
         search=args.search,
+        limit=None,
     )
 
 
 def _cmd_list_notes(client: LabTracker, args: argparse.Namespace) -> Any:
-    return client.list_notes(project_id=args.project, status=args.status)
+    return client.list_notes(project_id=args.project, status=args.status, limit=None)
 
 
 def _cmd_doctor(args: argparse.Namespace) -> Any:

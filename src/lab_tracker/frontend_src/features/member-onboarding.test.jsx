@@ -4,6 +4,7 @@ import { act, fireEvent, render, screen, waitFor, within } from "@testing-librar
 import { describe, expect, it, vi } from "vitest";
 
 import { apiResponse, errorResponse, installFetchMock } from "../test/utils.js";
+import { pendingNotesPath } from "../test/fixtures.js";
 import { buildApiPath } from "../shared/api.js";
 import { MobileCaptureCard } from "./mobile-capture.jsx";
 import { MemberOnboardingPage, OwnerOnboardingQueueBanner } from "./member-onboarding.jsx";
@@ -542,7 +543,7 @@ describe("onboarding capture handoff", () => {
     let noteBody;
     installFetchMock([
       { match: buildApiPath("/graph-drafts", { project_id: PROJECT_ID, limit: 10 }), response: apiResponse([]) },
-      { match: buildApiPath("/notes", { project_id: PROJECT_ID, limit: 10 }), response: apiResponse([]) },
+      { match: pendingNotesPath(PROJECT_ID), response: apiResponse([]) },
       { match: buildApiPath("/analyses", { project_id: PROJECT_ID, limit: 50 }), response: apiResponse([]) },
       { match: buildApiPath("/claims", { project_id: PROJECT_ID, limit: 50 }), response: apiResponse([]) },
       {
@@ -570,7 +571,6 @@ describe("onboarding capture handoff", () => {
         setBusy={vi.fn()}
         setFlash={vi.fn()}
         refreshProjectCounts={vi.fn().mockResolvedValue(undefined)}
-        refreshRecentNotes={vi.fn().mockResolvedValue(undefined)}
       />
     );
 

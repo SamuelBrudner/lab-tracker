@@ -8,7 +8,7 @@ from typing import Protocol
 from uuid import UUID
 
 from lab_tracker.auth import AuthContext
-from lab_tracker.claim_effective_status import load_claim_interpretations
+from lab_tracker.claim_effective_status import ClaimStatementHistory, load_claim_interpretations
 from lab_tracker.models import (
     AcquisitionOutput,
     Analysis,
@@ -49,7 +49,10 @@ class CatalogAccess(Protocol):
 
 
 class CatalogRepository(Protocol):
-    """Only the paged read operations consumed by ``CatalogQueries``."""
+    """Only the read operations consumed by ``CatalogQueries``."""
+
+    @property
+    def entity_versions(self) -> ClaimStatementHistory: ...
 
     def query_projects(
         self,
@@ -95,6 +98,7 @@ class CatalogRepository(Protocol):
         since: datetime | None = None,
         until: datetime | None = None,
         client_capture_id: str | None = None,
+        capture_source: str | None = None,
         evidence_content_hash: str | None = None,
         target_entity_type: str | None = None,
         target_entity_id: UUID | None = None,
@@ -298,6 +302,8 @@ class CatalogQueries:
         created_by: str | None,
         since: datetime | None,
         until: datetime | None,
+        recent_first: bool = False,
+        capture_source: str | None = None,
         evidence_content_hash: str | None,
         target_entity_type: str | None,
         target_entity_id: UUID | None,
@@ -311,6 +317,8 @@ class CatalogQueries:
             created_by=created_by,
             since=since,
             until=until,
+            recent_first=recent_first,
+            capture_source=capture_source,
             evidence_content_hash=evidence_content_hash,
             target_entity_type=target_entity_type,
             target_entity_id=target_entity_id,
@@ -350,6 +358,10 @@ class CatalogQueries:
         project_id: UUID | None,
         status: str | None,
         session_type: str | None,
+        created_by: str | None = None,
+        since: datetime | None = None,
+        until: datetime | None = None,
+        recent_first: bool = False,
         limit: int,
         offset: int,
     ) -> Page[Session]:
@@ -358,6 +370,10 @@ class CatalogQueries:
             project_ids=self._project_scope(project_id=project_id, actor=actor),
             status=status,
             session_type=session_type,
+            created_by=created_by,
+            since=since,
+            until=until,
+            recent_first=recent_first,
             limit=limit,
             offset=offset,
         )

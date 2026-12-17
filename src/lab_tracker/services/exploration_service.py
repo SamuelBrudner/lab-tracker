@@ -350,6 +350,13 @@ class ExplorationService(BaseService):
                 node.origin_prompt_version = origin_prompt_version
             if content_edit:
                 self._validate_node(node)
+            elif (
+                before.status == ExplorationNodeStatus.STAGED
+                and node.status != before.status
+                and node.invalidates_node_id is not None
+            ):
+                # A staged pivot created before the cycle check is still repairable.
+                self._ensure_dag(node)
             # Status-only transitions skip re-validation: the content was validated
             # on creation and on every staged edit, and the only drift since then is
             # external — a referenced node/claim deleted out from under the pivot
@@ -455,11 +462,22 @@ class ExplorationService(BaseService):
             offset=0,
         )
         adjacency: dict[UUID, set[UUID]] = {}
+        invalidations: dict[UUID, UUID] = {}
         for existing in nodes:
             if existing.node_id == node.node_id:
                 continue
+            if existing.invalidates_node_id is not None:
+                invalidations[existing.node_id] = existing.invalidates_node_id
             for source_id in [*existing.parent_node_ids, *existing.also_depends_on_node_ids]:
                 adjacency.setdefault(source_id, set()).add(existing.node_id)
+        # Invalidating a parent is legal. Only follow invalidation edges here.
+        seen = {node.node_id}
+        target = node.invalidates_node_id
+        while target is not None:
+            if target in seen:
+                raise ValidationError("Pivot invalidations must not form a cycle.")
+            seen.add(target)
+            target = invalidations.get(target)
         for source_id in [*node.parent_node_ids, *node.also_depends_on_node_ids]:
             adjacency.setdefault(source_id, set()).add(node.node_id)
         if _has_cycle(adjacency):

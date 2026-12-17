@@ -3,15 +3,17 @@ import * as React from "react";
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, vi } from "vitest";
 
+import { question } from "../test/fixtures.js";
 import { SessionDetailCard, SessionPanel } from "./sessions.jsx";
 import { apiResponse, installFetchMock } from "../test/utils.js";
 
 describe("SessionDetailCard", () => {
   it("loads paginated outputs and scoped linked notes", async () => {
     installFetchMock([
+      { match: "/questions/question-1", response: apiResponse(question()) },
       {
-        match: /\/projects\/project-1\/members/,
-        response: apiResponse([{ role: "contributor", user_id: "user-1" }]),
+        match: /\/projects\/project-1\/access/,
+        response: apiResponse({ role: "contributor", project_id: "project-1" }),
       },
       {
         match: "/sessions/session-1/capture-link",
@@ -114,8 +116,8 @@ describe("SessionDetailCard", () => {
 
     installFetchMock([
       {
-        match: /\/projects\/project-1\/members/,
-        response: apiResponse([{ role: "contributor", user_id: "user-1" }]),
+        match: /\/projects\/project-1\/access/,
+        response: apiResponse({ role: "contributor", project_id: "project-1" }),
       },
       {
         match: "/sessions/session-1/capture-link",
@@ -212,9 +214,10 @@ describe("SessionDetailCard", () => {
     }));
 
     installFetchMock([
+      { match: "/questions/question-1", response: apiResponse(question()) },
       {
-        match: /\/projects\/project-1\/members/,
-        response: apiResponse([{ role: "contributor", user_id: "user-1" }]),
+        match: /\/projects\/project-1\/access/,
+        response: apiResponse({ role: "contributor", project_id: "project-1" }),
       },
       {
         match: "/sessions/session-1/capture-link",
@@ -292,9 +295,10 @@ describe("SessionDetailCard", () => {
 
 function sessionRoutes() {
   return [
+    { match: "/questions/question-1", response: apiResponse(question()) },
     {
-      match: /\/projects\/project-1\/members/,
-      response: apiResponse([{ role: "contributor", user_id: "user-1" }]),
+      match: /\/projects\/project-1\/access/,
+      response: apiResponse({ role: "contributor", project_id: "project-1" }),
     },
     {
       match: "/sessions/session-1/capture-link",

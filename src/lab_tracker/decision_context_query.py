@@ -7,7 +7,7 @@ from datetime import datetime
 from typing import Any, Literal, Protocol, TypeVar
 from uuid import UUID
 
-from lab_tracker.claim_effective_status import load_claim_interpretations
+from lab_tracker.claim_effective_status import ClaimStatementHistory, load_claim_interpretations
 from lab_tracker.decision_context_types import JsonObject
 from lab_tracker.models import (
     Analysis,
@@ -59,6 +59,9 @@ class DecisionContextRepository(Protocol):
 
     @property
     def claims(self) -> DecisionContextEntityReader[Claim]: ...
+
+    @property
+    def entity_versions(self) -> ClaimStatementHistory: ...
 
     @property
     def visualizations(self) -> DecisionContextEntityReader[Visualization]: ...

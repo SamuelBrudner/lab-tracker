@@ -208,8 +208,39 @@ def actor_from_authorization_header(
 
 
 def wants_jsonld(request: Request) -> bool:
-    """True when the client asked for JSON-LD via the Accept header."""
-    return "application/ld+json" in request.headers.get("accept", "")
+    """Choose between the JSON envelope and the linked-data document."""
+
+    weights: dict[str, float] = {}
+    for header in request.headers.getlist("accept"):
+        for choice in header.lower().split(","):
+            media_type, *params = (part.strip() for part in choice.split(";"))
+            if media_type not in {
+                "application/json",
+                "application/ld+json",
+                "application/*",
+                "*/*",
+            }:
+                continue
+            weight = 1.0
+            for param in params:
+                key, _, value = param.partition("=")
+                if key.strip() == "q":
+                    value = value.strip()
+                    weight = (
+                        float(value)
+                        if re.fullmatch(r"(?:0(?:\.\d{0,3})?|1(?:\.0{0,3})?)", value)
+                        else 0.0
+                    )
+                    break
+            weights[media_type] = max(weight, weights.get(media_type, 0.0))
+
+    # An exact media range takes precedence over a wildcard, even at q=0.
+    fallback = weights.get("application/*", weights.get("*/*", 0.0))
+    linked = weights.get("application/ld+json", fallback)
+    plain = weights.get("application/json", fallback)
+    if linked == plain:
+        return linked > 0 and "application/ld+json" in weights and "application/json" not in weights
+    return linked > plain
 
 
 def provenance_base_url(request: Request) -> str:

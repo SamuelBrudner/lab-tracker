@@ -1,10 +1,8 @@
 import { defineConfig, devices } from "@playwright/test";
 
-// Risk-focused browser lifecycle suite: only behavior that jsdom cannot validate
-// (root/prefixed native links and offline/service-worker shell behavior), plus a
-// Node-side multipart request check for the share-target fallback. Runs
-// Chromium only, single-worker (service-worker/IndexedDB state must not bleed
-// across tests), against two disposable app servers and one prefix proxy.
+// Cover browser behavior and saved results across reloads, downloads and accounts.
+// Run one Chromium worker against two disposable app servers and a prefix proxy
+// to keep service worker and IndexedDB state isolated.
 const CI = Boolean(process.env.CI);
 const AUTH_DISABLED_PORT = process.env.E2E_PORT || "8177";
 const AUTH_ENABLED_PORT = "8178";

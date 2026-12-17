@@ -5,6 +5,10 @@ and services to these typed sinks proves conformance without adding nominal
 inheritance or runtime checks.
 """
 
+from uuid import UUID
+
+from typing_extensions import assert_type
+
 from lab_tracker.api import LabTrackerAPI
 from lab_tracker.app_parts.runtime import AppRuntime
 from lab_tracker.application.catalog_queries import CatalogAccess, CatalogRepository
@@ -38,6 +42,7 @@ from lab_tracker.local_filesystem_ports import (
     LocalRecoveryEnumerator,
     LocalRegularFileReader,
 )
+from lab_tracker.models import GraphChangeSet, Note
 from lab_tracker.note_storage import LocalNoteStorage
 from lab_tracker.project_graph import ProjectGraphRepository
 from lab_tracker.repository import LabTrackerRepository
@@ -155,6 +160,14 @@ def application_contracts(api: LabTrackerAPI) -> None:
     _requires_file_access(api)
     _requires_deletion_access(api)
     _requires_handler_api(api)
+
+
+def delegated_method_contracts(api: LabTrackerAPI, entity_id: UUID) -> None:
+    """Check inference for reads, tracked writes and nested graph calls."""
+    assert_type(api.get_note(entity_id), Note)
+    assert_type(api.list_notes(project_id=entity_id), list[Note])
+    assert_type(api.update_note(note_id=entity_id, transcribed_text="updated"), Note)
+    assert_type(api.get_graph_change_set(entity_id), GraphChangeSet)
 
 
 def _requires_graph_client(value: GraphDraftClient) -> None:

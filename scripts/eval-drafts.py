@@ -22,12 +22,14 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from collections.abc import Iterator
+from contextlib import closing, contextmanager
 from dataclasses import asdict
 from statistics import mean
 from typing import Any
 
 from sqlalchemy import create_engine
-from sqlalchemy.orm import sessionmaker
+from sqlalchemy.orm import Session
 from sqlalchemy.pool import StaticPool
 
 from lab_tracker.api import LabTrackerAPI
@@ -56,8 +58,9 @@ class DraftNotReadyError(RuntimeError):
     """The batch draft ended in a non-READY status."""
 
 
-def build_in_memory_api() -> LabTrackerAPI:
-    """A LabTrackerAPI over a fresh in-memory SQLite database (mirrors tests/api_helpers)."""
+@contextmanager
+def _in_memory_api() -> Iterator[LabTrackerAPI]:
+    """Keep one temporary database open for the duration of a single run."""
 
     engine = create_engine(
         "sqlite+pysqlite:///:memory:",
@@ -65,9 +68,12 @@ def build_in_memory_api() -> LabTrackerAPI:
         connect_args={"check_same_thread": False},
         poolclass=StaticPool,
     )
-    Base.metadata.create_all(bind=engine)
-    session_factory = sessionmaker(bind=engine, autoflush=False, autocommit=False, future=True)
-    return LabTrackerAPI(repository=SQLAlchemyLabTrackerRepository(session_factory()))
+    try:
+        Base.metadata.create_all(bind=engine)
+        with Session(engine, autoflush=False) as session:
+            yield LabTrackerAPI(repository=SQLAlchemyLabTrackerRepository(session))
+    finally:
+        engine.dispose()
 
 
 def make_client(provider: str, patch: dict[str, Any]) -> GraphDraftClient:
@@ -79,15 +85,12 @@ def make_client(provider: str, patch: dict[str, Any]) -> GraphDraftClient:
 
 
 def run_once(provider: str) -> GoldenDayScore:
-    api = build_in_memory_api()
-    actor = AuthContext(user_id=LOCAL_AUTH_USER_ID, role=Role.ADMIN)
-    project = api.create_project("Golden day evaluation", actor=actor)
-    graph, notes = seed_golden_day(api, project_id=project.project_id, actor=actor)
-    client = make_client(provider, golden_day_expected_patch(graph, notes))
-    try:
-        change_set = api.create_batch_graph_draft(notes, draft_client=client, actor=actor)
-    finally:
-        client.close()
+    with _in_memory_api() as api:
+        actor = AuthContext(user_id=LOCAL_AUTH_USER_ID, role=Role.ADMIN)
+        project = api.create_project("Golden day evaluation", actor=actor)
+        graph, notes = seed_golden_day(api, project_id=project.project_id, actor=actor)
+        with closing(make_client(provider, golden_day_expected_patch(graph, notes))) as client:
+            change_set = api.create_batch_graph_draft(notes, draft_client=client, actor=actor)
     if change_set.status != GraphChangeSetStatus.READY:
         raise DraftNotReadyError(
             f"draft ended {change_set.status.value}: "

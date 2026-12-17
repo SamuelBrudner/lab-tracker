@@ -6,7 +6,7 @@ import json
 from collections import defaultdict
 from collections.abc import Iterable, Sequence
 from contextlib import suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Literal
 from uuid import UUID
 
@@ -25,6 +25,7 @@ from sqlalchemy import (
 )
 from sqlalchemy.orm import Session as OrmSession
 
+from lab_tracker.artifact_identity import ArtifactIds, artifact_revision_id
 from lab_tracker.coverage_query import project_coverage_summary
 from lab_tracker.db_models import (
     AnalysisDatasetModel,
@@ -50,6 +51,7 @@ from lab_tracker.db_models import (
     VisualizationModel,
 )
 from lab_tracker.errors import NotFoundError, ValidationError
+from lab_tracker.goal_scope_query import goal_node_in_projects, goal_project_scope
 from lab_tracker.models import (
     EntityType,
     ExternalArtifactReference,
@@ -148,8 +150,16 @@ class _EdgeCandidate:
 class GraphQueryService:
     """Execute bounded graph reads against one request-scoped SQL session."""
 
-    def __init__(self, session: OrmSession) -> None:
+    def __init__(
+        self, session: OrmSession, *, accessible_project_ids: set[UUID] | None = None
+    ) -> None:
         self._session = session
+        self._accessible_project_ids = accessible_project_ids
+
+    def _goal_scope(self, project_id: UUID) -> Any:
+        return goal_project_scope(
+            {project_id}, accessible_project_ids=self._accessible_project_ids
+        )
 
     def overview(self, project: Project) -> GraphOverviewRead:
         self._session.flush()
@@ -172,7 +182,7 @@ class GraphQueryService:
             for value in self._session.scalars(
                 select(GoalModel.goal_id)
                 .where(
-                    _goal_project_scope(project_id),
+                    self._goal_scope(project_id),
                     GoalModel.status.in_(_OPEN_GOAL_STATUSES),
                 )
                 .order_by(GoalModel.updated_at.desc(), GoalModel.goal_id)
@@ -313,7 +323,7 @@ class GraphQueryService:
         seen_nodes: set[NodeKey] = {anchor_key}
         frontier: list[NodeKey] = [anchor_key]
         edges: dict[str, _EdgeCandidate] = {}
-        external_nodes: dict[NodeKey, _HydratedNode] = {}
+        external_nodes: dict[NodeKey, ExternalArtifactReference] = {}
         node_limit_reached = False
         edge_limit_reached = False
         reached_depth = 0
@@ -375,16 +385,31 @@ class GraphQueryService:
                 break
             frontier = sorted(next_frontier, key=_node_sort_key)
 
-        neighbor_keys = sorted(seen_nodes - {anchor_key}, key=_node_sort_key)
+        # The same address can turn up with another hash at a later depth.
+        # Count distinct revisions during traversal, then name the visible leaves.
+        artifact_ids = ArtifactIds(external_nodes.values())
+        leaf_keys = {
+            key: ("external_artifact", artifact_ids(artifact))
+            for key, artifact in external_nodes.items()
+            if key in seen_nodes
+        }
+        neighbor_keys = sorted(
+            (leaf_keys.get(key, key) for key in seen_nodes - {anchor_key}), key=_node_sort_key
+        )
         hydrated = self._hydrate_nodes(
             project.project_id,
             [key for key in neighbor_keys if key[0] != "external_artifact"],
         )
-        hydrated.update(external_nodes)
+        for key, leaf_key in leaf_keys.items():
+            hydrated[leaf_key] = _citation_leaf(leaf_key, external_nodes[key])
         valid_keys = {anchor_key, *hydrated}
+        visible_candidates = (
+            replace(edge, target=leaf_keys[edge.target]) if edge.target in leaf_keys else edge
+            for edge in edges.values()
+        )
         response_edges = [
             _edge_read(candidate)
-            for candidate in sorted(edges.values(), key=_edge_sort_key)
+            for candidate in sorted(visible_candidates, key=_edge_sort_key)
             if candidate.source in valid_keys and candidate.target in valid_keys
         ]
         if len(response_edges) < len(edges):
@@ -465,7 +490,7 @@ class GraphQueryService:
                 AnalysisModel.analysis_id == VisualizationModel.analysis_id,
             )
             .where(AnalysisModel.project_id == str(project_id)),
-            _count_branch("goal", GoalModel.status, _goal_project_scope(project_id)),
+            _count_branch("goal", GoalModel.status, self._goal_scope(project_id)),
         ]
         rows = self._session.execute(union_all(*branches)).mappings()
         totals: dict[str, int] = {entity_type: 0 for entity_type in _PERSISTED_NODE_TYPES}
@@ -487,7 +512,7 @@ class GraphQueryService:
         }
 
     def _recent_keys(self, project_id: UUID) -> list[NodeKey]:
-        branches = _recent_branches(project_id)
+        branches = _recent_branches(project_id, self._goal_scope(project_id))
         recent = union_all(*branches).subquery("recent_graph_nodes")
         type_order = case(
             _NODE_TYPE_ORDER,
@@ -686,7 +711,7 @@ class GraphQueryService:
                     GoalModel.goal_id,
                     GoalModel.updated_at,
                     GoalModel.status,
-                    project_scope=_goal_project_scope(project_id),
+                    project_scope=self._goal_scope(project_id),
                     query=query,
                     fields=(
                         ("title", GoalModel.title, True),
@@ -743,7 +768,7 @@ class GraphQueryService:
                 ExplorationNodeModel.node_id,
                 ExplorationNodeModel.project_id == str(project_id),
             ),
-            "goal": (GoalModel, GoalModel.goal_id, _goal_project_scope(project_id)),
+            "goal": (GoalModel, GoalModel.goal_id, self._goal_scope(project_id)),
         }
         for entity_type, (model, id_column, scope) in specs.items():
             ids = grouped.get(entity_type)
@@ -1081,8 +1106,8 @@ class GraphQueryService:
             select_from=GoalLinkModel,
             joins=((GoalModel, GoalModel.goal_id == GoalLinkModel.goal_id),),
             where=(
-                _goal_project_scope(project_id),
-                GoalLinkModel.entity_type != EntityType.PROJECT.value,
+                self._goal_scope(project_id),
+                goal_node_in_projects({project_id}),
             ),
         )
         add(
@@ -1222,7 +1247,7 @@ class GraphQueryService:
         direction: DirectionValue,
         relationships: set[str] | None,
         node_types: set[str] | None,
-    ) -> tuple[list[_EdgeCandidate], dict[NodeKey, _HydratedNode]]:
+    ) -> tuple[list[_EdgeCandidate], dict[NodeKey, ExternalArtifactReference]]:
         if direction == "incoming":
             return [], {}
         if relationships is not None and "claim_cites" not in relationships:
@@ -1241,11 +1266,12 @@ class GraphQueryService:
             )
         )
         candidates: list[_EdgeCandidate] = []
-        nodes: dict[NodeKey, _HydratedNode] = {}
+        nodes: dict[NodeKey, ExternalArtifactReference] = {}
         for row in rows:
             for raw_artifact in row.external_citations or []:
                 artifact = ExternalArtifactReference.model_validate(raw_artifact)
-                key = ("external_artifact", artifact.uri)
+                key = ("external_artifact", artifact_revision_id(artifact))
+                nodes[key] = artifact
                 candidates.append(
                     _EdgeCandidate(
                         source=("claim", str(row.claim_id)),
@@ -1254,38 +1280,24 @@ class GraphQueryService:
                         relationship="claim_cites",
                     )
                 )
-                content = json.dumps(
-                    artifact.model_dump(mode="json"),
-                    sort_keys=True,
-                    ensure_ascii=False,
-                )
-                nodes[key] = _HydratedNode(
-                    summary=GraphNodeSummary(
-                        id=_node_id(key),
-                        entity_type="external_artifact",
-                        entity_id=artifact.uri,
-                        label=_compact(artifact.uri),
-                        detail=artifact.source_system,
-                        metadata={
-                            "kind": artifact.kind.value,
-                            "content_hash": artifact.content_hash,
-                            "metadata": artifact.metadata,
-                        },
-                    ),
-                    content=content,
-                )
         return candidates, nodes
 
 
-def _goal_project_scope(project_id: UUID) -> Any:
-    project_value = str(project_id)
-    linked_goal_ids = select(GoalLinkModel.goal_id).where(
-        GoalLinkModel.entity_type == EntityType.PROJECT.value,
-        GoalLinkModel.entity_id == project_value,
-    )
-    return or_(
-        GoalModel.project_id == project_value,
-        and_(GoalModel.project_id.is_(None), GoalModel.goal_id.in_(linked_goal_ids)),
+def _citation_leaf(key: NodeKey, artifact: ExternalArtifactReference) -> _HydratedNode:
+    return _HydratedNode(
+        summary=GraphNodeSummary(
+            id=_node_id(key),
+            entity_type="external_artifact",
+            entity_id=artifact.uri,
+            label=_compact(artifact.uri),
+            detail=artifact.source_system,
+            metadata={
+                "kind": artifact.kind.value,
+                "content_hash": artifact.content_hash,
+                "metadata": artifact.metadata,
+            },
+        ),
+        content="",  # External artifacts cannot be traversal anchors.
     )
 
 
@@ -1322,7 +1334,7 @@ def _recent_branch(
     return statement.where(scope)
 
 
-def _recent_branches(project_id: UUID) -> list[Any]:
+def _recent_branches(project_id: UUID, goal_scope: Any) -> list[Any]:
     project_value = str(project_id)
     return [
         _recent_branch(
@@ -1384,7 +1396,7 @@ def _recent_branches(project_id: UUID) -> list[Any]:
             "goal",
             GoalModel.goal_id,
             GoalModel.updated_at,
-            _goal_project_scope(project_id),
+            goal_scope,
         ),
     ]
 

@@ -44,6 +44,7 @@ function SessionDebrief({
   canWrite,
   heading = "Session debrief",
   onDone,
+  onSaved,
   queue: queueOverride = undefined,
   now = Date.now,
 }) {
@@ -82,6 +83,7 @@ function SessionDebrief({
         clientCaptureId: capture.clientCaptureId,
       });
       setStatus(result === OFFLINE_QUEUED ? "queued" : "saved");
+      if (result !== OFFLINE_QUEUED) onSaved?.();
     } catch (uploadError) {
       setStatus("failed");
       setCanRetry(true);

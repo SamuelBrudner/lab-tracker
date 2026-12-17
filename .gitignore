@@ -11,6 +11,8 @@ node_modules/
 note_storage/
 /backups/
 lab_tracker.db
+lab_tracker.db-shm
+lab_tracker.db-wal
 lab_tracker.db.backup-*
 lab_tracker.db.lock
 *.db.lock
@@ -31,6 +33,8 @@ lab_tracker.db.lock
 
 # Beads / Dolt files (added by bd init)
 .beads/proxieddb/
+/.beads.gate.lock
+/.beads/.auto-import-issues.jsonl
 
 # Playwright e2e
 /test-results/

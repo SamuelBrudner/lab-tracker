@@ -383,7 +383,7 @@ def _sanitize_remote_url(remote: str) -> str:
     Inlined copy of the canonical
     ``lab_tracker_client.gitinfo.sanitize_remote_url`` (this script stays
     stdlib+httpx so CI can run it without the client package).
-    ``tests/test_analysis_graph_draft_script.py`` pins the two implementations
+    ``tests/integrations/test_analysis_graph_draft_script.py`` pins the two implementations
     together — change both or that contract test fails.
 
     All userinfo is dropped from non-ssh scheme URLs (a bare
@@ -414,7 +414,7 @@ def _normalize_remote(remote: str) -> str:
 
     Inlined copy of the canonical ``lab_tracker_client.repo.normalize_remote``
     (this script stays stdlib+httpx so CI can run it without the client
-    package). ``tests/test_repo_bridge.py`` pins the two implementations
+    package). ``tests/integrations/test_repo_bridge.py`` pins the two implementations
     together — change both or that contract test fails.
     """
 

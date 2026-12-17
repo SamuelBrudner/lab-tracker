@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import hashlib
+import os
+import re
 import sqlite3
 from contextlib import closing
 from dataclasses import dataclass
@@ -18,6 +21,10 @@ DEFAULT_BACKUP_KEEP = 10
 
 class BackupError(RuntimeError):
     """Raised when a requested backup or restore cannot be completed safely."""
+
+
+class _EmptyDatabase(BackupError):
+    """A new SQLite database can pass integrity_check without holding any tables."""
 
 
 @dataclass(frozen=True)
@@ -75,7 +82,7 @@ def _lock_path_for(db_path: Path) -> Path:
     return db_path.with_name(f"{db_path.name}.lock")
 
 
-def _sqlite_ro_uri(path: Path) -> str:
+def _sqlite_ro_uri(path: Path, *, snapshot: bool = False) -> str:
     """Read-only SQLite ``file:`` URI for an absolute path.
 
     Uses ``Path.as_uri()`` so the result is a valid *absolute* URI on every
@@ -84,7 +91,15 @@ def _sqlite_ro_uri(path: Path) -> str:
     delimiters and silently address the wrong (or an empty) database.
     """
 
-    return f"{path.as_uri()}?mode=ro"
+    uri = f"{path.as_uri()}?mode=ro"
+    # A completed single-file snapshot can retain WAL mode in its header.
+    # Even mode=ro would try to create a -wal and -shm beside it. Never use
+    # immutable on the live backup source or ignore an existing journal.
+    if snapshot and not any(
+        path.with_name(path.name + suffix).exists() for suffix in ("-wal", "-journal")
+    ):
+        return uri + "&immutable=1"
+    return uri
 
 
 def create_sqlite_backup(
@@ -118,11 +133,24 @@ def create_sqlite_backup(
 
     destination_dir = Path(backup_dir).expanduser().resolve()
     destination_dir.mkdir(parents=True, exist_ok=True)
-    backup_path = destination_dir / _backup_filename(source_path)
-
-    _copy_sqlite_database(source_path, backup_path)
-    _assert_sqlite_integrity(backup_path)
-    pruned_paths = _prune_snapshots(destination_dir, source_path.stem, keep=keep)
+    # The default backup directory is shared by all checkouts on this machine.
+    source_key = hashlib.sha256(os.fsencode(os.path.normcase(source_path))).hexdigest()[:20]
+    prefix = f"{source_path.stem}.backup-{source_key}-"
+    timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+    backup_path = destination_dir / f"{prefix}{timestamp}.sqlite3"
+    temp_path = destination_dir / f".backup-{uuid4().hex}.tmp"
+    try:
+        _copy_sqlite_database(source_path, temp_path)
+        _assert_sqlite_integrity(temp_path)
+        temp_path.replace(backup_path)
+    except _EmptyDatabase as exc:
+        if not skip_missing:
+            raise BackupError(f"SQLite database has no tables: {source_path}") from exc
+        return BackupResult(source_path, None, skipped_reason="database has no tables yet")
+    finally:
+        _remove_sqlite_sidecars(temp_path)
+        temp_path.unlink(missing_ok=True)
+    pruned_paths = _prune_snapshots(backup_path, prefix, keep=keep)
     return BackupResult(
         source_path=source_path,
         backup_path=backup_path,
@@ -158,36 +186,35 @@ def restore_sqlite_backup(
             "Stop the server and retry."
         )
     try:
-        # Secondary guard: catches an active transaction held by any tool. This
-        # is NOT sufficient on its own — an idle WAL pool connection does not
-        # hold a transaction lock — which is why the advisory lock above is the
-        # primary in-use check.
-        if target_path.exists():
-            _assert_database_not_locked(target_path)
-
         temp_path = target_path.with_name(f".{target_path.name}.restore-{uuid4().hex}.tmp")
         try:
-            _copy_sqlite_database(source_path, temp_path)
+            _copy_sqlite_database(source_path, temp_path, snapshot=True)
             _assert_sqlite_integrity(temp_path)
-            _remove_sqlite_sidecars(target_path)
+            if target_path.exists():
+                if not force:
+                    raise BackupError(f"Refusing to overwrite {target_path}.")
+                _prepare_restore_target(target_path)
+            # Only SQLite can safely retire the target's recovery files. A
+            # failed rename must leave every committed change readable.
+            for suffix in ("-wal", "-shm", "-journal"):
+                sidecar = target_path.with_name(target_path.name + suffix)
+                if sidecar.exists():
+                    raise BackupError(f"Refusing to restore while {sidecar} still exists.")
             temp_path.replace(target_path)
-            _remove_sqlite_sidecars(target_path)
         finally:
-            if temp_path.exists():
-                temp_path.unlink()
+            _remove_sqlite_sidecars(temp_path)
+            temp_path.unlink(missing_ok=True)
     finally:
         lock.release()
     return RestoreResult(backup_path=source_path, restored_path=target_path)
 
 
-def _backup_filename(source_path: Path) -> str:
-    timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
-    return f"{source_path.stem}.backup-{timestamp}.sqlite3"
-
-
-def _copy_sqlite_database(source_path: Path, destination_path: Path) -> None:
+def _copy_sqlite_database(
+    source_path: Path, destination_path: Path, *, snapshot: bool = False
+) -> None:
+    source_uri = _sqlite_ro_uri(source_path, snapshot=snapshot)
     with (
-        closing(sqlite3.connect(_sqlite_ro_uri(source_path), uri=True)) as source,
+        closing(sqlite3.connect(source_uri, uri=True)) as source,
         closing(sqlite3.connect(destination_path)) as destination,
         source,
         destination,
@@ -199,31 +226,49 @@ def _assert_sqlite_integrity(path: Path) -> None:
     # Open read-only: the source/backup snapshots checked here must never be
     # mutated (touched mtime, spawned -wal/-shm sidecars, or write-locked on
     # read-only media) just to verify them.
-    with closing(sqlite3.connect(_sqlite_ro_uri(path), uri=True)) as connection:
-        result = connection.execute("PRAGMA integrity_check").fetchone()
+    try:
+        with closing(sqlite3.connect(_sqlite_ro_uri(path, snapshot=True), uri=True)) as connection:
+            result = connection.execute("PRAGMA integrity_check").fetchone()
+            if not connection.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' LIMIT 1"
+            ).fetchone():
+                raise _EmptyDatabase(f"SQLite snapshot has no tables: {path}")
+    except sqlite3.DatabaseError as exc:
+        raise BackupError(f"Could not verify SQLite snapshot {path}: {exc}") from exc
     if result is None or result[0] != "ok":
         raise BackupError(f"SQLite integrity check failed for {path}.")
 
 
-def _prune_snapshots(backup_dir: Path, source_stem: str, *, keep: int) -> list[Path]:
+def _prune_snapshots(current: Path, prefix: str, *, keep: int) -> list[Path]:
+    # Legacy stem-only names cannot safely be assigned to a source. Leave them alone.
+    pattern = re.compile(re.escape(prefix) + r"[0-9]{8}T[0-9]{12}Z\.sqlite3")
     snapshots = sorted(
-        backup_dir.glob(f"{source_stem}.backup-*.sqlite3"),
-        key=lambda path: (path.stat().st_mtime, path.name),
+        (
+            path
+            for path in current.parent.iterdir()
+            if path != current and pattern.fullmatch(path.name) and path.is_file()
+        ),
         reverse=True,
     )
     pruned: list[Path] = []
-    for snapshot in snapshots[keep:]:
-        snapshot.unlink()
+    for snapshot in snapshots[keep - 1 :]:
+        snapshot.unlink(missing_ok=True)
         pruned.append(snapshot)
     return pruned
 
 
-def _assert_database_not_locked(path: Path) -> None:
+def _prepare_restore_target(path: Path) -> None:
     try:
         with closing(sqlite3.connect(path, timeout=0.1, isolation_level=None)) as connection:
-            connection.execute("PRAGMA busy_timeout=100")
+            # BEGIN EXCLUSIVE by itself allows concurrent WAL readers. Request
+            # exclusive access before the first read, then let SQLite fold any
+            # outstanding commits into the original database before closing.
+            connection.execute("PRAGMA locking_mode=EXCLUSIVE")
             connection.execute("BEGIN EXCLUSIVE")
             connection.execute("ROLLBACK")
+            busy, _, _ = connection.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+            if busy:
+                raise BackupError(f"Refusing to restore because {path} is still in use.")
     except sqlite3.OperationalError as exc:
         raise BackupError(
             f"Refusing to restore because the target database appears to be in use: {path}"

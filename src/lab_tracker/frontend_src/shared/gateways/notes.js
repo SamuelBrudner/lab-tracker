@@ -3,6 +3,7 @@
 // Typed gateway for the note domain.
 import { apiFetch, buildApiPath } from "../api.js";
 import {
+  ContractError,
   boolean,
   nullish,
   object,
@@ -60,4 +61,27 @@ async function getNote(noteId, options = {}) {
   return parseResource(envelope, noteShape);
 }
 
-export { getNote, listNotes, noteShape, rawAssetShape };
+// Both a new save and an idempotent replay return the saved note's ID.
+const savedNoteShape = object({
+  note_id(value) {
+    if (typeof value !== "string" || !value.trim()) {
+      throw new ContractError("The server did not confirm the note. Try saving again.", {
+        path: "data.note_id",
+        expected: "a non-empty note ID",
+      });
+    }
+    return value;
+  },
+});
+
+/** @param {unknown} envelope */
+function parseSavedNote(envelope) {
+  return parseResource(envelope, savedNoteShape);
+}
+
+/** @param {string} path @param {unknown} body */
+async function saveNote(path, body, options = {}) {
+  return parseSavedNote(await apiFetch(path, { ...options, body, method: "POST" }));
+}
+
+export { getNote, listNotes, noteShape, parseSavedNote, rawAssetShape, saveNote };

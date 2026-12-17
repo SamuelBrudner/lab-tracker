@@ -22,28 +22,28 @@ function AccessHarness({ projectId, user = USER }) {
 }
 
 describe("useProjectAccess", () => {
-  it("ignores a late members response for a previously-selected project", async () => {
+  it("ignores a late access response for a previously-selected project", async () => {
     let resolveA;
     const deferredA = new Promise((resolve) => {
       resolveA = resolve;
     });
     installFetchMock([
-      { match: /\/projects\/proj-a\/members/, response: () => deferredA },
+      { match: /\/projects\/proj-a\/access/, response: () => deferredA },
       {
-        match: /\/projects\/proj-b\/members/,
-        response: apiResponse([{ user_id: "user-1", role: "viewer" }]),
+        match: /\/projects\/proj-b\/access/,
+        response: apiResponse({ project_id: "proj-b", role: "viewer" }),
       },
     ]);
 
     const { rerender } = render(<AccessHarness projectId="proj-a" />);
-    // Select B while A's members response is still in flight.
+    // Select B while A's access response is still in flight.
     rerender(<AccessHarness projectId="proj-b" />);
 
     await waitFor(() => expect(screen.getByTestId("role")).toHaveTextContent("viewer"));
     expect(screen.getByTestId("canContribute")).toHaveTextContent("false");
 
     // A's late response (which would grant owner) must NOT change B's access.
-    resolveA(apiResponse([{ user_id: "user-1", role: "owner" }]));
+    resolveA(apiResponse({ project_id: "proj-a", role: "owner" }));
     await Promise.resolve();
     await Promise.resolve();
 
@@ -56,20 +56,20 @@ describe("useProjectAccess", () => {
     const deferred = new Promise((r) => {
       resolve = r;
     });
-    installFetchMock([{ match: /\/projects\/proj-a\/members/, response: () => deferred }]);
+    installFetchMock([{ match: /\/projects\/proj-a\/access/, response: () => deferred }]);
 
     render(<AccessHarness projectId="proj-a" />);
 
     await waitFor(() => expect(screen.getByTestId("status")).toHaveTextContent("loading"));
     expect(screen.getByTestId("canContribute")).toHaveTextContent("false");
 
-    resolve(apiResponse([{ user_id: "user-1", role: "contributor" }]));
+    resolve(apiResponse({ project_id: "proj-a", role: "contributor" }));
     await waitFor(() => expect(screen.getByTestId("canContribute")).toHaveTextContent("true"));
     expect(screen.getByTestId("canManage")).toHaveTextContent("false");
   });
 
   it("grants a global admin owner-equivalent access without waiting on the fetch", () => {
-    installFetchMock([{ match: /\/projects\/proj-a\/members/, response: apiResponse([]) }]);
+    installFetchMock([{ match: /\/projects\/proj-a\/access/, response: apiResponse([]) }]);
     render(<AccessHarness projectId="proj-a" user={{ user_id: "admin-1", role: "admin" }} />);
     expect(screen.getByTestId("canContribute")).toHaveTextContent("true");
     expect(screen.getByTestId("canManage")).toHaveTextContent("true");
@@ -78,7 +78,7 @@ describe("useProjectAccess", () => {
   it("reports a failed membership lookup instead of silently denying", async () => {
     installFetchMock([
       {
-        match: /\/projects\/proj-a\/members/,
+        match: /\/projects\/proj-a\/access/,
         response: errorResponse("Members service unavailable.", 503),
       },
     ]);

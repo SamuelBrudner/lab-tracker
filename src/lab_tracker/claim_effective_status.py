@@ -42,7 +42,7 @@ CONTESTING_RELATIONS: Final = frozenset({ClaimRelation.REFUTES, ClaimRelation.CO
 SUPERSEDING_RELATION: Final = ClaimRelation.SUPERSEDES
 STATUS_AFFECTING_RELATIONS: Final = CONTESTING_RELATIONS | {SUPERSEDING_RELATION}
 OPEN_PREDICTION_STATUSES: Final = frozenset({ClaimStatus.PROPOSED, ClaimStatus.TESTING})
-# The loader issues exactly this many project-scoped queries per distinct project.
+# Base reads per project. Projects with evidence also need one batch of statement dates.
 INTERPRETATION_QUERIES_PER_PROJECT: Final = 5
 
 
@@ -120,10 +120,12 @@ def evidence_times_for(
     return sorted(times)
 
 
-def is_pre_registered(claim: Claim, evidence_times: Sequence[datetime]) -> bool:
-    """True only when the claim was written before its earliest evidence existed."""
+def is_pre_registered(
+    claim: Claim, evidence_times: Sequence[datetime], *, statement_at: datetime | None = None
+) -> bool:
+    """Compare the current prediction with its earliest evidence, ignoring other edits."""
 
-    return bool(evidence_times) and claim.created_at < min(evidence_times)
+    return bool(evidence_times) and (statement_at or claim.created_at) < min(evidence_times)
 
 
 def _edge_order(edge: ClaimEdge) -> tuple[datetime, str]:
@@ -187,6 +189,7 @@ def interpret_claims(
     exploration_nodes: Sequence[ExplorationNode],
     datasets: Sequence[Dataset],
     analyses: Sequence[Analysis],
+    statement_times: Mapping[UUID, datetime] | None = None,
 ) -> dict[UUID, ClaimInterpretation]:
     """Derive an interpretation for each claim; output order and ties are deterministic.
 
@@ -228,13 +231,22 @@ def interpret_claims(
             superseded_by_claim_id=superseded_by,
             contested_by_claim_ids=contested_by,
             invalidated_by_node_id=invalidated_by,
-            pre_registered=is_pre_registered(claim, evidence_times),
+            pre_registered=is_pre_registered(
+                claim, evidence_times, statement_at=(statement_times or {}).get(claim.claim_id)
+            ),
         )
     return interpretations
 
 
+class ClaimStatementHistory(Protocol):
+    def claim_statement_times(self, project_id: UUID) -> dict[UUID, datetime]: ...
+
+
 class ClaimInterpretationRepository(Protocol):
-    """The five project-scoped reads the loader needs (signatures match the repository)."""
+    """The project-scoped reads the loader needs."""
+
+    @property
+    def entity_versions(self) -> ClaimStatementHistory: ...
 
     def query_claims(
         self,
@@ -315,8 +327,7 @@ def load_claim_interpretations(
 ) -> dict[UUID, ClaimInterpretation]:
     """Batch-load the interpretation inputs per project and interpret the claims.
 
-    Exactly ``INTERPRETATION_QUERIES_PER_PROJECT`` repository reads per distinct
-    project, however many claims it holds.
+    The number of reads is independent of how many claims a project holds.
     """
 
     claims_by_project: dict[UUID, list[Claim]] = {}
@@ -355,6 +366,11 @@ def load_claim_interpretations(
                 exploration_nodes=pivots,
                 datasets=datasets,
                 analyses=analyses,
+                statement_times=(
+                    repository.entity_versions.claim_statement_times(project_id)
+                    if datasets or analyses
+                    else None
+                ),
             )
         )
     return interpretations

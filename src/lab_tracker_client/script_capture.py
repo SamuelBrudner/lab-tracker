@@ -25,6 +25,7 @@ project comes from ``LAB_TRACKER_PROJECT_ID`` or the checkout binding
 
 from __future__ import annotations
 
+import ast
 import io
 import sys
 import sysconfig
@@ -299,17 +300,32 @@ def scripts_pth_source(bootstrap: str | Path | None = None) -> str:
     )
 
 
+def _managed_scripts_pth(content: str) -> bool:
+    """Recognize our full startup file, allowing an earlier bootstrap path."""
+    if content == scripts_pth_source():
+        return True
+    # Read the two quoted literals without executing anything from the file.
+    _, marker, argument = content.partition("import os, sys; exec(")
+    if marker and argument.endswith(")\n"):
+        with suppress(ValueError, SyntaxError):
+            code = ast.literal_eval(argument[:-2])
+            if isinstance(code, str) and code.startswith("try:\n p = "):
+                path = ast.literal_eval(code.splitlines()[1].removeprefix(" p = "))
+                return isinstance(path, str) and content == scripts_pth_source(path)
+    return False
+
+
 def scripts_pth_status(site_dir: str | Path | None = None) -> dict[str, Any]:
     """Read-only state of the scripts .pth for ``lt setup status``."""
 
     path = scripts_pth_path(site_dir)
     installed = False
     up_to_date: bool | None = None
-    if path.exists():
+    if not path.is_symlink() and path.is_file():
         content = ""
         with suppress(OSError, UnicodeDecodeError):
             content = path.read_text(encoding="ascii", errors="replace")
-        installed = SCRIPTS_PTH_MARKER in content
+        installed = _managed_scripts_pth(content)
         up_to_date = content == scripts_pth_source() if installed else None
     return {
         "pth_file": str(path),
@@ -317,7 +333,7 @@ def scripts_pth_status(site_dir: str | Path | None = None) -> dict[str, Any]:
         "python": sys.executable,
         "installed": installed,
         "up_to_date": up_to_date,
-        "conflict": path.exists() and not installed,
+        "conflict": path.is_symlink() or (path.exists() and not installed),
         "kill_switch_set": not _autotrack.autotrack_env_enabled(),
     }
 
@@ -344,6 +360,11 @@ def install_scripts_pth(
         "python": sys.executable,
         "dry_run": dry_run,
     }
+    if status["conflict"]:
+        raise LTValidationError(
+            f"Refusing to change {path}. It is linked or contains settings "
+            "not written by Lab Tracker. Move it aside and run this again."
+        )
     if uninstall:
         if not status["installed"]:
             payload["action"] = "absent"
@@ -352,11 +373,6 @@ def install_scripts_pth(
         if not dry_run:
             path.unlink()
         return payload
-    if status["conflict"]:
-        raise LTValidationError(
-            f"{path} exists and was not written by Lab Tracker; it is left alone. "
-            "Move it aside and run this again."
-        )
     if status["installed"] and status["up_to_date"]:
         payload["action"] = "current"
         return payload

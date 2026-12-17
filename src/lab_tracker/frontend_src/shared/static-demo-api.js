@@ -317,7 +317,7 @@ const GRAPH_DRAFT = {
   ],
   context_packet: {
     // What the server records after the drafter picks a capture-setup tip.
-    // tests/test_docs_drift.py checks the fixture equals the server's result.
+    // tests/architecture/test_docs_drift.py checks the fixture equals the server's result.
     capture_setup: DEMO_CAPTURE_SETUP,
   },
   created_at: "2026-06-05T21:00:00Z",
@@ -534,6 +534,13 @@ function filterCollection(name, searchParams) {
     }
   }
   if (name === "notes") {
+    const captureSource = searchParams.get("capture_source");
+    if (captureSource) {
+      items = items.filter((item) => item.metadata?.capture_source === captureSource);
+    }
+    if (searchParams.get("recent_first") === "true") {
+      items = [...items].sort((a, b) => b.created_at.localeCompare(a.created_at));
+    }
     const targetType = searchParams.get("target_entity_type") || "";
     const targetId = searchParams.get("target_entity_id") || "";
     if (targetType && targetId) {
@@ -831,6 +838,9 @@ function demoPayload(url) {
   }
   if (pathname === `/projects/${PROJECT_ID}/members`) {
     return listResponse(PROJECT_MEMBERS, searchParams);
+  }
+  if (pathname === `/projects/${PROJECT_ID}/access`) {
+    return dataResponse({ project_id: PROJECT_ID, role: PROJECT_MEMBERS[0].role });
   }
   if (pathname === `/projects/${PROJECT_ID}/member-onboarding`) {
     return dataResponse(MEMBER_ONBOARDING);

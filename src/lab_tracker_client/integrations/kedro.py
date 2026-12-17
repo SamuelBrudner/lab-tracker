@@ -27,6 +27,7 @@ from __future__ import annotations
 from collections.abc import Callable, Iterable, Mapping
 from typing import Any, TypeVar
 
+from lab_tracker_client.gitinfo import sanitize_remote_url
 from lab_tracker_client.pipeline_capture import PipelineRun, capture_pipeline_run, utc_now
 
 _F = TypeVar("_F", bound=Callable[..., Any])
@@ -270,6 +271,7 @@ def _declared(
             skipped += 1
             continue
         if "://" in location and not location.lower().startswith("file://"):
+            location = sanitize_remote_url(location)
             declared.append(
                 {
                     "uri": location,

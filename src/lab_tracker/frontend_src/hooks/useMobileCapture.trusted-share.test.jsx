@@ -12,7 +12,7 @@ import {
   grantShareTrust,
   readShareTrust,
 } from "../features/bench-capture/trusted-share.js";
-import { apiResponse, paged } from "../test/fixtures.js";
+import { apiResponse, paged, pendingNotesPath } from "../test/fixtures.js";
 import { errorResponse, installFetchMock } from "../test/utils.js";
 
 const shareMocks = vi.hoisted(() => ({
@@ -46,13 +46,13 @@ const SESSION = {
 const SESSIONS = [SESSION];
 const originalServiceWorker = navigator.serviceWorker;
 
-function installRoutes({ createdNotes, failNotes = false, gate = null }) {
-  return installFetchMock([
+function installRoutes({ createdNotes, firstNoteError = null, gate = null }) {
+  installFetchMock([
     {
       match: buildApiPath("/graph-drafts", { project_id: PROJECT_ID, limit: 10 }),
       response: paged([]),
     },
-    { match: buildApiPath("/notes", { project_id: PROJECT_ID, limit: 10 }), response: paged([]) },
+    { match: pendingNotesPath(PROJECT_ID), response: paged([]) },
     {
       match: buildApiPath("/analyses", { project_id: PROJECT_ID, limit: 50 }),
       response: paged([]),
@@ -62,8 +62,10 @@ function installRoutes({ createdNotes, failNotes = false, gate = null }) {
       method: "POST",
       match: "/notes",
       response: (request) => {
-        if (failNotes) {
-          return errorResponse("Server is busy.", 500);
+        if (firstNoteError) {
+          const failure = errorResponse(firstNoteError, 500);
+          firstNoteError = null;
+          return failure;
         }
         createdNotes.push(JSON.parse(request.init.body));
         const response = apiResponse({ note_id: `note-${createdNotes.length}` }, 201);
@@ -125,7 +127,6 @@ function renderCaptureHook(overrides = {}) {
     setBusy: vi.fn(),
     setFlash: vi.fn(),
     refreshProjectCounts: vi.fn(async () => undefined),
-    refreshRecentNotes: vi.fn(async () => undefined),
     now: () => T0 + 10 * 60 * 1000,
     ...overrides,
   };
@@ -141,7 +142,6 @@ async function settle() {
 describe("useMobileCapture trusted share window", () => {
   let createdNotes;
   let queue;
-  let consoleError;
 
   beforeEach(() => {
     createdNotes = [];
@@ -153,7 +153,6 @@ describe("useMobileCapture trusted share window", () => {
     shareMocks.storage = createMemoryShareStorage([
       { text: "Gel image notes", title: "Shared", receivedAt: T0 },
     ]);
-    consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
   });
 
   afterEach(() => {
@@ -162,7 +161,6 @@ describe("useMobileCapture trusted share window", () => {
       value: originalServiceWorker,
     });
     delete navigator.locks;
-    consoleError.mockRestore();
     shareMocks.getUploadQueue.mockReset();
     shareMocks.storage = null;
   });
@@ -339,22 +337,39 @@ describe("useMobileCapture trusted share window", () => {
     expect(readShareTrust({ ownerId: "owner-1", projectId: PROJECT_ID, now: T0 })).toBeNull();
   });
 
-  it("leaves a share whose automatic import failed for review instead of retrying in a loop", async () => {
-    const fetchMock = installRoutes({ createdNotes, failNotes: true });
+  it("keeps a failed automatic import for review until the user retries it", async () => {
+    const message = "Server is busy.";
+    installRoutes({ createdNotes, firstNoteError: message });
     trustSession();
 
-    const { props, result } = renderCaptureHook();
+    // Quiet only the simulated outage. Other errors and React warnings stay visible.
+    const { error: reportError } = console;
+    vi.spyOn(console, "error").mockImplementationOnce((...args) => {
+      const [label, error] = args;
+      if (
+        label === "Shared capture import failed:" &&
+        error?.status === 500 &&
+        error.message === message
+      ) {
+        return;
+      }
+      reportError(...args);
+    });
 
-    await waitFor(() =>
-      expect(props.setFlash).toHaveBeenCalledWith(
-        "",
-        expect.stringContaining("Shared captures could not be imported")
-      )
+    const { props, result } = await act(async () => renderCaptureHook());
+    expect(props.setFlash).toHaveBeenCalledWith(
+      "",
+      expect.stringMatching(/Server is busy.*stay in the share inbox for review/)
     );
-    await settle();
-    const posts = fetchMock.mock.calls.filter(([, init]) => init?.method === "POST");
-    expect(posts).toHaveLength(1);
-    expect(result.current.incomingShares).toHaveLength(1);
+    expect(result.current.incomingShares).toMatchObject([{ text: "Gel image notes" }]);
+    expect(createdNotes).toEqual([]);
+
+    await act(async () => result.current.importIncomingShares());
+    expect(createdNotes).toMatchObject([
+      { project_id: PROJECT_ID, raw_content: "Shared\n\nGel image notes" },
+    ]);
+    expect(result.current.incomingShares).toEqual([]);
+    expect(await shareMocks.storage.list()).toEqual([]);
   });
 
   it("gives one share the same capture id when two open pages import it at once", async () => {
@@ -367,11 +382,16 @@ describe("useMobileCapture trusted share window", () => {
     installRoutes({ createdNotes, gate });
     trustSession();
 
-    renderCaptureHook();
-    renderCaptureHook();
+    const first = renderCaptureHook();
+    const second = renderCaptureHook();
 
     await waitFor(() => expect(createdNotes).toHaveLength(2));
-    release();
+    await act(async () => release());
+    await waitFor(() => {
+      expect(first.result.current.incomingShares).toEqual([]);
+      expect(second.result.current.incomingShares).toEqual([]);
+    });
+    expect(await shareMocks.storage.list()).toEqual([]);
     const ids = createdNotes.map((body) => body.client_capture_id);
     expect(ids[0]).toEqual(expect.stringMatching(/^share-inbox-/));
     expect(new Set(ids).size).toBe(1);

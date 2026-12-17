@@ -38,6 +38,10 @@ from lab_tracker.models import (
 from lab_tracker.services.base import BaseService, ServiceContext
 from lab_tracker.services.graph_draft_context import EntityResult
 from lab_tracker.services.graph_draft_context import entity_id as graph_entity_id
+from lab_tracker.services.graph_draft_validation import (
+    ensure_compatible_note_targets,
+    ensure_unique_operation_refs,
+)
 
 # Review-audit keys that survive a commit. Validation messages and any other
 # transient review state are cleared when an operation is APPLIED, but the
@@ -225,6 +229,12 @@ class TransactionalDraftCommitCoordinator(BaseService):
             # The pre-claim admission read a row that may have changed since;
             # a delegated commit is decided again on what is actually claimed.
             self.authorization.admit_graph_commit(actor, change_set=change_set)
+            if not accepted:
+                raise ValidationError("At least one accepted operation is required to commit.")
+            ensure_unique_operation_refs(change_set.operations)
+            _ensure_accepted_operation_refs_available(accepted)
+            if not is_member_onboarding:
+                ensure_compatible_note_targets(accepted)
             if is_member_onboarding:
                 if change_set.status != GraphChangeSetStatus.COMMITTING:
                     raise ValidationError(
@@ -312,7 +322,7 @@ class TransactionalDraftCommitCoordinator(BaseService):
         """Every project whose reference lock applying ``operations`` takes.
 
         Empty unless an operation takes the project reference lock
-        (claim/analysis/goal writes); then the draft's own project plus every
+        (including writes to note targets), then the draft's own project plus every
         project a goal operation reaches. A goal write locks its goal's whole
         scope and each link target's project, which may lie outside the
         draft project, so pre-locking only the draft project would let the
@@ -448,7 +458,13 @@ def _is_note_question_link(operation: GraphChangeOperation) -> bool:
 
 
 _PROJECT_REFERENCE_LOCKING_ENTITY_TYPES = frozenset(
-    {EntityType.CLAIM, EntityType.ANALYSIS, EntityType.GOAL, EntityType.EXPLORATION_NODE}
+    {
+        EntityType.CLAIM,
+        EntityType.ANALYSIS,
+        EntityType.GOAL,
+        EntityType.NOTE,
+        EntityType.EXPLORATION_NODE,
+    }
 )
 
 
@@ -458,7 +474,8 @@ def _takes_project_reference_lock(operations: list[GraphChangeOperation]) -> boo
     Claim create/update and analysis create re-validate their evidence
     references under ``lock_project_references``, and goal create/update
     re-verify their link targets under it; analysis updates are included
-    conservatively. Exploration node create/update resolve their target,
+    conservatively. Note writes hold it while replacing their targets.
+    Exploration node create/update resolve their target,
     evidence, edge, and invalidation references under the same lock.
     """
 

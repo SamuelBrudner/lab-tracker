@@ -11,6 +11,8 @@
  * ambiguous failure is idempotent server-side.
  */
 
+import { parseSavedNote } from "./gateways/notes.js";
+
 const DB_NAME = "lab-tracker-upload-queue";
 const DB_VERSION = 1;
 const STORE = "pending";
@@ -136,6 +138,19 @@ function createMemoryStorage() {
       return next;
     },
   };
+}
+
+// A login page or a proxy error can arrive with HTTP 200. Retry under the
+// same capture ID until the note API confirms a save (including a replay).
+async function confirmedUpload(endpoint, response) {
+  if (![TEXT_NOTE_PATH, UPLOAD_FILE_PATH, QUICK_CAPTURE_PATH].includes(endpoint)) {
+    return true;
+  }
+  if (!response.headers.get("content-type")?.includes("application/json")) {
+    return false;
+  }
+  parseSavedNote(await response.json());
+  return true;
 }
 
 function isPermanentClientRejection(status) {
@@ -358,6 +373,10 @@ function createUploadQueue({
           headers,
           body: payload,
         });
+        if (response?.ok && !(await confirmedUpload(endpoint, response))) {
+          results.stillQueued.push(queuedItem);
+          continue;
+        }
       } catch {
         results.stillQueued.push(queuedItem);
         continue;

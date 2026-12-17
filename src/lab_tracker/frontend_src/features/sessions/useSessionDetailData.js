@@ -7,11 +7,12 @@ const { useEffect, useMemo, useState } = React;
 
 function useSessionDetailData({ token, sessionId, projects }) {
   const { data: session, error: loadError, loading, setData: setSession } = useApiResource(
-    token && sessionId ? `/sessions/${sessionId}` : "",
+    sessionId ? `/sessions/${sessionId}` : "",
     token,
     "Failed to load session."
   );
   const [outputsState, setOutputsState] = useState({ loading: false, error: "", items: [] });
+  const [noteRevision, refreshNotes] = React.useReducer((value) => value + 1, 0);
   const [noteState, setNoteState] = useState({ loading: false, error: "", items: [] });
   const [activeQuestionState, setActiveQuestionState] = useState({
     loading: false,
@@ -19,7 +20,7 @@ function useSessionDetailData({ token, sessionId, projects }) {
     items: [],
   });
   const { data: primaryQuestionData } = useApiResource(
-    token && session?.primary_question_id ? `/questions/${session.primary_question_id}` : "",
+    session?.primary_question_id ? `/questions/${session.primary_question_id}` : "",
     token,
     "Failed to load primary question."
   );
@@ -44,7 +45,7 @@ function useSessionDetailData({ token, sessionId, projects }) {
 
   useEffect(() => {
     let canceled = false;
-    if (!token || !sessionId) {
+    if (!sessionId) {
       setOutputsState({ loading: false, error: "", items: [] });
       return () => {
         canceled = true;
@@ -82,7 +83,7 @@ function useSessionDetailData({ token, sessionId, projects }) {
 
   useEffect(() => {
     let canceled = false;
-    if (!token || !session) {
+    if (!session) {
       setActiveQuestionState({ loading: false, error: "", items: [] });
       return () => {
         canceled = true;
@@ -124,7 +125,7 @@ function useSessionDetailData({ token, sessionId, projects }) {
 
   useEffect(() => {
     let canceled = false;
-    if (!token || !session) {
+    if (!session) {
       setNoteState({ loading: false, error: "", items: [] });
       return () => {
         canceled = true;
@@ -165,10 +166,11 @@ function useSessionDetailData({ token, sessionId, projects }) {
     return () => {
       canceled = true;
     };
-  }, [session, token]);
+  }, [noteRevision, session, token]);
 
   return {
     activeQuestionState,
+    refreshNotes,
     loadError,
     loading,
     noteState,
