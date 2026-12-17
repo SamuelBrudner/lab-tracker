@@ -52,7 +52,7 @@ def test_native_launcher_serves_from_checkout_and_reports_exit_status(tmp_path, 
             'import os, sys\nprint("started locally")\nsys.exit(int(os.environ["SERVE_STATUS"]))',
             encoding="utf-8",
         )
-        env["PATH"] = os.pathsep.join([str(tools), os.path.join(env["SystemRoot"], "System32")])
+        env["PATH"] = os.pathsep.join([str(tools), os.path.join(env["SYSTEMROOT"], "System32")])
         command = ["cmd.exe", "/d", "/c", str(launchers / "Start Lab Tracker.bat")]
     else:
         (tmp_path / "dirname").symlink_to(shutil.which("dirname"))
