@@ -226,6 +226,20 @@ def test_concurrent_writes_publish_complete_events(tmp_path: Path, destinations:
         assert json.loads(path.read_bytes()) in records[index::destinations]
 
 
+def test_blocked_event_write_leaves_no_partial_capture_and_can_be_retried(tmp_path):
+    event = tmp_path / "event.json"
+    event.mkdir()
+    record = {"id": "a", "status": "pending"}
+
+    with pytest.raises(OSError):
+        _outbox.write_json_atomic(event, record)
+    assert list(tmp_path.iterdir()) == [event]
+    event.rmdir()
+
+    _outbox.write_json_atomic(event, record)
+    assert _read_event(event) == record
+
+
 # --- skipped-commit log -------------------------------------------------------
 
 

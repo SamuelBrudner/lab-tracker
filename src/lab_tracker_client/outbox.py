@@ -42,6 +42,7 @@ import hashlib
 import json
 import os
 import sys
+import time
 import uuid
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager, nullcontext, suppress
@@ -106,8 +107,23 @@ def write_json_atomic(path: Path, payload: Mapping[str, Any]) -> None:
     """
 
     tmp_path = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
-    tmp_path.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-    tmp_path.replace(path)
+    try:
+        tmp_path.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        # On Windows a competing replacement can briefly hold the destination
+        # open. Keep the completed file intact and retry only the rename.
+        for delay in (0.01, 0.02, 0.04, 0.08, 0.16):
+            try:
+                tmp_path.replace(path)
+                return
+            except PermissionError as exc:
+                if getattr(exc, "winerror", None) not in (5, 32, 33):
+                    raise
+                time.sleep(delay)
+        tmp_path.replace(path)
+    except OSError:
+        with suppress(OSError):
+            tmp_path.unlink(missing_ok=True)
+        raise
 
 
 def list_event_files(outbox: str | Path) -> list[Path]:
