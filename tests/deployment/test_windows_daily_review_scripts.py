@@ -26,6 +26,13 @@ def _text(path: Path) -> str:
     return path.read_text(encoding="utf-8")
 
 
+def _powershell_env() -> dict[str, str]:
+    # Let Windows PowerShell find its own built-in modules. The CI runner's
+    # PowerShell 7 module path can otherwise break Set-Acl in powershell.exe.
+    excluded = {*SECRET_KEYS, "PSMODULEPATH"}
+    return {k: v for k, v in os.environ.items() if k.upper() not in excluded}
+
+
 @pytest.fixture
 def install_task(tmp_path):
     """Run the actual Windows installer without registering or removing a task."""
@@ -70,7 +77,7 @@ if (Test-Path -LiteralPath $path) {
     def install(
         url="https://lab.example.org", *, success=True, deny_permissions=False, **credentials
     ):
-        env = {k: v for k, v in os.environ.items() if k not in SECRET_KEYS}
+        env = _powershell_env()
         env.update(
             LOCALAPPDATA=str(sandbox),
             TEST_INSTALLER=str(INSTALLER),
@@ -239,7 +246,7 @@ def test_trigger_reports_failure_then_success_to_the_scheduler(tmp_path, credent
                         str(log),
                         *(["-SecretsFile", str(secrets)] if credential == "key" else []),
                     ],
-                    env={k: v for k, v in os.environ.items() if k not in SECRET_KEYS}
+                    env=_powershell_env()
                     | {"LAB_TRACKER_SECRETS_FILE": str(secrets) if credential == "login" else ""},
                     text=True,
                     capture_output=True,
