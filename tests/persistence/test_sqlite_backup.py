@@ -420,7 +420,10 @@ def test_restore_reopens_the_same_file_as_the_app(tmp_path, monkeypatch, locatio
         engine.dispose()
 
 
-@pytest.mark.parametrize("name", ["file::memory:?uri=true", "file:shared?mode=memory&uri=true"])
+@pytest.mark.parametrize(
+    "name",
+    ["file::memory:?uri=true", "file:%3Amemory:?uri=true", "file:shared?mode=memory&uri=true"],
+)
 def test_memory_uri_has_no_disk_backup_or_lock(tmp_path, monkeypatch, name):
     monkeypatch.chdir(tmp_path)
     url = f"sqlite:///{name}"

@@ -10,7 +10,7 @@ from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 from urllib.request import url2pathname
 from uuid import uuid4
 
@@ -84,9 +84,11 @@ def sqlite_database_path(database_url: str) -> Path | None:
             raise BackupError("Invalid SQLite file URI.") from exc
         if uri.netloc not in ("", "localhost") or "vfs" in url.query:
             raise BackupError("Backup and restore require a local SQLite file.")
-        filename = url2pathname(uri.path)
-        if url.query.get("mode") == "memory" or filename == ":memory:":
+        # SQLite recognizes the decoded memory name before any filesystem
+        # lookup. Windows path conversion treats its colons as drive markers.
+        if url.query.get("mode") == "memory" or unquote(uri.path) == ":memory:":
             return None
+        filename = url2pathname(uri.path)
         if not filename or "\x00" in filename:
             raise BackupError("Cannot determine the local SQLite file from this URL.")
     return Path(filename).resolve()
