@@ -217,11 +217,16 @@ class LocalFileStorageBackend(FileStorageBackend):
     def delete(self, storage_id: UUID) -> None:
         path = self._data_path(storage_id)
         meta_path = self._meta_path(storage_id)
-        if not path.exists():
-            raise NotFoundError("Stored file not found.")
-        path.unlink()
-        if meta_path.exists():
-            meta_path.unlink()
+        try:
+            path.unlink()
+        except FileNotFoundError:
+            # A previous attempt may have deleted the bytes but not the metadata.
+            try:
+                meta_path.unlink()
+            except FileNotFoundError as exc:
+                raise NotFoundError("Stored file not found.") from exc
+        else:
+            meta_path.unlink(missing_ok=True)
 
     def exists(self, storage_id: UUID) -> bool:
         return self._data_path(storage_id).exists()
@@ -232,6 +237,8 @@ class LocalFileStorageBackend(FileStorageBackend):
         *,
         chunk_size: int = 1024 * 1024,
     ) -> Iterable[bytes]:
+        if chunk_size < 1:
+            raise ValueError("chunk_size must be positive.")
         path = self._data_path(storage_id)
         if not path.exists():
             raise NotFoundError("Stored file not found.")

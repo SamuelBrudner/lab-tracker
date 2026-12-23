@@ -1,6 +1,14 @@
 import { expect } from "@playwright/test";
 import { authEnabledBaseURL } from "../playwright.config.mjs";
-import { OWNER, ownerApi, signIn } from "./auth.mjs";
+import { OWNER, ownerApi, responseData, signIn, waitForPost } from "./auth.mjs";
+
+export async function submit(page, path, button) {
+  const saved = waitForPost(page, path);
+  await button.click();
+  const response = await saved;
+  expect(response.ok(), `POST ${path} returned HTTP ${response.status()}`).toBeTruthy();
+  return responseData(response);
+}
 
 // Finish one real write on the disposable server, then lose only its reply.
 export async function loseReply(page, path, action) {

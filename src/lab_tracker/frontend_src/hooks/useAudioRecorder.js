@@ -6,7 +6,11 @@ import {
   pickAudioMimeType,
 } from "../features/graph-drafts/format.js";
 
-const { useCallback, useEffect, useRef, useState } = React;
+const { useCallback, useLayoutEffect, useRef, useState } = React;
+
+function releaseMicrophone(stream) {
+  stream?.getTracks().forEach((track) => track.stop());
+}
 
 /**
  * Browser microphone recording (getUserMedia + MediaRecorder) as one reusable
@@ -20,147 +24,121 @@ const { useCallback, useEffect, useRef, useState } = React;
  * @param {object} options
  * @param {boolean} [options.enabled] While false, an in-progress recording is
  *   stopped (the surface that owns the Stop control has gone away).
+ * @param {string} [options.recordingKey] When this changes, finish the active
+ *   recording in its original editor or cancel a pending permission request.
  * @param {string} [options.filenameBase] Stem for the produced File's name.
  * @param {(file: File, blob: Blob) => void} options.onRecorded Called once per
  *   finished recording that produced audio bytes.
  * @param {(message: string, error?: string) => void} options.setFlash
- * @param {() => void} [options.beforeStart] Runs after the microphone was
- *   granted and before recording begins (e.g. to stop narration).
+ * @param {() => void} [options.beforeStart] Runs before requesting the microphone
+ *   (e.g. to stop narration).
  */
 function useAudioRecorder({
   enabled = true,
+  recordingKey = "",
   filenameBase = "recording",
   onRecorded,
   setFlash,
   beforeStart = null,
 }) {
   const [isRecording, setIsRecording] = useState(false);
-  const mediaRecorderRef = useRef(null);
-  const audioChunksRef = useRef([]);
-  const audioStreamRef = useRef(null);
-  const startingRef = useRef(false);
-  const mountedRef = useRef(true);
-  // The stop handler is registered once per recording; read the latest
-  // callback through a ref so a re-render mid-recording cannot strand it.
-  const onRecordedRef = useRef(onRecorded);
-  useEffect(() => {
-    onRecordedRef.current = onRecorded;
-  });
-
+  const activeRef = useRef(null);
   const recordingSupported = canRecordAudio();
 
-  const stopAudioStream = useCallback(() => {
-    const stream = audioStreamRef.current;
-    if (stream) {
-      stream.getTracks().forEach((track) => track.stop());
-      audioStreamRef.current = null;
+  const stopRecording = useCallback(() => {
+    const recorder = activeRef.current?.recorder;
+    if (!recorder) {
+      // Permission may still be pending. Its stream will be released on arrival.
+      activeRef.current = null;
+    } else if (recorder.state !== "inactive") {
+      recorder.stop();
     }
   }, []);
 
-  useEffect(
-    () => () => {
-      mountedRef.current = false;
-      const recorder = mediaRecorderRef.current;
-      if (recorder && recorder.state !== "inactive") {
-        recorder.stop();
-      }
-      mediaRecorderRef.current = null;
-      stopAudioStream();
-    },
-    [stopAudioStream]
-  );
+  useLayoutEffect(() => () => {
+    const recording = activeRef.current;
+    activeRef.current = null;
+    if (recording?.recorder && recording.recorder.state !== "inactive") {
+      recording.recorder.stop();
+    }
+    releaseMicrophone(recording?.stream);
+  }, []);
+
+  useLayoutEffect(() => {
+    const recording = activeRef.current;
+    if (!recording) return;
+    // Keep edits made during recording, but never give audio to a different
+    // project. The final data and stop events can arrive after navigation.
+    if (!enabled || recording.key !== recordingKey) {
+      stopRecording();
+    } else {
+      recording.onRecorded = onRecorded;
+    }
+  }, [enabled, onRecorded, recordingKey, stopRecording]);
 
   async function startRecording() {
     // getUserMedia stays pending while the permission prompt is open, and
     // isRecording only flips true once it resolves. Guard the in-flight window
     // so a second click can't start a second stream and orphan the first one
     // (which would leak a live microphone).
-    if (startingRef.current || mediaRecorderRef.current) {
+    if (!enabled || activeRef.current) {
       return;
     }
     if (!canRecordAudio()) {
       setFlash("", "This browser does not support microphone recording.");
       return;
     }
-    startingRef.current = true;
+    const recording = { key: recordingKey, onRecorded };
+    activeRef.current = recording;
     if (typeof beforeStart === "function") {
       beforeStart();
     }
     setFlash("", "");
-    let microphoneGranted = false;
     try {
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-      microphoneGranted = true;
-      if (!mountedRef.current) {
-        stream.getTracks().forEach((track) => track.stop());
+      if (activeRef.current !== recording) {
+        releaseMicrophone(stream);
         return;
       }
-      audioStreamRef.current = stream;
+      recording.stream = stream;
       const mimeType = pickAudioMimeType();
       const recorder = new MediaRecorder(stream, mimeType ? { mimeType } : undefined);
-      audioChunksRef.current = [];
+      const chunks = [];
       recorder.addEventListener("dataavailable", (event) => {
         if (event.data && event.data.size > 0) {
-          audioChunksRef.current.push(event.data);
+          chunks.push(event.data);
         }
       });
       recorder.addEventListener("stop", () => {
-        stopAudioStream();
-        if (!mountedRef.current) {
-          audioChunksRef.current = [];
-          return;
-        }
+        if (activeRef.current !== recording) return;
+        activeRef.current = null;
+        releaseMicrophone(stream);
+        setIsRecording(false);
         const type = recorder.mimeType || mimeType || "audio/webm";
-        const blob = new Blob(audioChunksRef.current, { type });
-        audioChunksRef.current = [];
+        const blob = new Blob(chunks, { type });
         if (blob.size > 0) {
           const file = new File([blob], `${filenameBase}.${audioExtensionForMime(type)}`, {
             type,
           });
-          onRecordedRef.current?.(file, blob);
+          recording.onRecorded?.(file, blob);
         }
-        setIsRecording(false);
       });
-      // Publish the recorder only once it has started: a recorder whose
-      // start() threw must not stay in the ref, or every later start is
-      // refused as already recording until remount.
       recorder.start();
-      mediaRecorderRef.current = recorder;
+      recording.recorder = recorder;
       setIsRecording(true);
     } catch (err) {
-      mediaRecorderRef.current = null;
-      stopAudioStream();
-      if (mountedRef.current) {
-        setIsRecording(false);
-        // Only a refused getUserMedia is a permissions problem; a recorder that
-        // failed after access was granted needs its own, truthful message.
-        setFlash(
-          "",
-          microphoneGranted
-            ? `Could not start recording: ${err?.message || "the recorder failed to start."}`
-            : "Could not access the microphone. Check browser permissions."
-        );
-      }
-    } finally {
-      startingRef.current = false;
+      if (activeRef.current !== recording) return;
+      activeRef.current = null;
+      releaseMicrophone(recording.stream);
+      setIsRecording(false);
+      setFlash(
+        "",
+        recording.stream
+          ? `Could not start recording: ${err?.message || "the recorder failed to start."}`
+          : "Could not access the microphone. Check browser permissions."
+      );
     }
   }
-
-  const stopRecording = useCallback(() => {
-    const recorder = mediaRecorderRef.current;
-    if (recorder && recorder.state !== "inactive") {
-      recorder.stop();
-    }
-    mediaRecorderRef.current = null;
-  }, []);
-
-  // If the owning surface stops being usable mid-recording (its Stop control
-  // is gated on `enabled`), auto-stop rather than strand a live microphone.
-  useEffect(() => {
-    if (isRecording && !enabled) {
-      stopRecording();
-    }
-  }, [enabled, isRecording, stopRecording]);
 
   function toggleRecording() {
     if (isRecording) {

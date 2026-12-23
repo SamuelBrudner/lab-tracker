@@ -4,8 +4,8 @@ import { act, fireEvent, render, screen, waitFor } from "@testing-library/react"
 
 import { App } from "../app-shell.jsx";
 import { TOKEN_STORAGE_KEY } from "../shared/constants.js";
-import { analysis, apiResponse, note, paged, project, projectsPath } from "../test/fixtures.js";
-import { errorResponse, installAppFetchMock } from "../test/utils.js";
+import { apiResponse, note, noteCountPath, paged, project, projectsPath, recentNotesPath } from "../test/fixtures.js";
+import { installAppFetchMock } from "../test/utils.js";
 
 async function openCapture(path, field, submit, routes = []) {
   localStorage.setItem(TOKEN_STORAGE_KEY, "capture-user");
@@ -48,43 +48,6 @@ function click(name) {
   fireEvent.click(screen.getByRole("button", { name }));
 }
 
-it("starts with blank editors when a second account signs in to the same project", async () => {
-  const first = { role: "admin", username: "sam", user_id: "user-1" };
-  const second = { role: "admin", username: "jo", user_id: "user-2" };
-  await openCapture("/app", "Raw note text", undefined, [
-    {
-      match: "/auth/me",
-      response: ({ init }) => {
-        const bearer = init.headers.Authorization;
-        if (!bearer) return errorResponse("Signed out", 401);
-        return apiResponse(bearer === "Bearer second" ? second : first);
-      },
-    },
-    {
-      match: "/auth/login",
-      method: "POST",
-      response: apiResponse({
-        access_token: "second",
-        expires_at: new Date(Date.now() + 3_600_000).toISOString(),
-        token_type: "bearer",
-        user: second,
-      }),
-    },
-  ]);
-  const fields = ["Raw note text", "Question text", "Description"];
-  for (const label of fields) type(label, "Private draft");
-  click("Sign out");
-  await screen.findByRole("heading", { name: "Sign In" });
-  type("Username", second.username);
-  type("Password", "test-password");
-  click("Sign in");
-  await screen.findByText(second.username);
-  await waitFor(() => expect(screen.getByLabelText("Raw note text")).toBeEnabled());
-  expect(screen.getByLabelText("Active project")).toHaveValue("project-1");
-  for (const label of fields) expect(screen.getByLabelText(label)).toHaveValue("");
-  expect(screen.queryByRole("button", { name: "Restore them" })).toBeNull();
-});
-
 it("restores an unfinished project description on the phone capture page", async () => {
   const view = await openCapture("/app/capture", "Description");
   type("Description", "Unfinished plan");
@@ -94,46 +57,6 @@ it("restores an unfinished project description on the phone capture page", async
   fireEvent.click(await screen.findByRole("button", { name: "Restore them" }));
   expect(screen.getByLabelText("Description")).toHaveValue("Unfinished plan");
   expect(screen.queryByRole("button", { name: "Restore them" })).toBeNull();
-});
-
-it("keeps the new project's analyses when an archive in the old project finishes", async () => {
-  const rows = ["old-1", "old-2", "new"].map((codeVersion) =>
-    analysis({
-      analysisId: codeVersion,
-      codeVersion,
-      projectId: codeVersion === "new" ? "project-2" : "project-1",
-      status: "committed",
-    })
-  );
-  let finish;
-  await openCapture("/app", "Raw note text", undefined, [
-    {
-      match: /^\/analyses\?/,
-      response: ({ url }) => {
-        const params = new URL(url, location.href).searchParams;
-        return paged(rows.filter((row) =>
-          row.project_id === params.get("project_id") && row.status === params.get("status")
-        ));
-      },
-    },
-    {
-      match: /^\/analyses\/old-/,
-      method: "PATCH",
-      response: ({ init, url }) => {
-        const row = rows.find((item) => url.endsWith(item.analysis_id));
-        row.status = JSON.parse(init.body).status;
-        return new Promise((resolve) => { finish = () => resolve(apiResponse(row)); });
-      },
-    },
-  ]);
-  fireEvent.click((await screen.findAllByRole("button", { name: "Archive analysis" }))[0]);
-  await waitFor(() => expect(rows.filter((row) => row.status === "archived")).toHaveLength(1));
-  type("Active project", "project-2");
-  await screen.findByText("code_version: new");
-  await act(async () => finish());
-  await screen.findByText("Analysis archived.");
-  expect(screen.getByText("code_version: new")).toBeVisible();
-  expect(screen.queryByText(/^code_version: old-/)).toBeNull();
 });
 
 it.each([false, true])("clears file and transcript on project change (navigate first: %s)", async (leave) => {
@@ -160,6 +83,33 @@ it.each([false, true])("clears file and transcript on project change (navigate f
   click("Upload note file");
   expect(await screen.findByText("Note file uploaded.")).toBeVisible();
   expect(uploads).toEqual([["project-2", "two.txt", null]]);
+});
+
+it("shows the uploaded transcript and new note count on the home page", async () => {
+  const notes = [];
+  const projectId = "project-1";
+  const list = () => paged(notes.filter(item => item.project_id === projectId));
+  await openCapture("/app", "Select file", body => {
+    const file = body.get("file");
+    const saved = note({
+      projectId: body.get("project_id"),
+      rawAsset: { filename: file.name, content_type: file.type, size_bytes: file.size },
+      transcribedText: body.get("transcribed_text"),
+    });
+    notes.push(saved);
+    return apiResponse(saved, 201);
+  }, [
+    { match: recentNotesPath(projectId), response: list },
+    { match: noteCountPath(projectId), response: list },
+  ]);
+
+  await screen.findByText("No recent notes for this project.");
+  selectFile("Select file", "note.txt", "text/plain");
+  type("Manual transcript (optional)", "Captured session note");
+  click("Upload note file");
+  expect(await screen.findByRole("article", { name: "Captured session note" })).toBeVisible();
+  expect(screen.getByText("Notes").parentElement).toHaveTextContent("Notes1");
+  expect(screen.getByLabelText("Manual transcript (optional)")).toHaveValue("");
 });
 
 it("keeps a file after an unconfirmed save and retries it with the same ID", async () => {

@@ -9,27 +9,10 @@ import httpx
 import pytest
 
 from lab_tracker.mcp_api_client import LabTrackerAPIClient, MCPSettings
-from lab_tracker_client import LabTracker, LTConflictError, LTValidationError, cli
-from tests.support.capture import cli_tracker
+from lab_tracker_client import LabTracker, LTAPIError, LTConflictError, LTValidationError, cli
+from tests.support.accounts import register_test_user
+from tests.support.capture import in_process_tracker
 from tests.support.project_graph import two_results
-
-
-@pytest.fixture
-def api(client, admin_auth_headers):
-    def request(method, path, **fields):
-        response = client.request(
-            method, path, headers=admin_auth_headers, json=fields if fields else None
-        )
-        response.raise_for_status()
-        return response.json()["data"]
-
-    return request
-
-
-@pytest.fixture
-def tracker(client, admin_auth_headers, monkeypatch):
-    with cli_tracker(client, admin_auth_headers, monkeypatch) as sdk:
-        yield sdk
 
 
 def test_question_filters_distinguish_children_from_all_descendants(tracker):
@@ -64,6 +47,7 @@ def test_notes_filter_by_the_specific_question(tracker):
         assert [note.id for note in rows] == [note_id]
 
 
+@pytest.mark.feature_reads
 def test_sessions_filter_by_type_within_one_project(api, tracker):
     project = tracker.get_or_create_project(name="Mixed sessions").id
     question = tracker.get_or_create_question(project_id=project, text="Why?", status="active")
@@ -80,6 +64,7 @@ def test_sessions_filter_by_type_within_one_project(api, tracker):
         assert [session.id for session in rows] == [saved["session_id"]]
 
 
+@pytest.mark.feature_reads
 def test_filtering_evidence_follows_only_the_selected_links(client, admin_auth_headers, tracker):
     project, east, west = two_results(client, admin_auth_headers)
     for lookup, result, first, second in (
@@ -462,147 +447,47 @@ def test_a_pivot_reopens_work_until_another_answer_is_supported(
         check([])
 
 
-def test_cli_export_keeps_committed_datasets_windowed_analyses_and_supported_claims(
-    tracker, api, capsys, tmp_path
+@pytest.mark.parametrize("cache", [False, True])
+def test_switching_accounts_cannot_reuse_a_private_evidence_note(tracker, client, tmp_path, cache):
+    project = tracker.get_or_create_project(name="Private archive").id
+    path = tmp_path / "sample.csv"
+    path.write_bytes(b"run,days\n1,6\n")
+    original = tracker.import_evidence_file(project_id=project, file_path=path)
+    index = tracker.build_evidence_note_index(
+        project_id=project, cache_dir=tmp_path if cache else None
+    )
+    outsider = register_test_user(client)
+    with in_process_tracker(client, outsider.headers) as other:
+        for use_index in (None, index):
+            with pytest.raises(LTAPIError) as refused:
+                other.import_evidence_file(
+                    project_id=project, file_path=path, evidence_note_index=use_index
+                )
+            assert refused.value.status_code in {403, 404}
+    assert [note.id for note in tracker.list_notes(project_id=project)] == [original.note.id]
+
+
+def test_an_automatic_sign_in_cannot_reuse_the_previous_users_notes(
+    client, admin_auth_headers, tmp_path
 ):
-    project = tracker.get_or_create_project(name="Archive").id
-    question = tracker.get_or_create_question(project_id=project, text="Ready?", status="active")
-    dataset = api(
-        "POST",
-        "/datasets",
-        project_id=project,
-        primary_question_id=question.id,
-        status="committed",
-        commit_manifest={"files": [{"path": "table.csv", "checksum": "abc"}]},
-    )["dataset_id"]
+    outsider = register_test_user(client)
+    with LabTracker(
+        base_url="http://testserver",
+        access_token=admin_auth_headers["Authorization"].split()[1],
+        username=outsider.username,
+        password="secret",
+        transport=client._transport,
+    ) as tracker:
+        project = tracker.get_or_create_project(name="Private work").id
+        path = tmp_path / "results.csv"
+        path.write_bytes(b"day,results\n1,ok\n")
+        tracker.import_evidence_file(project_id=project, file_path=path)
+        index = tracker.build_evidence_note_index(project_id=project)
 
-    api("POST", "/datasets", project_id=project, primary_question_id=question.id, status="staged")
-    claim = api(
-        "POST",
-        "/claims",
-        project_id=project,
-        statement="Ready for release",
-        confidence=80,
-        status="supported",
-        answers_question_ids=[question.id],
-        supported_by_dataset_ids=[dataset],
-    )["claim_id"]
-    api(
-        "POST",
-        "/claims",
-        project_id=project,
-        statement="Still under review",
-        confidence=50,
-        status="proposed",
-    )
-
-    def analysis(method, status="committed"):
-        return api(
-            "POST",
-            "/analyses",
-            project_id=project,
-            dataset_ids=[dataset],
-            method_hash=method,
-            code_version="v1",
-            status=status,
-        )
-
-    before = analysis("before")
-    start = analysis("start")
-    analysis("draft", status="staged")
-    end = analysis("end")
-
-    def check_export(folder, expected, *options):
-        out = tmp_path / folder
-        cli.main(["export", "--project", project, "--out", str(out), *options])
-        summary = json.loads(capsys.readouterr().out)
-        assert summary["counts"] == {"dataset": 1, "analysis": len(expected), "claim": 1}
-        expected_files = {
-            f"dataset-{dataset}.prov.jsonld": dataset,
-            f"claim-{claim}.prov.jsonld": claim,
-        }
-        for record in expected:
-            aid = record["analysis_id"]
-            expected_files[f"analysis-{aid}.prov.jsonld"] = aid
-        assert {path.name for path in out.iterdir()} == set(expected_files)
-        for name, record_id in expected_files.items():
-            graph = json.loads((out / name).read_text())["@graph"]
-            assert record_id in {node["@id"].split("/")[-1] for node in graph}
-
-    check_export("all", [before, start, end])
-    check_export(
-        "window", [start], "--since", start["committed_at"], "--until", end["committed_at"]
-    )
-
-
-def test_narrow_export_includes_goal_memo_and_source_session_with_its_notes(tracker, api):
-    pid = tracker.get_or_create_project(name="Scope").id
-    qid = tracker.get_or_create_question(project_id=pid, text="Primary?", status="active").id
-    sid = api("POST", "/sessions", project_id=pid, session_type="operational")["session_id"]
-    api("POST", f"/sessions/{sid}/outputs", file_path="data.csv", checksum="abc")
-    dataset = api("POST", f"/sessions/{sid}/promote-to-dataset", primary_question_id=qid)
-    session_note = tracker.upsert_note(
-        project_id=pid, content="Session memo", targets=[("session", sid)]
-    )
-    goals = [
-        api("POST", f"/projects/{pid}/goals", title=title, goal_type="paper")["goal_id"]
-        for title in ["Paper", "Another"]
-    ]
-    memos = [
-        tracker.upsert_note(project_id=pid, content=f"Memo {g}", targets=[("goal", g)]).id
-        for g in goals
-    ]
-    api(
-        "POST",
-        f"/goals/{goals[0]}/links",
-        entity_type="dataset",
-        entity_id=dataset["dataset_id"],
-        relation="supporting_evidence",
-        link_status="committed",
-    )
-    for kind, key in [("goals", goals[0]), ("questions", qid)]:
-        graph = tracker.ara_artifact(kind, key, layer="evidence")["@graph"]
-        nodes = {node["@id"]: node for node in graph}
-        origin = next(node["sourceSession"]["@id"] for node in graph if "sourceSession" in node)
-        assert nodes[origin]["sessionType"] == "operational"
-        assert origin.endswith(sid)
-        ids = {iri.split("/")[-1] for iri in nodes}
-        assert session_note.id in ids
-        assert memos[1] not in ids
-        assert (memos[0] in ids) == (kind == "goals")
-
-
-@pytest.mark.parametrize("scope", ["goal", "question"])
-def test_ara_only_export_names_the_host_and_includes_just_the_linked_session(
-    tracker, api, capsys, tmp_path, scope
-):
-    pid = tracker.get_or_create_project(name="Archive").id
-    pairs = []
-    for name in ("Linked", "Other"):
-        session = api("POST", "/sessions", project_id=pid, session_type="operational")["session_id"]
-        note = tracker.upsert_note(project_id=pid, content=name, targets=[("session", session)])
-        pairs.append((session, note.id))
-    if scope == "goal":
-        root = api("POST", f"/projects/{pid}/goals", title="Paper", goal_type="paper")["goal_id"]
-        api(
-            "POST",
-            f"/goals/{root}/links",
-            entity_type="session",
-            entity_id=pairs[0][0],
-            relation="supporting_evidence",
-            link_status="committed",
-        )
-    else:
-        root = tracker.get_or_create_question(project_id=pid, text="Why?", status="active").id
-        child = tracker.get_or_create_question(
-            project_id=pid, text="How?", status="active", parent_question_ids=[root]
-        )
-        api("POST", f"/sessions/{pairs[0][0]}/promote", primary_question_id=child.id)
-    cli.main(["export", "--project", pid, "--ara", "--out", str(tmp_path)])
-    output = capsys.readouterr()
-    assert json.loads(output.out)["identifier_root"] == "http://testserver"
-    assert "LAB_TRACKER_BASE_URL" in output.err
-    artifact = json.loads((tmp_path / f"{scope}-{root}.ara.jsonld").read_text())
-    ids = {node["@id"].split("/")[-1] for node in artifact["layers"]["evidence"]["@graph"]}
-    assert set(pairs[0]) <= ids
-    assert ids.isdisjoint(pairs[1])
+        client.post("/auth/sessions/revoke", headers=admin_auth_headers).raise_for_status()
+        assert project not in {item.id for item in tracker.list_projects()}
+        with pytest.raises(LTAPIError) as denied:
+            tracker.import_evidence_file(
+                project_id=project, file_path=path, evidence_note_index=index
+            )
+        assert denied.value.status_code in {403, 404}

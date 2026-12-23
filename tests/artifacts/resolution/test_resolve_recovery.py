@@ -11,13 +11,13 @@ from lab_tracker.artifact_resolution import (
     RecoveryPolicy,
     ResolutionStatus,
     ResolverRegistry,
+    default_registry,
     registry_from_env,
 )
 from lab_tracker.local_filesystem_ports import (
     DirectLocalRecoveryScope,
     DirectLocalRegularFileTarget,
     EnumeratedLocalRegularFileTarget,
-    LocalRecoveryCandidate,
     LocalRecoveryEnumerationOutcome,
     LocalRecoveryEnumerationResult,
     LocalRegularFileReadOutcome,
@@ -32,38 +32,20 @@ from lab_tracker.local_resolution_budget import (
     LocalResolutionLimits,
 )
 from lab_tracker.models import StoreKind
-from tests.support.artifact_resolution import (
+from tests.artifacts.resolution.helpers import (
     _CallbackLocalFileReader,
     _clean_local_read,
     _complete_local_read,
     _direct_recovery_result,
     _local_ref,
     _local_store_target,
+    _registered_recovery_result,
     _sha256,
     _StaticLocalRecoveryEnumerator,
     _store_proof,
     _terminal_local_read,
     _write,
 )
-
-
-def _registered_recovery_result(
-    store_root: str,
-    *locators: tuple[str, ...],
-    outcome: LocalRecoveryEnumerationOutcome = LocalRecoveryEnumerationOutcome.COMPLETE,
-    directories: int = 1,
-) -> LocalRecoveryEnumerationResult:
-    return LocalRecoveryEnumerationResult(
-        outcome,
-        tuple(
-            LocalRecoveryCandidate(
-                RegisteredLocalRegularFileTarget(store_root, locator),
-                locator[-1],
-            )
-            for locator in locators
-        ),
-        directories,
-    )
 
 
 @pytest.mark.parametrize(
@@ -101,23 +83,34 @@ def test_local_resolver_rejects_conflicting_recovery_and_read_byte_limits(enable
         )
 
 
-def test_local_resolver_aligns_default_recovery_to_explicit_read_limits():
-    limits = LocalResolutionLimits(max_read_bytes=8)
+@pytest.mark.parametrize("with_recovery", [False, True])
+def test_direct_reads_stop_at_the_limit_set_by_either_policy(tmp_path, with_recovery):
+    payload = b"12345678"
+    path = _write(tmp_path, "data.bin", payload)
+    resolver = LocalFilesystemResolver(
+        allowed_roots=[tmp_path],
+        recovery=RecoveryPolicy(enabled=True, max_bytes=len(payload)) if with_recovery else None,
+        limits=None if with_recovery else LocalResolutionLimits(max_read_bytes=len(payload)),
+    )
+    ref = _local_ref(path, _sha256(payload))
+    found = resolver.resolve(ref)
+    assert found.status is ResolutionStatus.VERIFIED
+    assert found.content == payload
 
-    resolver = LocalFilesystemResolver(recovery=None, limits=limits)
+    path.rename(tmp_path / "moved.bin")
+    moved = resolver.resolve(ref)
+    if with_recovery:
+        assert moved.status is ResolutionStatus.VERIFIED
+        assert moved.content == payload
+    else:
+        assert moved.status is ResolutionStatus.UNRESOLVED
+        assert moved.content is None
 
-    assert resolver._limits is limits
-    assert resolver._recovery.enabled is False
-    assert resolver._recovery.max_bytes == limits.max_read_bytes
-
-
-def test_local_resolver_derives_read_limits_from_explicit_recovery():
-    recovery = RecoveryPolicy(enabled=True, max_bytes=8)
-
-    resolver = LocalFilesystemResolver(recovery=recovery, limits=None)
-
-    assert resolver._recovery is recovery
-    assert resolver._limits.max_read_bytes == recovery.max_bytes
+    oversized = payload + b"9"
+    path.write_bytes(oversized)
+    refused = resolver.resolve(_local_ref(path, _sha256(oversized)))
+    assert refused.status is ResolutionStatus.UNRESOLVED
+    assert refused.content is None
 
 
 def test_local_resolution_reuses_one_budget_and_deadline_across_recovery(tmp_path):
@@ -564,16 +557,14 @@ def test_registered_recovery_uses_only_the_retained_store_scope(tmp_path):
         assert target.locator == ("moved", "result.bin")
         return _complete_local_read(data, budget, stdout_consumer)
 
-    result = ResolverRegistry(
-        [
-            LocalFilesystemResolver(
-                allowed_roots=[tmp_path],
-                recovery=RecoveryPolicy(enabled=True),
-                file_reader=_CallbackLocalFileReader(read_registered),
-                recovery_enumerator=enumerator,
-            )
-        ]
-    ).resolve_local_store(target)
+    registry = default_registry(
+        allowed_roots=[tmp_path],
+        recovery=RecoveryPolicy(enabled=True, max_bytes=len(data)),
+        local_resolution_limits=LocalResolutionLimits(max_read_bytes=len(data)),
+        local_file_reader=_CallbackLocalFileReader(read_registered),
+        local_recovery_enumerator=enumerator,
+    )
+    result = registry.resolve_prepared(target)
 
     assert result.status is ResolutionStatus.VERIFIED
     assert result.content == data

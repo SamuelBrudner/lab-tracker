@@ -444,6 +444,7 @@ def test_lt_update_leaves_a_personal_install_out_of_the_shared_file(
 
 
 @pytest.mark.parametrize(("extra", "scope"), [([], "local"), (["--shared"], "shared")])
+@pytest.mark.slow
 def test_setup_status_guides_optional_capture_and_stays_quiet_after_install(
     scaffolded: Path, monkeypatch, capsys, extra: list[str], scope: str
 ) -> None:

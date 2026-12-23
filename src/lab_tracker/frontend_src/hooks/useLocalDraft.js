@@ -4,6 +4,9 @@ import { newCaptureId } from "../shared/capture-upload.js";
 
 const { useCallback, useEffect, useRef, useState } = React;
 
+// Bind each editor to the signed-in account in its own tab. Another tab can
+// change the shared owner while this editor is still mounted.
+const DraftOwner = React.createContext(null);
 const DRAFT_KEY_PREFIX = "lab-tracker:draft:";
 // The user the stored drafts belong to. Deliberately outside DRAFT_KEY_PREFIX so
 // clearing drafts does not forget whose they were.
@@ -13,9 +16,14 @@ function storageKey(key) {
   return `${DRAFT_KEY_PREFIX}${key}`;
 }
 
-function readDraft(key) {
+function draftStorage(ownerId) {
+  const storage = globalThis.localStorage;
+  return !ownerId || storage?.getItem(DRAFT_OWNER_KEY) === ownerId ? storage : null;
+}
+
+function readDraft(key, ownerId) {
   try {
-    const raw = globalThis.localStorage?.getItem(storageKey(key));
+    const raw = draftStorage(ownerId)?.getItem(storageKey(key));
     if (!raw) {
       return null;
     }
@@ -23,7 +31,8 @@ function readDraft(key) {
     if (!parsed || typeof parsed !== "object" || typeof parsed.value !== "string") {
       return null;
     }
-    return parsed;
+    // Older drafts predate the per-entry owner and use the shared marker.
+    return parsed.ownerId && parsed.ownerId !== ownerId ? null : parsed;
   } catch {
     // Unavailable storage or a corrupt entry is never worth failing over: the
     // person still has whatever the server sent.
@@ -31,21 +40,26 @@ function readDraft(key) {
   }
 }
 
-function writeDraft(key, draft) {
+function writeDraft(key, draft, ownerId) {
   try {
-    globalThis.localStorage?.setItem(storageKey(key), JSON.stringify(draft));
+    draftStorage(ownerId)?.setItem(storageKey(key), JSON.stringify({ ...draft, ownerId }));
   } catch {
     // localStorage may be unavailable (private mode, quota); keep the live copy.
   }
 }
 
 // A second tab may have saved a newer draft, even with identical text.
-function removeDraft(key, draft) {
+function sameRevision(left, right) {
+  return left && right && left.id === right.id && left.savedAt === right.savedAt &&
+    left.value === right.value;
+}
+
+function removeDraft(key, draft, ownerId) {
   if (!draft) return;
   try {
-    const latest = readDraft(key);
-    if (latest && latest.id === draft.id && latest.savedAt === draft.savedAt && latest.value === draft.value) {
-      globalThis.localStorage?.removeItem(storageKey(key));
+    const latest = readDraft(key, ownerId);
+    if (sameRevision(latest, draft)) {
+      draftStorage(ownerId)?.removeItem(storageKey(key));
     }
   } catch {
     // Same rationale as writeDraft.
@@ -57,9 +71,10 @@ function removeDraft(key, draft) {
  * a shared lab machine the next person to sign in would otherwise be offered the
  * previous person's unsent research text.
  */
-function clearAllLocalDrafts() {
+function clearAllLocalDrafts(ownerId) {
   try {
-    const storage = globalThis.localStorage;
+    // Another tab may have handed this browser to a different user.
+    const storage = draftStorage(ownerId);
     if (!storage) {
       return;
     }
@@ -100,6 +115,7 @@ function clearAllLocalDrafts() {
  * @param {boolean} [options.enabled] Set false to suspend persistence entirely.
  */
 function useLocalDraft({ key, value, baseline = "", fields = null, enabled = true }) {
+  const ownerId = React.useContext(DraftOwner);
   const [recovered, setRecovered] = useState(null);
   const editorRef = useRef(null);
   const active = Boolean(enabled && key);
@@ -115,7 +131,7 @@ function useLocalDraft({ key, value, baseline = "", fields = null, enabled = tru
     if (previous?.key !== key) {
       // Mounts and project changes only read storage. Writing here could replace
       // another project's work or delete a recovery offer before the user sees it.
-      const stored = readDraft(key);
+      const stored = readDraft(key, ownerId);
       const same = stored?.value === value && JSON.stringify(stored.fields ?? null) === JSON.stringify(fields);
       const offer = stored && !same && (stored.value !== baseline || stored.fields);
       setRecovered(offer ? stored : null);
@@ -131,35 +147,44 @@ function useLocalDraft({ key, value, baseline = "", fields = null, enabled = tru
     // reply and reload. Editing a restored draft starts a fresh revision.
     const draft = empty ? null : { id: newCaptureId(), savedAt: Date.now(), value, fields };
     editorRef.current = { key, value, fields, baseline, draft };
-    if (draft) writeDraft(key, draft);
-    else removeDraft(key, previous.draft);
-  }, [active, baseline, empty, fields, key, value]);
+    if (draft) writeDraft(key, draft, ownerId);
+    else removeDraft(key, previous.draft, ownerId);
+  }, [active, baseline, empty, fields, key, ownerId, value]);
 
   const restore = useCallback(() => {
     if (!recovered) return null;
     const draft = recovered.id ? recovered : { ...recovered, id: newCaptureId() };
+    // Restore the offered text in this editor. Only replace our own edits or
+    // upgrade a legacy draft. Another tab may already have moved on.
+    const latest = readDraft(key, ownerId);
+    if (sameRevision(latest, editorRef.current?.draft) ||
+        (!recovered.id && sameRevision(latest, recovered))) {
+      writeDraft(key, draft, ownerId);
+    }
     editorRef.current = { key, value: draft.value, fields: draft.fields ?? null, baseline, draft };
-    writeDraft(key, draft);
     setRecovered(null);
     return draft.value;
-  }, [baseline, key, recovered]);
+  }, [baseline, key, ownerId, recovered]);
 
   const discard = useCallback(() => {
-    removeDraft(key, recovered);
+    removeDraft(key, recovered, ownerId);
     setRecovered(null);
-  }, [key, recovered]);
+  }, [key, ownerId, recovered]);
 
   const clear = useCallback(() => {
-    removeDraft(key, editorRef.current?.draft ?? recovered);
+    removeDraft(key, editorRef.current?.draft ?? recovered, ownerId);
     setRecovered(null);
-  }, [key, recovered]);
+  }, [key, ownerId, recovered]);
 
   // A late reply can arrive after navigation or after the next edit.
   function onSubmit(save) {
     return async (event) => {
       const submitted = editorRef.current?.draft;
-      const saved = await save(event, submitted?.id);
-      if (saved && editorRef.current?.key !== key) removeDraft(key, submitted);
+      const saved = await save(event, submitted?.id, submitted?.savedAt);
+      if (saved && submitted) {
+        if (editorRef.current?.key !== key) removeDraft(key, submitted, ownerId);
+        else if (recovered) setRecovered(current => current === recovered ? null : current);
+      }
       return saved;
     };
   }
@@ -202,4 +227,4 @@ function claimLocalDraftsFor(userId) {
   }
 }
 
-export { claimLocalDraftsFor, clearAllLocalDrafts, DRAFT_KEY_PREFIX, useLocalDraft };
+export { DraftOwner, claimLocalDraftsFor, clearAllLocalDrafts, DRAFT_KEY_PREFIX, useLocalDraft };

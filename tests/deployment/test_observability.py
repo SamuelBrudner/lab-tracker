@@ -4,12 +4,13 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 
 from fastapi.testclient import TestClient
-from sqlalchemy import create_engine, event
+from sqlalchemy import event
 
 from lab_tracker.app import create_app
 from lab_tracker.auth import Role
 from lab_tracker.db import Base
 from tests.support.api import app_test_client, stamp_schema_at_head
+from tests.support.database import create_test_engine
 
 
 def _bootstrap_database(monkeypatch, tmp_path, name: str) -> str:
@@ -19,7 +20,7 @@ def _bootstrap_database(monkeypatch, tmp_path, name: str) -> str:
     monkeypatch.setenv("LAB_TRACKER_FILE_STORAGE_PATH", str(tmp_path / "file-storage"))
     monkeypatch.setenv("LAB_TRACKER_NOTE_STORAGE_PATH", str(tmp_path / "note-storage"))
 
-    engine = create_engine(
+    engine = create_test_engine(
         database_url,
         future=True,
         connect_args={"check_same_thread": False},
@@ -66,7 +67,7 @@ def test_readiness_endpoint(monkeypatch, tmp_path):
     monkeypatch.setenv("LAB_TRACKER_FILE_STORAGE_PATH", str(tmp_path / "file-storage"))
     monkeypatch.setenv("LAB_TRACKER_NOTE_STORAGE_PATH", str(tmp_path))
 
-    engine = create_engine(
+    engine = create_test_engine(
         database_url,
         future=True,
         connect_args={"check_same_thread": False},
@@ -118,7 +119,7 @@ def test_metrics_endpoint(monkeypatch, tmp_path):
     monkeypatch.setenv("LAB_TRACKER_FILE_STORAGE_PATH", str(tmp_path / "file-storage"))
     monkeypatch.setenv("LAB_TRACKER_NOTE_STORAGE_PATH", str(tmp_path))
 
-    engine = create_engine(
+    engine = create_test_engine(
         database_url,
         future=True,
         connect_args={"check_same_thread": False},

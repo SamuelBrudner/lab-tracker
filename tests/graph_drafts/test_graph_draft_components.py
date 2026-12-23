@@ -28,7 +28,9 @@ from lab_tracker.services.graph_draft_context import (
     entity_id,
 )
 from lab_tracker.services.shared import MEETING_NOTE_TYPE, NOTE_TYPE_METADATA_KEY, is_meeting_note
-from tests.support.drafts_records import make_change_set, stub_builder
+from tests.graph_drafts.record_helpers import make_change_set, stub_builder
+from tests.support.accounts import make_actor
+from tests.support.api import repository_backed_api
 
 
 def test_graph_context_builder_image_only_packet_includes_summary() -> None:
@@ -70,20 +72,29 @@ def test_graph_context_builder_image_only_packet_includes_summary() -> None:
     assert "Image-only draft" in packet["warning"]
 
 
-def test_graph_context_builder_without_exploration_service_yields_empty_list() -> None:
+def test_batch_context_without_exploration_still_includes_the_source_note() -> None:
+    api = repository_backed_api()
+    actor = make_actor()
+    project = api.create_project("Exploration disabled", actor=actor)
+    note = api.create_note(project_id=project.project_id, raw_content="First run", actor=actor)
     builder = GraphContextBuilder(
-        projects=SimpleNamespace(),
-        questions=SimpleNamespace(),
-        notes=SimpleNamespace(),
-        sessions=SimpleNamespace(),
-        datasets=SimpleNamespace(),
-        analyses=SimpleNamespace(),
-        claims=SimpleNamespace(),
-        visualizations=SimpleNamespace(),
+        projects=api.projects,
+        questions=api.questions,
+        notes=api.notes,
+        sessions=api.sessions,
+        datasets=api.datasets,
+        analyses=api.analyses,
+        claims=api.claims,
+        visualizations=api.visualizations,
         exploration=None,
     )
 
-    assert builder._recent_exploration_nodes(uuid4()) == []
+    packet = builder.build_batch_graph_context([note], actor=actor)
+
+    (block,) = packet["projects"]
+    assert block["note_ids_in_batch"] == [str(note.note_id)]
+    assert block["exploration_nodes"] == []
+    assert packet["context_summary"]["counts"]["exploration_nodes"] == 0
 
 
 def test_cue_terms_are_rare_first_stopword_free_and_bounded() -> None:

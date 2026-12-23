@@ -528,22 +528,19 @@ def test_repo_git_failure_inside_a_repository_records_commit_error(
 
 
 @pytest.mark.skipif(
-    not hasattr(os, "geteuid") or os.geteuid() != 0,
-    reason="needs root to hand the checkout to another user",
+    not os.getenv("LAB_TRACKER_TEST_FOREIGN_REPO")
+    and (not hasattr(os, "geteuid") or os.geteuid() != 0),
+    reason="provide a temporary checkout owned by a different user",
 )
 def test_repo_real_dubious_ownership_records_commit_error(
     dirty_repo: tuple[Path, str],
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    repo, _commit = dirty_repo
-    empty_config = tmp_path / "empty-gitconfig"
-    empty_config.write_text("", encoding="utf-8")
-    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(empty_config))
-    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
-    for path in (repo, *repo.rglob("*")):
-        os.lchown(path, 65534, 65534)
+    if foreign := os.getenv("LAB_TRACKER_TEST_FOREIGN_REPO"):
+        repo = Path(foreign)
+    else:
+        repo, _commit = dirty_repo
+        os.lchown(repo, 65534, 65534)
 
     context = repo_capture.git_context(repo)
 

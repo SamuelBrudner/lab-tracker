@@ -18,6 +18,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from lab_tracker.file_watch import is_link, open_regular_file_within
 from lab_tracker.models import NoteMetadataScalar
 from lab_tracker_client import outbox as _outbox
 from lab_tracker_client import run_outbox
@@ -278,6 +279,13 @@ def make_event(
     )
     resolved_dataset_ids = [str(item) for item in dataset_ids or [] if str(item).strip()]
     resolved_tags = [str(item) for item in tags or [] if str(item).strip()]
+    job = dict(scheduler or {})
+    if (
+        resolved_event_type == "finish"
+        and not job.get("state")
+        and job.get("exit_code") is not None
+    ):
+        job["state"] = _state_from_exit_code(job["exit_code"])
     payload: JsonObject = {
         "version": EVENT_VERSION,
         "run_id": resolved_run_id,
@@ -298,7 +306,7 @@ def make_event(
         "scheduler": {
             "kind": config.scheduler,
             "cluster": config.cluster,
-            **dict(scheduler or {}),
+            **job,
         },
         "artifacts": [artifact_payload(item) for item in artifacts or []],
         "metrics": json_mapping(metrics or {}),
@@ -389,10 +397,16 @@ def parse_sbatch_job(output: str, *, fallback_cluster: str | None = None) -> Sba
     submitted = re.search(rf"Submitted batch job[ \t]+({job})(?=\s|$)", output)
     if submitted:
         return _job_from_token(submitted.group(1), fallback_cluster=fallback_cluster)
+    # A cluster-qualified or array job is more specific than a numeric
+    # banner. Keep the first bare number only as a fallback.
+    bare = None
     for line in output.splitlines():
-        if re.fullmatch(job, line.strip()):
-            return _job_from_token(line.strip(), fallback_cluster=fallback_cluster)
-    return None
+        token = line.strip()
+        if re.fullmatch(job, token):
+            if ";" in token or "_" in token:
+                return _job_from_token(token, fallback_cluster=fallback_cluster)
+            bare = bare or token
+    return _job_from_token(bare, fallback_cluster=fallback_cluster) if bare else None
 
 
 def run_submit_command(
@@ -634,13 +648,16 @@ def event_from_manifest(
     config: HpcConfig,
     manifest_path: str | Path,
     *,
+    root: Path | None = None,
     project_id: str | None = None,
     question_id: str | None = None,
     dataset_ids: Sequence[str] | None = None,
     tags: Sequence[str] | None = None,
 ) -> JsonObject:
-    path = Path(manifest_path).expanduser().resolve()
-    fields = _manifest_fields(config, path, project_id=project_id)
+    # A scan must open the path it listed, even if a folder becomes a link.
+    path = Path(manifest_path).expanduser()
+    path = path.resolve() if root is None else path.absolute()
+    fields = _manifest_fields(config, path, project_id=project_id, root=root)
     fields.update(
         run_id=fields["run_id"] or path.parent.name,
         project_id=project_id or fields["project_id"],
@@ -651,11 +668,15 @@ def event_from_manifest(
     return make_event(config, **fields)
 
 
-def _manifest_fields(config: HpcConfig, path: Path, *, project_id: str | None) -> JsonObject:
+def _manifest_fields(
+    config: HpcConfig, path: Path, *, project_id: str | None, root: Path | None = None
+) -> JsonObject:
     """Read the manifest before applying project or question defaults."""
 
     try:
-        raw = path.read_bytes()
+        with path.open("rb") if root is None else open_regular_file_within(root, path) as handle:
+            raw = handle.read()
+            modified = os.fstat(handle.fileno()).st_mtime
         payload = json.loads(raw.decode("utf-8"))
     except json.JSONDecodeError as exc:
         raise LTValidationError(f"HPC manifest is not valid JSON: {path}") from exc
@@ -664,11 +685,13 @@ def _manifest_fields(config: HpcConfig, path: Path, *, project_id: str | None) -
     content_hash = hashlib.sha256(raw).hexdigest()
     observed = (
         optional_str(payload.get("observed_at"))
-        or datetime.fromtimestamp(
-            path.stat().st_mtime,
-            timezone.utc,
-        ).isoformat()
+        or datetime.fromtimestamp(modified, timezone.utc).isoformat()
     )
+    scheduler = json_mapping(payload.get("scheduler") or {})
+    # Shell-generated manifests can quote the numeric exit status.
+    code = scheduler.get("exit_code")
+    if isinstance(code, str) and code.strip().isdecimal():
+        scheduler["exit_code"] = int(code)
     event_id = optional_str(payload.get("event_id")) or f"watch-{content_hash[:16]}"
     if not optional_str(payload.get("run_id")) and not optional_str(payload.get("event_id")):
         # Keep the folder name as the displayed run ID. Scope its event to the
@@ -681,6 +704,7 @@ def _manifest_fields(config: HpcConfig, path: Path, *, project_id: str | None) -
                 "run_id": path.parent.name,
                 "event_type": str(payload.get("event_type") or "finish"),
                 "event_id": event_id,
+                "scheduler": {"cluster": scheduler.get("cluster", config.cluster)},
             },
             config.outbox_path(),
         )
@@ -708,7 +732,7 @@ def _manifest_fields(config: HpcConfig, path: Path, *, project_id: str | None) -
         "tags": string_list(payload.get("tags")),
         "command": string_list(payload.get("command")),
         "cwd": optional_str(payload.get("cwd")) or str(path.parent),
-        "scheduler": json_mapping(payload.get("scheduler") or {}),
+        "scheduler": scheduler,
         "source": source,
         "artifacts": payload.get("artifacts") or [],
         "metrics": json_mapping(payload.get("metrics") or {}),
@@ -732,7 +756,9 @@ def watch_manifests(
     resolved_root = Path(root).expanduser().resolve()
     if not resolved_root.is_dir():
         raise LTValidationError(f"watch root is not an existing directory: {resolved_root}")
-    manifests = sorted(path for path in resolved_root.rglob(pattern) if path.is_file())
+    manifests = sorted(
+        path for path in resolved_root.rglob(pattern) if not is_link(path) and path.is_file()
+    )
     discovered: list[JsonObject] = []
     errors: list[JsonObject] = []
     for manifest in manifests:
@@ -742,6 +768,7 @@ def watch_manifests(
             event = event_from_manifest(
                 config,
                 manifest,
+                root=resolved_root,
                 project_id=project_id,
                 question_id=question_id,
                 dataset_ids=dataset_ids,
@@ -893,12 +920,19 @@ def finish_event(
     project_id = project_id or optional_str(manifest_payload.get("project_id"))
     config, submitted = _submission_context(config, job_manifest, project_id)
     scheduler = json_mapping(manifest_payload.get("scheduler") or {})
+    task = optional_str(os.getenv("SLURM_ARRAY_TASK_ID"))
+    if not event_id and manifest_path:
+        event_id = optional_str(manifest_payload.get("event_id"))
+        # A common manifest can supply the same ID to every task of a run.
+        # A task-specific manifest already has its own ID, shared with watch.
+        if task and task != str(scheduler.get("array_task_id")):
+            event_id = f"{event_id}-task-{task}"
     if exit_code is None:
         exit_code = scheduler.get("exit_code")
     scheduler.update(
         {
             "job_id": os.getenv("SLURM_JOB_ID") or scheduler.get("job_id"),
-            "array_task_id": os.getenv("SLURM_ARRAY_TASK_ID") or scheduler.get("array_task_id"),
+            "array_task_id": task or scheduler.get("array_task_id"),
             "state": state or scheduler.get("state") or _state_from_exit_code(exit_code),
             "exit_code": exit_code,
         }
@@ -922,7 +956,7 @@ def finish_event(
         config,
         event_type="finish",
         run_id=run_id,
-        event_id=event_id or optional_str(manifest_payload.get("event_id")),
+        event_id=event_id,
         observed_at=optional_str(manifest_payload.get("observed_at")),
         project_id=project_id or optional_str(submitted.get("project_id")),
         question_id=(
@@ -985,7 +1019,14 @@ def epilog_finish(
     result: JsonObject = {**base, "run_id": run_id, "job_id": job_id, "outbox": str(outbox)}
     if array_task_id:
         result["array_task_id"] = array_task_id
-    existing = find_finish_event(outbox, run_id=run_id, array_task_id=array_task_id)
+    submitted_config, _ = _submission_context(config, job_manifest, None)
+    existing = find_finish_event(
+        outbox,
+        run_id=run_id,
+        array_task_id=array_task_id,
+        project_id=optional_str(job_manifest.get("project_id")) or submitted_config.project_id,
+        cluster=submitted_config.cluster,
+    )
     if existing is not None:
         return {**result, "action": "already_finished", "event_path": str(existing)}
     resolved_exit = exit_code if exit_code is not None else slurm_exit_code(os.environ)
@@ -1018,8 +1059,15 @@ def epilog_finish(
     }
 
 
-def find_finish_event(outbox: str | Path, *, run_id: str, array_task_id: str | None) -> Path | None:
-    """An existing ``finish`` event for ``run_id`` (and array task), or ``None``."""
+def find_finish_event(
+    outbox: str | Path,
+    *,
+    run_id: str,
+    array_task_id: str | None,
+    project_id: str | None = None,
+    cluster: str | None = None,
+) -> Path | None:
+    """Find a prior finish for the same run and task in a shared outbox."""
 
     prefix = f"{run_outbox.safe_path_part(run_id)}.finish."
     for path in sorted(Path(outbox).expanduser().glob(f"{prefix}*.json")):
@@ -1029,7 +1077,11 @@ def find_finish_event(outbox: str | Path, *, run_id: str, array_task_id: str | N
             continue
         if event["run_id"] != run_id:
             continue
-        if array_task_id is None or str(event["scheduler"].get("array_task_id")) == array_task_id:
+        if project_id is not None and event["project_id"] != project_id:
+            continue
+        if cluster is not None and event["scheduler"].get("cluster") != cluster:
+            continue
+        if optional_str(event["scheduler"].get("array_task_id")) == array_task_id:
             return path
     return None
 

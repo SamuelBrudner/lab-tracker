@@ -8,19 +8,14 @@ the first: a supported claim can never be left without evidence.
 
 from __future__ import annotations
 
-from collections.abc import Callable
-from concurrent.futures import Future, ThreadPoolExecutor
-from threading import Event, Lock
 from typing import Any
-from uuid import UUID
 
 import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import func, select
 
 from lab_tracker.db_models import AnalysisModel, ClaimAnalysisModel, ClaimModel
-from lab_tracker.sqlalchemy_repository import SQLAlchemyLabTrackerRepository
-from tests.support.postgres import backend_pid, wait_until_blocked
+from tests.support.postgres import race_project_writes
 
 pytestmark = pytest.mark.postgres
 
@@ -80,61 +75,6 @@ def _proposed_claim_on_analysis(
     return analysis_id, claim["claim_id"]
 
 
-def _race(
-    client: TestClient,
-    monkeypatch: pytest.MonkeyPatch,
-    first: Callable[[], Any],
-    second: Callable[[], Any],
-) -> tuple[Any, Any]:
-    """Run ``first`` holding the project reference lock, then ``second`` behind it."""
-
-    original_lock = SQLAlchemyLabTrackerRepository.lock_project_references
-    state_lock = Lock()
-    first_locked = Event()
-    second_entered = Event()
-    release_first = Event()
-    call_count = 0
-    backend_pids: dict[int, int] = {}
-
-    def coordinated_lock(repository: SQLAlchemyLabTrackerRepository, project_id: UUID) -> None:
-        nonlocal call_count
-        with state_lock:
-            call_index = call_count
-            call_count += 1
-            if call_index < 2:
-                backend_pids[call_index] = backend_pid(repository)
-        if call_index == 0:
-            original_lock(repository, project_id)
-            first_locked.set()
-            if not release_first.wait(timeout=20):
-                raise RuntimeError("Timed out holding the first reference lock.")
-            return
-        if call_index == 1:
-            second_entered.set()
-        original_lock(repository, project_id)
-
-    monkeypatch.setattr(
-        SQLAlchemyLabTrackerRepository,
-        "lock_project_references",
-        coordinated_lock,
-    )
-    with ThreadPoolExecutor(max_workers=2) as executor:
-        first_future: Future[Any] = executor.submit(first)
-        assert first_locked.wait(timeout=10)
-        second_future: Future[Any] = executor.submit(second)
-        try:
-            assert second_entered.wait(timeout=10)
-            assert backend_pids[0] != backend_pids[1]
-            wait_until_blocked(
-                client,
-                blocked_pid=backend_pids[1],
-                expected_blocker_pid=backend_pids[0],
-            )
-        finally:
-            release_first.set()
-        return first_future.result(timeout=20), second_future.result(timeout=20)
-
-
 def _promote(client: TestClient, headers: dict[str, str], claim_id: str):
     return client.patch(f"/claims/{claim_id}", json={"status": "supported"}, headers=headers)
 
@@ -148,7 +88,7 @@ def test_analysis_delete_first_makes_concurrent_promotion_fail_for_lack_of_evide
     headers = postgres_admin_auth_headers
     analysis_id, claim_id = _proposed_claim_on_analysis(client, headers, "Delete wins")
 
-    deleted, promoted = _race(
+    deleted, promoted = race_project_writes(
         client,
         monkeypatch,
         lambda: client.delete(f"/analyses/{analysis_id}", headers=headers),
@@ -177,7 +117,7 @@ def test_claim_promotion_first_blocks_concurrent_analysis_delete(
     headers = postgres_admin_auth_headers
     analysis_id, claim_id = _proposed_claim_on_analysis(client, headers, "Promotion wins")
 
-    promoted, deleted = _race(
+    promoted, deleted = race_project_writes(
         client,
         monkeypatch,
         lambda: _promote(client, headers, claim_id),

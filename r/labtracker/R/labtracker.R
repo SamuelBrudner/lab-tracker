@@ -399,28 +399,24 @@ autotrack_status <- function() {
   .lt_abs_path(file)
 }
 
-# Numbered plots can leave extra pages from an earlier, longer run. Compare
-# the matching files at open and close, even when both saves are recent.
+# An empty device can leave a previous plot untouched. Compare files at
+# open and close for both plain names and numbered pages.
 .lt_pages <- function(path) {
-  if (!grepl("%", basename(path), fixed = TRUE)) return(NULL)
+  if (!grepl("%", basename(path), fixed = TRUE)) return(file.info(path, extra_cols = FALSE))
   names <- tryCatch(sprintf(basename(path), seq_len(.LT_MAX_PAGES)),
                     error = function(e) character())
-  if (!length(names)) return(NULL)
+  if (!length(names)) return(file.info(path, extra_cols = FALSE))
   folder <- dirname(path)
   files <- file.path(folder, intersect(names, list.files(folder, all.files = TRUE)))
   file.info(files, extra_cols = FALSE)
 }
 
 .lt_device_files <- function(record) {
-  path <- record$path
-  if (!is.null(record$pages)) {
-    after <- .lt_pages(path)
-    before <- record$pages[match(rownames(after), rownames(record$pages)), ]
-    changed <- is.na(before$size) | before$size != after$size |
-      before$mtime != after$mtime | before$ctime != after$ctime
-    return(rownames(after)[which(!after$isdir & changed)])
-  }
-  if (!dir.exists(path) && isTRUE(file.mtime(path) >= record$opened - 2)) path else character()
+  after <- .lt_pages(record$path)
+  before <- record$pages[match(rownames(after), rownames(record$pages)), ]
+  changed <- is.na(before$size) | before$size != after$size |
+    before$mtime != after$mtime | before$ctime != after$ctime
+  rownames(after)[which(!after$isdir & changed)]
 }
 
 # --- graphics devices ----------------------------------------------------------
@@ -451,7 +447,7 @@ autotrack_status <- function() {
       if (is.null(path)) {
         .lt_state$devices[[key]] <- NULL
       } else {
-        .lt_state$devices[[key]] <- list(path = path, device = device, opened = Sys.time(),
+        .lt_state$devices[[key]] <- list(path = path, device = device,
                                           pages = .lt_pages(path),
                                           suppressed = .lt_state$suppress > 0L)
       }
@@ -527,13 +523,28 @@ autotrack_status <- function() {
 .lt_make_ggsave <- function(original) {
   wrapper <- function() {
     caller <- parent.frame()
-    call <- sys.call()
+    call <- match.call()
     call[[1L]] <- original
+    # ggsave returns the template, even for devices we cannot trace (e.g.
+    # ragg). Snapshot the matching files before opening the device. Reuse
+    # the evaluated arguments so expressions such as tempfile() run once.
+    numbered <- NULL
+    if ("filename" %in% names(call)) {
+      call["filename"] <- list(filename)
+      if (is.character(filename) && length(filename) == 1L &&
+          grepl("%", basename(filename), fixed = TRUE)) {
+        if ("path" %in% names(call)) call["path"] <- list(path)
+        numbered <- tryCatch({
+          template <- .lt_abs_path(if (is.null(path)) filename else file.path(path, filename))
+          list(path = template, pages = .lt_pages(template))
+        }, error = function(e) NULL)
+      }
+    }
     .lt_state$suppress <- .lt_state$suppress + 1L
     if (.lt_state$suppress == 1L) .lt_state$suppressed_paths <- character()
     result <- tryCatch(eval(call, caller),
                        finally = .lt_state$suppress <- max(0L, .lt_state$suppress - 1L))
-    if (.lt_state$suppress == 0L) .lt_after_ggsave(result)
+    if (.lt_state$suppress == 0L) .lt_after_ggsave(result, numbered)
     invisible(result)
   }
   formals(wrapper) <- formals(original)
@@ -541,9 +552,11 @@ autotrack_status <- function() {
   wrapper
 }
 
-.lt_after_ggsave <- function(result) {
+.lt_after_ggsave <- function(result, numbered) {
   tryCatch({
-    paths <- if (is.character(result) && length(result) == 1L && !is.na(result)) {
+    paths <- if (!is.null(numbered)) {
+      .lt_device_files(numbered)
+    } else if (is.character(result) && length(result) == 1L && !is.na(result)) {
       .lt_abs_path(result)
     } else {
       unique(.lt_state$suppressed_paths)

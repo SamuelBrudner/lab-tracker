@@ -1,11 +1,10 @@
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
-from sqlalchemy import create_engine, event
-from sqlalchemy.orm import sessionmaker
+from sqlalchemy import event
 
-from lab_tracker.db import Base
 from lab_tracker.db_models import DatasetFileModel, DatasetModel, UserModel
 from lab_tracker.member_onboarding import ALIGNMENT_MODE_KEY
 from lab_tracker.models import (
@@ -51,19 +50,6 @@ from lab_tracker.sqlalchemy_repository import SQLAlchemyLabTrackerRepository
 
 def _ts(offset_seconds: int = 0) -> datetime:
     return datetime(2026, 2, 7, tzinfo=timezone.utc) + timedelta(seconds=offset_seconds)
-
-
-@pytest.fixture()
-def db_session():
-    engine = create_engine("sqlite+pysqlite:///:memory:", future=True)
-    Base.metadata.create_all(bind=engine)
-    session_factory = sessionmaker(bind=engine, autoflush=False, autocommit=False, future=True)
-    session = session_factory()
-    try:
-        yield session
-    finally:
-        session.close()
-        engine.dispose()
 
 
 def _add_user(db_session, user_id, username: str) -> None:  # noqa: ANN001
@@ -115,6 +101,11 @@ def test_project_repository_crud(db_session):
     repo.commit()
     assert repo.projects.get(project.project_id) == project
     assert repo.projects.list() == [project]
+    project = project.model_copy(update={"description": "Revised", "updated_at": _ts(1)})
+    repo.projects.save(project)
+    repo.commit()
+    db_session.expire_all()
+    assert repo.projects.get(project.project_id) == project
     deleted = repo.projects.delete(project.project_id)
     repo.commit()
     assert deleted == project
@@ -702,48 +693,50 @@ def test_note_repository_list_batches_child_queries(db_session):
     )
     repo.projects.save(project)
     db_session.flush()
-    for index in range(2):
-        repo.notes.save(
-            Note(
-                note_id=uuid4(),
-                project_id=project.project_id,
-                raw_content=f"note {index}",
-                targets=[
-                    EntityRef(
-                        entity_type=EntityType.PROJECT,
-                        entity_id=project.project_id,
-                    )
-                ],
-                status=NoteStatus.STAGED,
-                created_at=_ts(index + 1),
-                updated_at=_ts(index + 1),
+    expected = {}
+
+    def add_notes(start, stop):
+        for index in range(start, stop):
+            targets = (
+                [EntityRef(entity_type=EntityType.DATASET, entity_id=uuid4())] if index % 3 else []
             )
-        )
-    repo.commit()
+            note_id = uuid4()
+            expected[note_id] = targets
+            repo.notes.save(
+                Note(
+                    note_id=note_id,
+                    project_id=project.project_id,
+                    raw_content=f"note {index}",
+                    targets=targets,
+                    status=NoteStatus.STAGED,
+                    created_at=_ts(index + 1),
+                    updated_at=_ts(index + 1),
+                )
+            )
+        repo.commit()
 
-    select_count = 0
+    def read_page():
+        reads = 0
 
-    def before_cursor_execute(
-        conn,
-        cursor,
-        statement,
-        parameters,
-        context,
-        executemany,
-    ):
-        nonlocal select_count
-        if statement.lstrip().upper().startswith("SELECT"):
-            select_count += 1
+        def count_reads(_conn, _cursor, statement, *_args):
+            nonlocal reads
+            if statement.lstrip().upper().startswith("SELECT"):
+                reads += 1
 
-    engine = db_session.get_bind()
-    event.listen(engine, "before_cursor_execute", before_cursor_execute)
-    try:
-        notes = repo.notes.list()
-    finally:
-        event.remove(engine, "before_cursor_execute", before_cursor_execute)
+        engine = db_session.get_bind()
+        event.listen(engine, "before_cursor_execute", count_reads)
+        try:
+            notes = repo.notes.list()
+        finally:
+            event.remove(engine, "before_cursor_execute", count_reads)
+        assert len(notes) == len(expected)
+        assert {note.note_id: note.targets for note in notes} == expected
+        return reads
 
-    assert len(notes) == 2
-    assert select_count == 2
+    add_notes(0, 3)
+    small_page_reads = read_page()
+    add_notes(3, 30)
+    assert read_page() <= small_page_reads
 
 
 def test_query_notes_filters_by_target(db_session):
@@ -1146,7 +1139,22 @@ def test_query_datasets_dataset_files_and_note_targets_use_focused_repository_pa
     assert note_target_ids == [repo.notes.list()[0].note_id]
 
 
-def test_query_analyses_claims_and_visualizations_apply_focused_filters(db_session):
+@dataclass(frozen=True)
+class LinkedEvidence:
+    repo: SQLAlchemyLabTrackerRepository
+    owner_user_id: UUID
+    other_user_id: UUID
+    question: Question
+    joined_analysis: Analysis
+    supported_claim: Claim
+    other_claim: Claim
+    linked_visualization: Visualization
+    claim_edge: ClaimEdge
+
+
+@pytest.fixture()
+def evidence(db_session) -> LinkedEvidence:
+    """Two creators have separate claims and figures, but one analysis uses both datasets."""
     repo = SQLAlchemyLabTrackerRepository(db_session)
     owner_user_id = uuid4()
     other_user_id = uuid4()
@@ -1169,62 +1177,32 @@ def test_query_analyses_claims_and_visualizations_apply_focused_filters(db_sessi
         created_at=_ts(1),
         updated_at=_ts(1),
     )
-    dataset_one = Dataset(
-        dataset_id=uuid4(),
-        project_id=project.project_id,
-        commit_hash="dataset-commit-1",
-        primary_question_id=question.question_id,
-        question_links=[
+
+    def dataset(sequence: int, owner: UUID, legacy_creator: str) -> Dataset:
+        links = [
             QuestionLink(
                 question_id=question.question_id,
                 role=QuestionLinkRole.PRIMARY,
                 outcome_status=OutcomeStatus.SUPPORTS,
             )
-        ],
-        commit_manifest=DatasetCommitManifest(
-            files=[],
-            question_links=[
-                QuestionLink(
-                    question_id=question.question_id,
-                    role=QuestionLinkRole.PRIMARY,
-                    outcome_status=OutcomeStatus.SUPPORTS,
-                )
-            ],
-        ),
-        status=DatasetStatus.COMMITTED,
-        created_by=str(other_user_id),
-        created_by_user_id=owner_user_id,
-        created_at=_ts(2),
-        updated_at=_ts(2),
-    )
-    dataset_two = Dataset(
-        dataset_id=uuid4(),
-        project_id=project.project_id,
-        commit_hash="dataset-commit-2",
-        primary_question_id=question.question_id,
-        question_links=[
-            QuestionLink(
-                question_id=question.question_id,
-                role=QuestionLinkRole.PRIMARY,
-                outcome_status=OutcomeStatus.SUPPORTS,
-            )
-        ],
-        commit_manifest=DatasetCommitManifest(
-            files=[],
-            question_links=[
-                QuestionLink(
-                    question_id=question.question_id,
-                    role=QuestionLinkRole.PRIMARY,
-                    outcome_status=OutcomeStatus.SUPPORTS,
-                )
-            ],
-        ),
-        status=DatasetStatus.COMMITTED,
-        created_by="legacy-dataset-two",
-        created_by_user_id=other_user_id,
-        created_at=_ts(3),
-        updated_at=_ts(3),
-    )
+        ]
+        return Dataset(
+            dataset_id=uuid4(),
+            project_id=project.project_id,
+            commit_hash=f"dataset-commit-{sequence}",
+            primary_question_id=question.question_id,
+            question_links=links,
+            commit_manifest=DatasetCommitManifest(files=[], question_links=links),
+            status=DatasetStatus.COMMITTED,
+            created_by=legacy_creator,
+            created_by_user_id=owner,
+            created_at=_ts(sequence + 1),
+            updated_at=_ts(sequence + 1),
+        )
+
+    # The legacy strings deliberately disagree with the canonical user IDs.
+    dataset_one = dataset(1, owner_user_id, str(other_user_id))
+    dataset_two = dataset(2, other_user_id, "legacy-dataset-two")
     joined_analysis = Analysis(
         analysis_id=uuid4(),
         project_id=project.project_id,
@@ -1321,55 +1299,77 @@ def test_query_analyses_claims_and_visualizations_apply_focused_filters(db_sessi
     repo.visualizations.save(other_visualization)
     repo.commit()
 
-    analyses, total_analyses = repo.query_analyses(
-        question_id=question.question_id,
-        status=AnalysisStatus.COMMITTED.value,
-        created_by=str(owner_user_id),
-        limit=10,
-        offset=0,
-    )
-    claims, total_claims = repo.query_claims(
-        project_id=project.project_id,
-        dataset_id=dataset_one.dataset_id,
-        analysis_id=joined_analysis.analysis_id,
-        limit=10,
-        offset=0,
-    )
-    created_claims, created_total_claims = repo.query_claims(
-        project_id=project.project_id,
-        created_by=str(other_user_id),
-        limit=10,
-        offset=0,
-    )
-    visualizations, total_visualizations = repo.query_visualizations(
-        project_id=project.project_id,
-        analysis_id=joined_analysis.analysis_id,
-        claim_id=supported_claim.claim_id,
-        limit=10,
-        offset=0,
-    )
-    claim_edges, total_claim_edges = repo.query_claim_edges(
-        project_id=project.project_id,
-        claim_id=supported_claim.claim_id,
-        limit=10,
-        offset=0,
+    return LinkedEvidence(
+        repo=repo,
+        owner_user_id=owner_user_id,
+        other_user_id=other_user_id,
+        question=question,
+        joined_analysis=joined_analysis,
+        supported_claim=supported_claim,
+        other_claim=other_claim,
+        linked_visualization=linked_visualization,
+        claim_edge=claim_edge,
     )
 
-    assert total_analyses == 1
-    assert [item.analysis_id for item in analyses] == [joined_analysis.analysis_id]
-    assert total_claims == 1
-    assert [item.claim_id for item in claims] == [supported_claim.claim_id]
-    assert claims[0].external_citations == supported_claim.external_citations
-    assert created_total_claims == 1
-    assert [item.claim_id for item in created_claims] == [other_claim.claim_id]
-    assert total_visualizations == 1
-    assert [item.viz_id for item in visualizations] == [linked_visualization.viz_id]
-    assert visualizations[0].dataset_ids == sorted(
-        [dataset_one.dataset_id, dataset_two.dataset_id],
-        key=str,
+
+def test_analysis_query_counts_a_multi_dataset_analysis_once(evidence):
+    analyses, total = evidence.repo.query_analyses(
+        question_id=evidence.question.question_id,
+        status=AnalysisStatus.COMMITTED.value,
+        created_by=str(evidence.owner_user_id),
+        limit=1,
+        offset=0,
     )
-    assert total_claim_edges == 1
-    assert claim_edges == [claim_edge]
+    assert total == 1
+    assert [item.analysis_id for item in analyses] == [evidence.joined_analysis.analysis_id]
+
+
+def test_claim_query_by_support_preserves_external_citations(evidence):
+    claims, total = evidence.repo.query_claims(
+        project_id=evidence.question.project_id,
+        dataset_id=evidence.supported_claim.supported_by_dataset_ids[0],
+        analysis_id=evidence.joined_analysis.analysis_id,
+        limit=1,
+        offset=0,
+    )
+    assert total == 1
+    assert [item.claim_id for item in claims] == [evidence.supported_claim.claim_id]
+    assert claims[0].external_citations == evidence.supported_claim.external_citations
+
+
+def test_claim_query_resolves_creator_from_supporting_evidence(evidence):
+    claims, total = evidence.repo.query_claims(
+        project_id=evidence.question.project_id,
+        created_by=str(evidence.other_user_id),
+        limit=1,
+        offset=0,
+    )
+    assert total == 1
+    assert [item.claim_id for item in claims] == [evidence.other_claim.claim_id]
+
+
+def test_visualization_query_by_claim_includes_all_analysis_datasets(evidence):
+    visualizations, total = evidence.repo.query_visualizations(
+        project_id=evidence.question.project_id,
+        analysis_id=evidence.joined_analysis.analysis_id,
+        claim_id=evidence.supported_claim.claim_id,
+        limit=1,
+        offset=0,
+    )
+    assert total == 1
+    assert [item.viz_id for item in visualizations] == [evidence.linked_visualization.viz_id]
+    assert visualizations[0].dataset_ids == sorted(evidence.joined_analysis.dataset_ids, key=str)
+
+
+def test_claim_edge_query_preserves_the_direction_of_refutation(evidence):
+    edges, total = evidence.repo.query_claim_edges(
+        project_id=evidence.question.project_id,
+        claim_id=evidence.supported_claim.claim_id,
+        limit=1,
+        offset=0,
+    )
+    assert total == 1
+    assert edges == [evidence.claim_edge]
 
 
 def test_query_entity_versions_filters_by_entity_and_change_set(db_session):

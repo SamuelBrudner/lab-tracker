@@ -11,14 +11,13 @@ const { useCallback, useEffect, useRef, useState } = React;
 // Owning the imperative media lifecycle here keeps it out of the data
 // controller and out of the view. canEditDraft is supplied by the workflow so
 // a mid-recording status change can auto-release the microphone.
-function useReviewDictation({ changeSetId, spokenReview, canEditDraft, setFlash }) {
+function useReviewDictation({ spokenReview, canEditDraft, setFlash }) {
   const [speechStatus, setSpeechStatus] = useState("idle");
   const [reviseAudio, setReviseAudio] = useState(null);
   const [reviseFeedback, setReviseFeedback] = useState("");
   const [reviseAttachments, setReviseAttachments] = useState([]);
 
   const speechUtteranceRef = useRef(null);
-  const previousChangeSetIdRef = useRef(changeSetId);
 
   const speechSupported = canSpeakReview();
 
@@ -39,30 +38,15 @@ function useReviewDictation({ changeSetId, spokenReview, canEditDraft, setFlash 
 
   useEffect(() => () => stopSpeech(false), [stopSpeech]);
 
-  const clearReviseAudio = useCallback(() => {
-    setReviseAudio((current) => {
-      if (current?.url) {
-        URL.revokeObjectURL(current.url);
-      }
-      return null;
-    });
-  }, []);
+  const clearReviseAudio = useCallback(() => setReviseAudio(null), []);
 
-  const resetReviseInputs = useCallback(() => {
-    setReviseFeedback("");
-    setReviseAttachments([]);
-    clearReviseAudio();
-  }, [clearReviseAudio]);
-
-  // Drop the dictation inputs on a genuine route switch so a previous draft's
-  // in-progress feedback never carries into the next one. Same-id reloads keep
-  // the current edits, matching the data controller's reset behavior.
-  useEffect(() => {
-    if (previousChangeSetIdRef.current !== changeSetId) {
-      previousChangeSetIdRef.current = changeSetId;
-      resetReviseInputs();
-    }
-  }, [changeSetId, resetReviseInputs]);
+  // This callback captures the inputs sent with one request. A newer edit,
+  // replacement recording or added file belongs to the next request.
+  function clearSubmittedInputs() {
+    setReviseFeedback(current => current === reviseFeedback ? "" : current);
+    setReviseAudio(current => current === reviseAudio ? null : current);
+    setReviseAttachments(current => current.filter(file => !reviseAttachments.includes(file)));
+  }
 
   useEffect(
     () => () => {
@@ -79,12 +63,7 @@ function useReviewDictation({ changeSetId, spokenReview, canEditDraft, setFlash 
     // Narration and dictation share the audio channel; stop the former first.
     beforeStart: () => stopSpeech(),
     onRecorded: (file, blob) => {
-      setReviseAudio((current) => {
-        if (current?.url) {
-          URL.revokeObjectURL(current.url);
-        }
-        return { file, url: URL.createObjectURL(blob) };
-      });
+      setReviseAudio({ file, url: URL.createObjectURL(blob) });
     },
     setFlash,
   });
@@ -153,7 +132,7 @@ function useReviewDictation({ changeSetId, spokenReview, canEditDraft, setFlash 
     clearReviseAudio,
     handleAttachmentChange,
     removeAttachment,
-    resetReviseInputs,
+    clearSubmittedInputs,
   };
 }
 

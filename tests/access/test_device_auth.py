@@ -3,13 +3,12 @@
 from __future__ import annotations
 
 import threading
-from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
 from uuid import uuid4
 
 import pytest
-from sqlalchemy import create_engine, select
+from sqlalchemy import select
 from sqlalchemy.orm import Session, sessionmaker
 
 from lab_tracker.auth import (
@@ -26,20 +25,6 @@ from lab_tracker.auth import (
 )
 from lab_tracker.db_models import DeviceEnrollmentModel, DeviceTokenModel, UserModel
 from lab_tracker.errors import NotFoundError, PermissionDeniedError, ValidationError
-
-
-@pytest.fixture()
-def session_factory(migrated_sqlite_database_url: str) -> Iterator[sessionmaker[Session]]:
-    engine = create_engine(
-        migrated_sqlite_database_url,
-        future=True,
-        connect_args={"check_same_thread": False},
-    )
-    factory = sessionmaker(bind=engine, expire_on_commit=False, future=True)
-    try:
-        yield factory
-    finally:
-        engine.dispose()
 
 
 def _create_user(session_factory: sessionmaker[Session]) -> str:

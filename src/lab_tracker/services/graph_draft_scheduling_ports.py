@@ -121,6 +121,10 @@ class SchedulingProvenanceLinks(Protocol):
 class BatchSettingsStore(Protocol):
     def save(self, settings: GraphDraftBatchSettings) -> None: ...
 
+    def update_if_current(
+        self, entity: GraphDraftBatchSettings, *, expected_updated_at: datetime
+    ) -> bool: ...
+
 
 class BatchRunStore(Protocol):
     def get(self, run_id: UUID) -> GraphDraftBatchRun | None: ...

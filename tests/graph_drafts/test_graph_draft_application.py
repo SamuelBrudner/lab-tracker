@@ -25,7 +25,7 @@ from lab_tracker.models import (
     utc_now,
 )
 from lab_tracker.services.graph_draft_applier import GraphPatchApplier
-from tests.support.drafts_records import (
+from tests.graph_drafts.record_helpers import (
     dead_end_fields,
     make_change_set,
     make_operation,

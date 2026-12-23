@@ -1,20 +1,24 @@
-"""MCP decision-context tool forwards person/window scope (review finding M37)."""
+"""Decision context through the registered tool, including viewer and time limits."""
 
 from __future__ import annotations
 
 import json
 import uuid
+from datetime import timedelta
 
 import httpx
 import pytest
 from fastapi.testclient import TestClient
 
+from lab_tracker.auth import utc_now
+from lab_tracker.decision_context_constants import TASK_KIND_VALUES
 from lab_tracker.mcp_api_client import (
     LabTrackerAPIClient,
     LabTrackerAPIValidationError,
     MCPSettings,
 )
 from lab_tracker.mcp_tools import read as read_tools
+from tests.support.mcp import _json_response, call_data_tool, call_tool
 
 AUTHOR_ID = "123e4567-e89b-12d3-a456-426614174000"
 FAR_FUTURE = "2999-01-01T00:00:00+00:00"
@@ -29,6 +33,12 @@ def _capturing_client(bodies: list[dict[str, object]]) -> LabTrackerAPIClient:
         MCPSettings(base_url="http://testserver"),
         transport=httpx.MockTransport(handler),
     )
+
+
+def test_get_decision_context_docstring_lists_all_task_kinds() -> None:
+    doc = read_tools.lab_tracker_get_decision_context.__doc__ or ""
+    for value in TASK_KIND_VALUES:
+        assert value in doc, f"task_kind {value!r} missing from get_decision_context docstring"
 
 
 def test_tool_forwards_created_by_since_until(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -113,7 +123,7 @@ def test_tool_returns_structured_error_for_invalid_scope(
 def test_progress_review_through_mcp_is_person_and_window_scoped(
     client: TestClient,
     admin_auth_headers: dict[str, str],
-    monkeypatch: pytest.MonkeyPatch,
+    ask,
 ) -> None:
     project_id = client.post(
         "/projects", json={"name": "MCP briefing project"}, headers=admin_auth_headers
@@ -127,24 +137,9 @@ def test_progress_review_through_mcp_is_person_and_window_scoped(
     note_id = note_response.json()["data"]["note_id"]
     author = client.get("/auth/me", headers=admin_auth_headers).json()["data"]["user_id"]
 
-    def bridge_to_application(request: httpx.Request) -> httpx.Response:
-        response = client.request(
-            request.method,
-            request.url.path,
-            json=json.loads(request.content) if request.content else None,
-            headers=admin_auth_headers,
-        )
-        return httpx.Response(response.status_code, json=response.json())
-
-    api_client = LabTrackerAPIClient(
-        MCPSettings(base_url="http://testserver"),
-        transport=httpx.MockTransport(bridge_to_application),
-    )
-    read_tools.close_cached_read_client()
-    monkeypatch.setattr(read_tools, "client_from_env", lambda: api_client)
-
-    def briefing(**scope: str) -> dict[str, object]:
-        payload = read_tools.lab_tracker_get_decision_context(
+    def briefing(**scope: str):
+        payload = ask(
+            "lab_tracker_get_decision_context",
             task_kind="progress_review",
             query="What did this person do since the last meeting?",
             project_id=project_id,
@@ -158,13 +153,158 @@ def test_progress_review_through_mcp_is_person_and_window_scoped(
         assert isinstance(data, dict)
         return data
 
-    try:
-        in_window = briefing(created_by=author, since="2025-07-01T00:00:00+00:00")
-        after_window = briefing(created_by=author, since=FAR_FUTURE)
-        other_person = briefing(created_by=str(uuid.UUID(int=99)))
-    finally:
-        read_tools.close_cached_read_client()
+    in_window = briefing(created_by=author, since="2025-07-01T00:00:00+00:00")
+    after_window = briefing(created_by=author, since=FAR_FUTURE)
+    other_person = briefing(created_by=str(uuid.UUID(int=99)))
 
     assert note_id in {note["note_id"] for note in in_window["notes"]}
     assert after_window["notes"] == []
     assert other_person["notes"] == []
+
+
+def test_decision_context_posts_to_api_route() -> None:
+    requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        assert request.url.path == "/assistant/decision-context"
+        assert request.headers["x-labtracker-surface"] == "mcp"
+        body = json.loads(request.content.decode("utf-8"))
+        assert body == {
+            "task_kind": "research_writing",
+            "query": "baseline controls",
+            "project_id": "project-1",
+            "limit": 5,
+        }
+        return _json_response(
+            200,
+            {
+                "data": {
+                    "task_kind": "research_writing",
+                    "query": "baseline controls",
+                },
+                "meta": {"limit": 5},
+            },
+        )
+
+    client = LabTrackerAPIClient(
+        MCPSettings(base_url="http://testserver"),
+        transport=httpx.MockTransport(handler),
+    )
+
+    try:
+        payload = client.get_decision_context(
+            task_kind="research_writing",
+            query="baseline controls",
+            project_id="project-1",
+            limit=5,
+        )
+    finally:
+        client.close()
+
+    assert payload["data"]["task_kind"] == "research_writing"
+    assert len(requests) == 1
+
+
+def test_read_only_viewer_lpat_reaches_decision_context_through_mcp_tool(
+    client: TestClient,
+    scoped_project_member,
+) -> None:
+    issued = client.post(
+        "/auth/tokens",
+        json={
+            "label": "MCP decision context",
+            "role": "viewer",
+            "read_only": True,
+            "scope": "all",
+            "expires_at": (utc_now() + timedelta(days=7)).isoformat(),
+        },
+        headers=scoped_project_member.member_headers,
+    )
+    assert issued.status_code == 201, issued.text
+    issued_token = issued.json()["data"]
+    assert issued_token["role"] == "viewer"
+    assert issued_token["read_only"] is True
+    assert issued_token["scope"] == "all"
+    token = {"Authorization": f"Bearer {issued_token['secret']}"}
+    args = {"task_kind": "summary", "query": "MCP scoped context"}
+    payload = call_data_tool(
+        client,
+        token,
+        "lab_tracker_get_decision_context",
+        project_id=scoped_project_member.visible_project_id,
+        **args,
+    )
+    assert (
+        payload["data"]["scope"]["project"]["project_id"]
+        == scoped_project_member.visible_project_id
+    )
+    assert payload["next_action"]["action"] == "suggest_orientation_checkpoint"
+    assert "View project orientation" in payload["next_action"]["reason"]
+
+    denied = call_tool(
+        client,
+        token,
+        "lab_tracker_get_decision_context",
+        project_id=scoped_project_member.hidden_project_id,
+        **args,
+    )
+    assert denied["error"]["status_code"] == 403
+    assert denied["data"] is None
+
+
+def test_decision_context_returns_unavailable_when_api_read_fails() -> None:
+    client = LabTrackerAPIClient(
+        MCPSettings(base_url="http://testserver"),
+        transport=httpx.MockTransport(
+            lambda request: _json_response(503, {"error": {"message": "offline"}})
+        ),
+    )
+
+    try:
+        payload = client.get_decision_context(
+            task_kind="research_writing",
+            query="baseline",
+            project_id="project-1",
+        )
+    finally:
+        client.close()
+
+    assert payload["error"]["code"] == "lab_tracker_unavailable"
+    assert payload["error"]["message"].startswith("Lab Tracker unavailable")
+    assert payload["next_action"]["action"] == "proceed_without_graph_context"
+    assert "offline" in payload["error"]["detail"]
+
+
+def test_decision_context_preserves_validation_error_details() -> None:
+    client = LabTrackerAPIClient(
+        MCPSettings(base_url="http://testserver"),
+        transport=httpx.MockTransport(
+            lambda request: _json_response(
+                422,
+                {
+                    "error": {
+                        "code": "request_validation_error",
+                        "message": "Request validation failed.",
+                        "issues": [{"field": "limit", "message": "Input should be <= 50"}],
+                    }
+                },
+            )
+        ),
+    )
+
+    try:
+        with pytest.raises(LabTrackerAPIValidationError) as exc_info:
+            client.get_decision_context(
+                task_kind="research_writing",
+                query="baseline",
+                project_id="project-1",
+            )
+    finally:
+        client.close()
+
+    exc = exc_info.value
+    assert exc.status_code == 422
+    assert exc.code == "request_validation_error"
+    assert exc.issues == [{"field": "limit", "message": "Input should be <= 50"}]
+    assert "limit: Input should be <= 50" in str(exc)

@@ -14,7 +14,7 @@ import uuid
 from collections.abc import Callable, Iterable, Mapping
 from contextlib import suppress
 from contextvars import ContextVar
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -35,7 +35,6 @@ from lab_tracker_client.client import (
     MAX_PAGE_SIZE,
     EntityRef,
     LabTracker,
-    LTAPIError,
     LTConflictError,
     LTError,
     LTRecord,
@@ -782,7 +781,7 @@ def _capture_saved_figure(
             )
             preview = prepare_preview()
             try:
-                return _deliver_capture(
+                delivered = _deliver_capture(
                     resolved_client,
                     project_id=resolved_project_id,
                     kind=kind,
@@ -795,41 +794,44 @@ def _capture_saved_figure(
             except Exception as exc:
                 if not _is_transport_failure(exc):
                     raise
-                # The server never answered the upload: keep the capture in the
-                # checkout's outbox so `lt outbox sync` (or the scheduled watch
-                # run) delivers it later instead of losing the save.
-                _trip_circuit(endpoint_key, str(exc))
-                queued = _queue_capture_offline(
-                    path=resolved_path,
-                    kind=kind,
-                    project_id=resolved_project_id,
-                    session=session,
-                    client_capture_id=client_capture_id,
-                    content_hash=content_hash,
-                    metadata=base_metadata,
-                    reason=str(exc),
-                    preview=preview,
-                    preview_max_bytes=preview_max_bytes,
-                    in_memory=payload is not None,
-                    revision_id=revision_id,
-                    source_uri=source_uri,
+                delivered = FigureCaptureResult(
+                    **{**result_defaults, "reason": "capture_failed", "errors": [str(exc)]}
                 )
-                if queued is None:
-                    raise
-                _warn_once(
-                    f"queued:{endpoint_key}",
-                    f"Lab Tracker is unreachable ({exc}); the {kind} capture was queued "
-                    f"in {queued.parent} for a later `lt outbox sync`.",
-                )
-                return FigureCaptureResult(
-                    **{
-                        **result_defaults,
-                        "action": "queued",
-                        "reason": "offline_queued",
-                        "errors": [str(exc)],
-                        "queued_event": str(queued),
-                    }
-                )
+            if delivered.action != "failed":
+                return delivered
+            # A connection can drop during either the upload or a later update
+            # to a staged note. Both retries use the same captured bytes and ID.
+            error = delivered.errors[0]
+            _trip_circuit(endpoint_key, error)
+            queued = _queue_capture_offline(
+                path=resolved_path,
+                kind=kind,
+                project_id=resolved_project_id,
+                session=session,
+                client_capture_id=client_capture_id,
+                content_hash=content_hash,
+                metadata=base_metadata,
+                reason=error,
+                preview=preview,
+                preview_max_bytes=preview_max_bytes,
+                in_memory=payload is not None,
+                revision_id=revision_id,
+                source_uri=source_uri,
+            )
+            if queued is None:
+                _warn_once(f"capture-failed:{error}", f"Lab Tracker figure capture failed: {error}")
+                return delivered
+            _warn_once(
+                f"queued:{endpoint_key}",
+                f"Lab Tracker is unreachable ({error}); the {kind} capture was queued "
+                f"in {queued.parent} for a later `lt outbox sync`.",
+            )
+            return replace(
+                delivered,
+                action="queued",
+                reason="offline_queued",
+                queued_event=str(queued),
+            )
         finally:
             if close_client:
                 resolved_client.close()
@@ -1186,12 +1188,12 @@ def _coalesced_result(
             str(note.id), merged_metadata, status="staged", timeout=timeout
         )
     except Exception as exc:
-        if _is_transport_failure(exc):
-            _trip_circuit(_capture_endpoint_key(client), str(exc))
+        if not _is_transport_failure(exc):
+            raise
         return FigureCaptureResult(
             **{
                 **result_defaults,
-                "action": "coalesced",
+                "action": "failed",
                 "metadata": merged_metadata,
                 "note": note,
                 "no_preview": no_preview,
@@ -1919,12 +1921,19 @@ def _credential_free_repo_remote(remote: str) -> str:
 def _is_transport_failure(exc: BaseException) -> bool:
     current: BaseException | None = exc
     while current is not None:
-        if isinstance(current, (httpx.ConnectError, httpx.TimeoutException)):
+        # Authentication errors can mention the "connection profile".
+        # Only actual network failures can authorize a later offline retry.
+        if isinstance(
+            current,
+            (
+                httpx.NetworkError,
+                httpx.TimeoutException,
+                httpx.RemoteProtocolError,
+                httpx.ProxyError,
+            ),
+        ):
             return True
-        current = current.__cause__ or current.__context__
-    if isinstance(exc, LTAPIError):
-        text = str(exc).lower()
-        return "connect" in text or "timeout" in text or "timed out" in text
+        current = current.__cause__
     return False
 
 

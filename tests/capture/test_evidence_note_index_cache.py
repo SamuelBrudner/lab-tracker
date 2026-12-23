@@ -12,17 +12,16 @@ import json
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 import httpx
 import pytest
 
 import lab_tracker_client.evidence_index as evidence_index_module
 from lab_tracker_client import LabTracker
-from lab_tracker_client.evidence_index import (
-    CachedEvidenceNoteIndex,
-    evidence_index_cache_dir,
-)
+from lab_tracker_client.evidence_index import evidence_index_cache_dir
 from lab_tracker_client.watch import init_config, read_event, scan_watch, sync_outbox
+from tests.support.capture import in_process_tracker
 
 PROJECT_ID = "11111111-1111-4111-8111-111111111111"
 BASE_TIME = datetime(2026, 9, 1, 12, 0, tzinfo=timezone.utc)
@@ -139,7 +138,7 @@ def test_second_load_refreshes_incrementally_instead_of_relisting(tmp_path: Path
         refresh_requests = server.list_requests()
         new_hit = second.get(("local-folder", "new-file", "new-hash"))
 
-    assert isinstance(first, CachedEvidenceNoteIndex)
+    assert first.get(("local-folder", "file-449", "hash-449")).id == "note-450"
     assert full_listing == 3  # 451 notes in 200-record pages
     assert len(refresh_requests) == 1
     since = _parse(refresh_requests[0].url.params["since"])
@@ -166,7 +165,7 @@ def test_cached_hit_is_verified_with_a_narrow_server_lookup(tmp_path: Path) -> N
     assert hit is not None
     assert hit["note_id"] == "note-6"
     assert hit["raw_content"] == "x" * 64  # a full record, not a cache stub
-    assert again is hit
+    assert again == hit
     assert miss is None
     lookups = server.list_requests()
     assert len(lookups) == 1
@@ -330,31 +329,46 @@ def test_cache_round_trip_against_the_real_notes_api(
         assert response.status_code == 201, response.text
         return response.json()["data"]
 
-    def forward(request: httpx.Request) -> httpx.Response:
-        response = client.request(
-            request.method,
-            request.url.path,
-            params=request.url.params,
-            content=request.content,
-            headers={**admin_auth_headers, "content-type": request.headers.get("content-type", "")},
-        )
-        return httpx.Response(response.status_code, content=response.content)
-
-    first_note = create_note("one")
+    # A real older note falls outside the next incremental refresh. Its
+    # content must still be returned, including after a client restart.
+    with patch("lab_tracker.models.datetime", wraps=datetime) as clock:
+        clock.now.return_value = datetime.now(timezone.utc) - timedelta(days=1)
+        first_note = create_note("one")
+    create_note("later")
     cache_dir = tmp_path / "cache"
-    with LabTracker(base_url="http://testserver", transport=httpx.MockTransport(forward)) as lt:
+    with in_process_tracker(client, admin_auth_headers) as lt:
         lt.build_evidence_note_index(project_id=project_id, cache_dir=cache_dir)
-        second_note = create_note("two")
+    second_note = create_note("two")
+    with in_process_tracker(client, admin_auth_headers) as lt:
         index = lt.build_evidence_note_index(project_id=project_id, cache_dir=cache_dir)
-        assert isinstance(index, CachedEvidenceNoteIndex)
         fresh = index.get(("local-folder", "two", "hash-two"))
-        # Both notes fall inside the refresh overlap, so drop the listed records
-        # to force the first key down the server-verification path.
-        index._fresh.clear()
         verified = index.get(("local-folder", "one", "hash-one"))
-        index._fresh.clear()
         missing = index.get(("local-folder", "one", "other-hash"))
 
     assert fresh is not None and fresh["note_id"] == second_note["note_id"]
     assert verified is not None and verified["note_id"] == first_note["note_id"]
+    assert verified["raw_content"] == "evidence one"
     assert missing is None
+
+
+def test_repeat_imports_find_the_original_until_it_is_removed(tmp_path):
+    server = FakeNotesServer()
+    key = ("local-folder", "data.csv", "sample-hash")
+    original = server.add_note(created_at=BASE_TIME, evidence=key, note_id="original")
+    server.add_note(created_at=BASE_TIME + timedelta(hours=1))
+    with _client(server) as tracker:
+
+        def hit():
+            index = tracker.build_evidence_note_index(project_id=PROJECT_ID, cache_dir=tmp_path)
+            return index.get(key).id
+
+        assert hit() == "original"
+        server.add_note(
+            created_at=BASE_TIME + timedelta(hours=2), evidence=key, note_id="duplicate"
+        )
+        assert hit() == "original"
+        server.notes.remove(original)
+        assert hit() == "duplicate"
+        server.add_note(created_at=BASE_TIME + timedelta(hours=4))
+        assert hit() == "duplicate"
+        assert hit() == "duplicate"

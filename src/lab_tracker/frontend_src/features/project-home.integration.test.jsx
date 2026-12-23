@@ -1,10 +1,13 @@
 import * as React from "react";
+import {
+  button, change, click, field, firstProject, fixtureId, openWorkspace, secondProject,
+} from "../test/workspace.jsx";
 import { emptyRoster, emptyWorkspace, emptySummary, mobilePanels } from "../test/background.js";
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { App } from "../app-shell.jsx";
 import { buildApiPath } from "../shared/api.js";
 import { TOKEN_STORAGE_KEY } from "../shared/constants.js";
-import { installAppFetchMock } from "../test/utils.js";
+import { errorResponse, installAppFetchMock } from "../test/utils.js";
 import {
   activeSessionsPath,
   apiResponse,
@@ -375,4 +378,109 @@ describe("Project selection and access", () => {
     expect(urls).not.toContain(buildApiPath("/sessions", { project_id: "project-1", limit: 200, offset: 0 }));
     expect(urls.some((url) => url.startsWith("/visualizations?project_id="))).toBe(false);
   });
+});
+
+it("retries an unconfirmed project without duplicating it and allows a new identical project", async () => {
+  const projects = [firstProject, secondProject];
+  const received = new Map();
+  let dropReply = true;
+  await openWorkspace([
+    ...emptyWorkspace(fixtureId(2)),
+    ...emptyWorkspace(fixtureId(3)),
+    { match: /^\/projects\?/, response: () => paged(projects) },
+    {
+      match: "/projects",
+      method: "POST",
+      response: ({ init }) => {
+        const { name, client_capture_id: key } = JSON.parse(init.body);
+        if (!key || !received.has(key)) {
+          const created = project(fixtureId(projects.length), name);
+          projects.push(created);
+          received.set(key, created);
+        }
+        if (dropReply) {
+          dropReply = false;
+          throw new TypeError("Network unavailable");
+        }
+        return apiResponse(received.get(key));
+      },
+    },
+  ]);
+  change("Name", "New project");
+  await waitFor(() => expect(button("Create project")).toBeEnabled());
+  click("Create project");
+  await waitFor(() => expect(projects).toHaveLength(3));
+  await waitFor(() => expect(button("Create project")).toBeEnabled());
+  expect(field("Name")).toHaveValue("New project");
+  click("Create project");
+  await waitFor(() => expect(field("Active project")).toHaveValue(fixtureId(2)));
+  expect(projects).toHaveLength(3);
+
+  change("Name", "New project");
+  await waitFor(() => expect(button("Create project")).toBeEnabled());
+  click("Create project");
+  await waitFor(() => expect(field("Active project")).toHaveValue(fixtureId(3)));
+  expect(projects).toHaveLength(4);
+});
+
+it("includes later project groups and their flags in the portfolio", async () => {
+  const projects = [firstProject, secondProject, ...Array.from({ length: 99 }, (_, i) => project(fixtureId(100 + i), "Other " + i))];
+  const groups = projects.map((item, index) => ({
+    project_group: { group_id: fixtureId(300 + index), name: "Group " + (index + 1) },
+    project_count: 1,
+    projects: [{
+      ...item,
+      triage_flags: index === 100
+        ? [{ key: "unreviewed_claims", label: "Unreviewed claims", count: 2, severity: "info" }]
+        : [],
+    }],
+  }));
+  await openWorkspace([
+    { match: /^\/projects\?/, response: paged(projects) },
+    {
+      match: /^\/portfolio\/summary\?/,
+      response: ({ url }) => {
+        const params = new URL(url, location.href).searchParams;
+        const limit = Number(params.get("limit")) || 50;
+        const offset = Number(params.get("offset"));
+        return paged(groups.slice(offset, offset + limit), { limit, offset, total: groups.length });
+      },
+    },
+  ]);
+  expect(await screen.findByText("Group 101")).toBeVisible();
+  expect(screen.getByText("Unreviewed claims: 2")).toBeVisible();
+  expect(screen.getAllByRole("button", { name: "Open project" })).toHaveLength(101);
+});
+
+it("shows a denied role change and reloads the selected member's saved role on retry", async () => {
+  const reader = { membership_id: "mem1", username: "Lee", user_id: "lee", role: "viewer" };
+  let member = { ...reader, membership_id: "mem2", username: "Jordan", user_id: "jordan" };
+  let denied = true;
+  const routes = [
+    { match: projectMembersPath(firstProject.project_id), response: () => paged([reader, member]) },
+    {
+      match: "/projects/project-1/members/jordan",
+      method: "PATCH",
+      response: ({ init }) => {
+        if (denied) return errorResponse("Permission denied", 403);
+        member = { ...member, role: JSON.parse(init.body).role };
+        return apiResponse(member);
+      },
+    },
+  ];
+  const role = (name) => within(screen.getByText(name).closest("article")).getByRole("combobox");
+  const promote = () => fireEvent.change(role("Jordan"), { target: { value: "contributor" } });
+  const view = await openWorkspace(routes);
+  await waitFor(() => expect(role("Jordan")).toBeEnabled());
+  promote();
+  expect(await screen.findByText("Permission denied")).toBeVisible();
+  expect(role("Jordan")).toHaveValue("viewer");
+
+  denied = false;
+  promote();
+  await screen.findByText("Project member updated.");
+  view.unmount();
+  await openWorkspace(routes);
+  await waitFor(() => expect(role("Jordan")).toHaveValue("contributor"));
+  expect(role("Lee")).toHaveValue("viewer");
 });

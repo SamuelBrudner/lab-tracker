@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import threading
-import time
 from typing import Any
 
 import anyio
@@ -39,9 +38,11 @@ class _SlowClient:
     """A read client whose decision-context call blocks until health is called."""
 
     def __init__(self) -> None:
+        self.waiting = threading.Event()
         self.release = threading.Event()
 
     def get_decision_context(self, **_kwargs: Any) -> dict[str, Any]:
+        self.waiting.set()
         released = self.release.wait(timeout=BLOCK_SECONDS)
         return {"data": {"released_by_concurrent_call": released}}
 
@@ -73,7 +74,7 @@ def test_slow_tool_call_does_not_stall_concurrent_calls(
         results["slow"] = structured
 
     async def fast_call() -> None:
-        await anyio.sleep(0.05)
+        assert await anyio.to_thread.run_sync(slow_client.waiting.wait, BLOCK_SECONDS)
         _content, structured = await server.call_tool("lab_tracker_health", {})
         results["fast"] = structured
 
@@ -82,16 +83,13 @@ def test_slow_tool_call_does_not_stall_concurrent_calls(
             group.start_soon(slow_call)
             group.start_soon(fast_call)
 
-    started = time.monotonic()
     try:
         anyio.run(run_both)
     finally:
         read_tools.close_cached_read_client()
-    elapsed = time.monotonic() - started
 
     slow_payload = results["slow"].get("result", results["slow"])
     assert slow_payload["data"]["released_by_concurrent_call"] is True
-    assert elapsed < BLOCK_SECONDS
     fast_payload = results["fast"].get("result", results["fast"])
     assert fast_payload["data"] == {"status": "ok"}
 

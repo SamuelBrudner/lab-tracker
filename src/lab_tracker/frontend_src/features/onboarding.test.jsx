@@ -1,4 +1,6 @@
+import { readFileSync } from "node:fs";
 import * as React from "react";
+import { copySetupCommand, expectCommandsWithheld, setupCommands } from "../test/setup-commands.js";
 import { noOwnerReviews, noPersonalSchedule } from "../test/background.js";
 
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
@@ -56,8 +58,7 @@ function expectClientStepWithheld() {
     .closest("li");
   expect(
     within(step).getByText(/MCP verification is blocked until the server reports/)
-  ).toHaveClass("warn");
-  expect(step.querySelectorAll(".subtle")).toHaveLength(0);
+  ).toBeVisible();
   expect(step.textContent).not.toContain("/mcp");
   expect(step.textContent).not.toContain("administrator may need to allow this server");
   expect(step.textContent).not.toContain("Claude Desktop chat");
@@ -124,7 +125,7 @@ describe("OnboardingPage", () => {
         "Your review time will be saved, but automatic drafting is not ready until the host operator completes the items above.",
     },
   ])(
-    "presents scheduler and provider readiness",
+    "shows scheduler and provider readiness for $readiness.provider",
     async ({
       readiness,
       expectedWorker,
@@ -317,14 +318,14 @@ describe("OnboardingPage", () => {
     });
 
     await screen.findByLabelText("Automation readiness");
-    const commandText = Array.from(document.querySelectorAll(".command-block"))
-      .map((node) => node.textContent)
-      .join("\n");
-    expect(
-      Array.from(document.querySelectorAll(".command-block")).every(
-        (node) => !node.textContent.includes("\n")
-      )
-    ).toBe(true);
+    const commands = setupCommands();
+    const commandText = commands.join("\n");
+    expect(commands.every(command => !command.includes("\n"))).toBe(true);
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    vi.stubGlobal("navigator", { ...navigator, clipboard: { writeText } });
+    const install = copySetupCommand(`Install matching lt and lt-mcp (${SOURCE_REVISION.slice(0, 12)})`);
+    expect(install).toContain("uv tool install --force");
+    await waitFor(() => expect(writeText).toHaveBeenCalledWith(install));
     expect(commandText).toContain(
       `uv tool install --force "lab-tracker @ git+https://github.com/` +
         `SamuelBrudner/lab-tracker.git@${SOURCE_REVISION}"`
@@ -343,15 +344,22 @@ describe("OnboardingPage", () => {
     }));
     expect(navigate).toHaveBeenCalledWith("/app/agents");
     navigate.mockClear();
-    expect(commandText).toContain(
-      "claude mcp add --transport stdio --scope user lab-tracker -- lt-mcp"
-    );
-    expect(commandText).toContain("claude mcp list");
-    expect(commandText).toContain("codex mcp add lab-tracker -- lt-mcp");
+    // The guide can present a command as inline code or on its own line.
+    const guide = readFileSync("docs/agent-setup.md", "utf8")
+      .split(/[`\r\n]/)
+      .map(text => text.trim());
+    const registrations = commands.filter(command => /^(claude|codex) mcp /.test(command));
+    expect(registrations.sort()).toEqual([
+      "claude mcp add --transport stdio --scope user lab-tracker -- lt-mcp",
+      "claude mcp list",
+      "codex mcp add lab-tracker -- lt-mcp",
+      "codex mcp list",
+    ]);
+    const missing = registrations.filter(command => !guide.includes(command));
+    expect(missing, "Missing commands in docs/agent-setup.md").toEqual([]);
     expect(commandText).toContain(
       `lt setup verify-mcp --expected-revision ${SOURCE_REVISION}`
     );
-    expect(commandText).toContain("codex mcp list");
     expect(document.body.textContent).toContain(
       "The skill installer covers Claude and Codex user skill homes."
     );
@@ -409,9 +417,8 @@ describe("OnboardingPage", () => {
     expect(
       await screen.findByText(/Matching client installation is unavailable/)
     ).toBeInTheDocument();
-    const commandText = Array.from(document.querySelectorAll(".command-block"))
-      .map((node) => node.textContent)
-      .join("\n");
+    expectCommandsWithheld();
+    const commandText = setupCommands().join("\n");
     expect(commandText).not.toContain("uv tool install");
     expect(commandText).not.toContain("codex mcp add");
     expect(commandText).not.toContain("claude mcp add");
@@ -444,9 +451,8 @@ describe("OnboardingPage", () => {
       await screen.findByText(/matching client revision could not be checked/i)
     ).toHaveTextContent("Readiness unavailable.");
     expect(screen.queryByText(/Waiting for this server/)).not.toBeInTheDocument();
-    const commandText = Array.from(document.querySelectorAll(".command-block"))
-      .map((node) => node.textContent)
-      .join("\n");
+    expectCommandsWithheld();
+    const commandText = setupCommands().join("\n");
     expect(commandText).not.toContain("uv tool install");
     expect(commandText).not.toContain("lt setup init");
     expect(commandText).not.toContain("lt setup verify-mcp");

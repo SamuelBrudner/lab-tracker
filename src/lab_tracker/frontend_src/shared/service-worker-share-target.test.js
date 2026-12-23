@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { indexedDB as fakeIndexedDB } from "fake-indexeddb";
+import { IDBObjectStore, indexedDB as fakeIndexedDB } from "fake-indexeddb";
 import { Blob as NodeBlob, File as NodeFile } from "node:buffer";
 
 import {
@@ -143,6 +143,34 @@ describe("service worker share-target intake", () => {
     const parked = await createIndexedDbShareStorage().list();
     expect(parked).toHaveLength(1);
     expect(parked[0]).toMatchObject({ text: "bench note", title: "From notes app" });
+  });
+
+  it("keeps the complete address of a link shared without a title or text", async () => {
+    const listeners = await loadServiceWorker();
+    const url = "https://example.org/notes/3?trial=12&tab=details#results";
+    const response = await dispatchShareTarget(listeners, shareTargetRequest({ fields: { url } }));
+
+    expect(response).toEqual({ location: "/app/capture?from-share=1", status: 303 });
+    expect(await createIndexedDbShareStorage().list()).toMatchObject([{ url }]);
+  });
+
+  it("reports a failed share if the write succeeds but its transaction aborts", async () => {
+    const client = { postMessage: vi.fn() };
+    const listeners = await loadServiceWorker({ windowClients: [client] });
+    // An individual request can succeed before IndexedDB commits the batch.
+    const add = IDBObjectStore.prototype.add;
+    vi.spyOn(IDBObjectStore.prototype, "add").mockImplementationOnce(function (...args) {
+      const request = add.call(this, ...args);
+      request.addEventListener("success", () => this.transaction.abort());
+      return request;
+    });
+
+    const response = await dispatchShareTarget(
+      listeners, shareTargetRequest({ fields: { text: "Uncommitted note" } })
+    );
+    expect(response).toEqual({ location: "/app/capture?from-share=error", status: 303 });
+    expect(await createIndexedDbShareStorage().list()).toEqual([]);
+    expect(client.postMessage).not.toHaveBeenCalled();
   });
 
   it.each([

@@ -157,7 +157,7 @@ variable.
 | Slack | A slash command or a **Save to Lab Tracker** message shortcut, as the mapped person |
 | Email | Mail sent to a person's private capture address, shown to them under **Devices → Email capture** |
 | Instrument calendars | Moving a booking updates its suggestion. Each repeat can suggest a separate session. Canceled slots release their captures. |
-| Registered-store scans | New files in a registered data store, as `store://` pointers |
+| Registered-store scans | New files in each registered store, as `store://` pointers. Changes to the file size or modification time create a new capture. |
 | Photo decoding | QR codes and barcodes in uploaded photos, with the optional `decode` extra |
 
 ## After capture

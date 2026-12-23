@@ -41,6 +41,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import sys
 import uuid
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager, nullcontext, suppress
@@ -61,26 +62,38 @@ def scoped_event_path(
     legacy: Path,
     event: Mapping[str, Any],
     identity: Callable[[Mapping[str, Any]], tuple[object, ...]],
+    *,
+    previous_identity: Callable[[Mapping[str, Any]], tuple[object, ...]] | None = None,
 ) -> Path:
     """Keep readable filenames, but distinguish destinations and unsanitized IDs.
 
     Reuse a pre-upgrade event only if it represents this exact capture. Renaming
     a queued event would change its source URI and could break replay.
     """
-    key = identity(event)
-    digest = hashlib.sha256(json.dumps(key).encode()).hexdigest()[:24]
     # Leave room for the digest and the temporary suffix used by atomic writes.
     stem = legacy.stem.encode()[:180].decode(errors="ignore")
-    scoped = legacy.with_name(f"{stem}.{digest}.json")
-    if scoped.exists() or not legacy.is_file():
+
+    def scoped_path(key: tuple[object, ...]) -> Path:
+        digest = hashlib.sha256(json.dumps(key).encode()).hexdigest()[:24]
+        return legacy.with_name(f"{stem}.{digest}.json")
+
+    key = identity(event)
+    scoped = scoped_path(key)
+    if scoped.exists():
         return scoped
-    try:
-        previous = json.loads(legacy.read_text(encoding="utf-8"))
-        if isinstance(previous, dict) and identity(previous) == key:
-            return legacy
-    except (ValueError, KeyError, TypeError):
-        # The normal sync path will quarantine an unreadable legacy record.
-        pass
+    candidates = [legacy]
+    if previous_identity:
+        candidates.insert(0, scoped_path(previous_identity(event)))
+    for candidate in candidates:
+        if not candidate.is_file():
+            continue
+        try:
+            previous = json.loads(candidate.read_text(encoding="utf-8"))
+            if isinstance(previous, dict) and identity(previous) == key:
+                return candidate
+        except (ValueError, KeyError, TypeError):
+            # The normal sync path will quarantine an unreadable legacy record.
+            pass
     return scoped
 
 
@@ -213,42 +226,34 @@ def _acquire_lock(handle: Any) -> bool:
     """Try to take a non-blocking exclusive lock. True if held (or unsupported)."""
 
     try:
-        import fcntl
-    except ImportError:
-        fcntl = None  # type: ignore[assignment]
-    if fcntl is not None:
-        try:
-            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-            return True
-        except OSError:
-            return False
-    try:
-        import msvcrt
-    except ImportError:
-        msvcrt = None  # type: ignore[assignment]
-    if msvcrt is not None:
-        try:
+        if sys.platform == "win32":
+            import msvcrt
+
             handle.seek(0)
             msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
-            return True
-        except OSError:
-            return False
-    # No advisory locking available on this platform: proceed best-effort. The
-    # unique-temp atomic write still prevents record corruption.
+        else:
+            import fcntl
+
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except ImportError:
+        # Without advisory locking, unique temp files still prevent torn writes.
+        return True
+    except OSError:
+        return False
     return True
 
 
 def _release_lock(handle: Any) -> None:
     with suppress(ImportError, OSError):
-        import fcntl
+        if sys.platform == "win32":
+            import msvcrt
 
-        fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
-        return
-    with suppress(ImportError, OSError):
-        import msvcrt
+            handle.seek(0)
+            msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
 
-        handle.seek(0)
-        msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
 
 
 @contextmanager

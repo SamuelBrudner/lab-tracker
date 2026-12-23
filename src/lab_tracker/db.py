@@ -69,6 +69,14 @@ def configure_sqlite_connection(dbapi_connection: sqlite3.Connection) -> None:
         if dbapi_connection.in_transaction:
             dbapi_connection.rollback()
 
+    # SQLite's built-in lower() only handles ASCII. Fold both query and text
+    # before SQL pagination so accented matches count toward project ambiguity.
+    dbapi_connection.create_function(
+        "lt_casefold",
+        1,
+        lambda value: None if value is None else str(value).casefold(),
+        deterministic=True,
+    )
     cursor = dbapi_connection.cursor()
     try:
         cursor.execute("PRAGMA foreign_keys=ON")

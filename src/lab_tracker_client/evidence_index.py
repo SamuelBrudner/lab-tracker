@@ -129,6 +129,7 @@ class CachedEvidenceNoteIndex:
         full_refreshed_at: datetime,
     ) -> None:
         self._client = client
+        self.client_scope = client._evidence_scope
         self._project_id = project_id
         self._cache_path = cache_path
         self._entries = entries
@@ -191,18 +192,22 @@ class CachedEvidenceNoteIndex:
 
     def get(self, key: EvidenceNoteKey, /) -> LTRecord | None:
         note = self._fresh.get(key)
-        if note is not None:
-            return note
         entry = self._entries.get(key)
-        if entry is None:
-            return None
+        if entry is None or (note is not None and str(note.id) == entry.note_id):
+            return note
+        # A newer duplicate can fall inside the refresh window while the
+        # original is older. Prefer the same note as a full listing.
         verified = self._verify(key, entry)
-        if verified is None:
-            del self._entries[key]
-            self._save()
-            return None
-        self._fresh[key] = verified
-        return verified
+        if verified is not None:
+            self._fresh[key] = verified
+            return verified
+        del self._entries[key]
+        if note is not None:
+            created_at = _parse_timestamp(note.get("created_at"))
+            if created_at is not None:
+                self._entries[key] = _Entry(note_id=str(note.id), created_at=created_at)
+        self._save()
+        return note
 
     def __setitem__(self, key: EvidenceNoteKey, note: LTRecord, /) -> None:
         # In memory only: the next load's incremental refresh lists this note,

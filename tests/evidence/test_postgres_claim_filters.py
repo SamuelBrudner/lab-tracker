@@ -1,292 +1,84 @@
-"""PostgreSQL coverage for claim support-link filters and dataset deletion."""
+"""PostgreSQL claim searches and deletion of referenced datasets."""
 
-from __future__ import annotations
-
-from uuid import UUID, uuid4
+from uuid import uuid4
 
 import pytest
-from fastapi.testclient import TestClient
+
+from tests.support.project_graph import ProjectRecords
 
 pytestmark = pytest.mark.postgres
 
 
-def _create_project_question_dataset(
-    client: TestClient,
-    headers: dict[str, str],
-    *,
-    label: str,
-) -> tuple[UUID, UUID, UUID]:
-    project_response = client.post(
-        "/projects",
-        json={"name": f"{label} project"},
-        headers=headers,
-    )
-    assert project_response.status_code == 201, project_response.text
-    project_id = UUID(project_response.json()["data"]["project_id"])
-    question_response = client.post(
-        "/questions",
-        json={
-            "project_id": str(project_id),
-            "text": f"{label} question",
-            "question_type": "descriptive",
-        },
-        headers=headers,
-    )
-    assert question_response.status_code == 201, question_response.text
-    question_id = UUID(question_response.json()["data"]["question_id"])
-    dataset_response = client.post(
-        "/datasets",
-        json={
-            "project_id": str(project_id),
-            "primary_question_id": str(question_id),
-        },
-        headers=headers,
-    )
-    assert dataset_response.status_code == 201, dataset_response.text
-    dataset_id = UUID(dataset_response.json()["data"]["dataset_id"])
-    return project_id, question_id, dataset_id
-
-
-def _claim_ids(response) -> list[str]:  # noqa: ANN001
-    assert response.status_code == 200, response.text
-    return [item["claim_id"] for item in response.json()["data"]]
-
-
-def _create_dataset(
-    client: TestClient,
-    headers: dict[str, str],
-    *,
-    project_id: UUID,
-    question_id: UUID,
-) -> UUID:
-    response = client.post(
-        "/datasets",
-        json={
-            "project_id": str(project_id),
-            "primary_question_id": str(question_id),
-        },
-        headers=headers,
-    )
-    assert response.status_code == 201, response.text
-    return UUID(response.json()["data"]["dataset_id"])
-
-
-def _create_analysis(
-    client: TestClient,
-    headers: dict[str, str],
-    *,
-    project_id: UUID,
-    dataset_id: UUID,
-    label: str,
-) -> UUID:
-    response = client.post(
-        "/analyses",
-        json={
-            "project_id": str(project_id),
-            "dataset_ids": [str(dataset_id)],
-            "method_hash": f"{label}-method",
-            "code_version": f"{label}-code",
-        },
-        headers=headers,
-    )
-    assert response.status_code == 201, response.text
-    return UUID(response.json()["data"]["analysis_id"])
-
-
-def _create_claim(
-    client: TestClient,
-    headers: dict[str, str],
-    *,
-    project_id: UUID,
-    dataset_id: UUID,
-    analysis_id: UUID,
-    label: str,
-    with_citation: bool = False,
-) -> str:
-    payload: dict[str, object] = {
-        "project_id": str(project_id),
-        "statement": f"{label} remains filterable on PostgreSQL.",
-        "confidence": 0.8,
-        "supported_by_dataset_ids": [str(dataset_id)],
-        "supported_by_analysis_ids": [str(analysis_id)],
+def test_postgres_claim_filters_select_only_claims_with_the_requested_support(
+    postgres_client, postgres_admin_auth_headers
+):
+    project = ProjectRecords(postgres_client, postgres_admin_auth_headers, "Claim filters")
+    question = project.question("Which treatment helped?")
+    sample = project.dataset(question)
+    control = project.dataset(question)
+    analysis = project.analysis("primary", [sample])["analysis_id"]
+    other = project.analysis("control", [control])["analysis_id"]
+    citation = {
+        "source_system": "doi",
+        "uri": "doi:10.1101/postgres-filter",
+        "content_hash": "sha256:postgres-filter",
+        "metadata": {"backend": "postgresql"},
     }
-    if with_citation:
-        payload["external_citations"] = [
-            {
-                "source_system": "doi",
-                "uri": "doi:10.1101/postgres-filter",
-                "content_hash": "sha256:postgres-filter",
-                "metadata": {"backend": "postgresql"},
-            }
-        ]
-    response = client.post(
-        "/claims",
-        json=payload,
-        headers=headers,
-    )
-    assert response.status_code == 201, response.text
-    return str(response.json()["data"]["claim_id"])
 
+    def claim(statement, dataset_id, analysis_id, **fields):
+        return project.create(
+            "/claims",
+            statement=statement,
+            confidence=0.8,
+            supported_by_dataset_ids=[dataset_id],
+            supported_by_analysis_ids=[analysis_id],
+            **fields,
+        )["claim_id"]
 
-def test_postgres_claim_support_filters_do_not_compare_json_columns(
-    postgres_client: TestClient,
-    postgres_admin_auth_headers: dict[str, str],
-) -> None:
-    project_id, question_id, dataset_id = _create_project_question_dataset(
-        postgres_client,
-        postgres_admin_auth_headers,
-        label="Claim support filter",
-    )
-    other_dataset_id = _create_dataset(
-        postgres_client,
-        postgres_admin_auth_headers,
-        project_id=project_id,
-        question_id=question_id,
-    )
-    analysis_id = _create_analysis(
-        postgres_client,
-        postgres_admin_auth_headers,
-        project_id=project_id,
-        dataset_id=dataset_id,
-        label="primary-filter",
-    )
-    other_analysis_id = _create_analysis(
-        postgres_client,
-        postgres_admin_auth_headers,
-        project_id=project_id,
-        dataset_id=other_dataset_id,
-        label="other-filter",
-    )
-    intersecting_claim_ids = [
-        _create_claim(
-            postgres_client,
-            postgres_admin_auth_headers,
-            project_id=project_id,
-            dataset_id=dataset_id,
-            analysis_id=analysis_id,
-            label=label,
-            with_citation=index == 0,
-        )
-        for index, label in enumerate(("First JSON-bearing claim", "Second matching claim"))
-    ]
-    dataset_only_claim_id = _create_claim(
-        postgres_client,
-        postgres_admin_auth_headers,
-        project_id=project_id,
-        dataset_id=dataset_id,
-        analysis_id=other_analysis_id,
-        label="Dataset-only match",
-    )
-    analysis_only_claim_id = _create_claim(
-        postgres_client,
-        postgres_admin_auth_headers,
-        project_id=project_id,
-        dataset_id=other_dataset_id,
-        analysis_id=analysis_id,
-        label="Analysis-only match",
-    )
+    cited = claim("With citation", sample, analysis, external_citations=[citation])
+    second = claim("Same support", sample, analysis)
+    dataset_only = claim("Same dataset", sample, other)
+    analysis_only = claim("Same analysis", control, analysis)
 
-    by_dataset = postgres_client.get(
-        "/claims",
-        params={"dataset_id": str(dataset_id)},
-        headers=postgres_admin_auth_headers,
-    )
-    by_analysis = postgres_client.get(
-        "/claims",
-        params={"analysis_id": analysis_id},
-        headers=postgres_admin_auth_headers,
-    )
-    by_both = postgres_client.get(
-        "/claims",
-        params={"dataset_id": str(dataset_id), "analysis_id": str(analysis_id)},
-        headers=postgres_admin_auth_headers,
-    )
-    paged_intersection = postgres_client.get(
-        "/claims",
-        params={
-            "dataset_id": str(dataset_id),
-            "analysis_id": str(analysis_id),
-            "limit": 1,
-            "offset": 1,
-        },
-        headers=postgres_admin_auth_headers,
-    )
-    missing_dataset = postgres_client.get(
-        "/claims",
-        params={"dataset_id": str(uuid4())},
-        headers=postgres_admin_auth_headers,
-    )
-    mismatched_intersection = postgres_client.get(
-        "/claims",
-        params={"dataset_id": str(dataset_id), "analysis_id": str(uuid4())},
-        headers=postgres_admin_auth_headers,
-    )
-    reverse_mismatch = postgres_client.get(
-        "/claims",
-        params={"dataset_id": str(uuid4()), "analysis_id": str(analysis_id)},
-        headers=postgres_admin_auth_headers,
-    )
+    def claim_ids(total, **filters):
+        rows = project.page("/claims", total=total, **filters)
+        return [row["claim_id"] for row in rows]
 
-    dataset_ids = _claim_ids(by_dataset)
-    analysis_ids = _claim_ids(by_analysis)
-    intersection_ids = _claim_ids(by_both)
-    assert set(dataset_ids) == {*intersecting_claim_ids, dataset_only_claim_id}
-    assert by_dataset.json()["meta"]["total"] == 3
-    assert set(analysis_ids) == {*intersecting_claim_ids, analysis_only_claim_id}
-    assert by_analysis.json()["meta"]["total"] == 3
-    assert intersection_ids == intersecting_claim_ids
-    assert by_both.json()["meta"]["total"] == 2
-    assert _claim_ids(paged_intersection) == intersection_ids[1:2]
-    assert paged_intersection.json()["meta"]["total"] == 2
-    assert _claim_ids(missing_dataset) == []
-    assert missing_dataset.json()["meta"]["total"] == 0
-    assert _claim_ids(mismatched_intersection) == []
-    assert mismatched_intersection.json()["meta"]["total"] == 0
-    assert _claim_ids(reverse_mismatch) == []
-    assert reverse_mismatch.json()["meta"]["total"] == 0
+    assert claim_ids(3, dataset_id=sample) == [cited, second, dataset_only]
+    assert claim_ids(3, analysis_id=analysis) == [cited, second, analysis_only]
+    both = {"dataset_id": sample, "analysis_id": analysis}
+    rows = project.page("/claims", total=2, **both)
+    assert [row["claim_id"] for row in rows] == [cited, second]
+    assert rows[0]["external_citations"][0]["uri"] == citation["uri"]
+    for offset in (0, 1, 2):
+        assert claim_ids(2, **both, limit=1, offset=offset) == [cited, second][offset : offset + 1]
+    assert claim_ids(0, dataset_id=str(uuid4())) == []
+    assert claim_ids(0, dataset_id=sample, analysis_id=str(uuid4())) == []
+    assert claim_ids(0, dataset_id=str(uuid4()), analysis_id=analysis) == []
 
 
 def test_postgres_dataset_delete_distinguishes_unreferenced_and_claimed_datasets(
-    postgres_client: TestClient,
-    postgres_admin_auth_headers: dict[str, str],
-) -> None:
-    project_id, question_id, claimed_dataset_id = _create_project_question_dataset(
-        postgres_client,
-        postgres_admin_auth_headers,
-        label="Dataset claim guard",
-    )
-    unreferenced_response = postgres_client.post(
-        "/datasets",
-        json={
-            "project_id": str(project_id),
-            "primary_question_id": str(question_id),
-        },
-        headers=postgres_admin_auth_headers,
-    )
-    assert unreferenced_response.status_code == 201, unreferenced_response.text
-    unreferenced_dataset_id = unreferenced_response.json()["data"]["dataset_id"]
-    claim_response = postgres_client.post(
+    postgres_client, postgres_admin_auth_headers
+):
+    project = ProjectRecords(postgres_client, postgres_admin_auth_headers, "Dataset claim guard")
+    question = project.question("Which treatment helped?")
+    claimed = project.dataset(question)
+    unused = project.dataset(question)
+    claim = project.create(
         "/claims",
-        json={
-            "project_id": str(project_id),
-            "statement": "This staged dataset remains referenced.",
-            "confidence": 0.5,
-            "supported_by_dataset_ids": [str(claimed_dataset_id)],
-        },
-        headers=postgres_admin_auth_headers,
-    )
-    assert claim_response.status_code == 201, claim_response.text
-
-    unreferenced_delete = postgres_client.delete(
-        f"/datasets/{unreferenced_dataset_id}",
-        headers=postgres_admin_auth_headers,
-    )
-    claimed_delete = postgres_client.delete(
-        f"/datasets/{claimed_dataset_id}",
-        headers=postgres_admin_auth_headers,
+        statement="This staged dataset remains referenced.",
+        confidence=0.5,
+        supported_by_dataset_ids=[claimed],
     )
 
-    assert unreferenced_delete.status_code == 200, unreferenced_delete.text
-    assert claimed_delete.status_code == 422, claimed_delete.text
-    assert claimed_delete.json()["error"]["code"] == "validation_error"
-    assert "claims reference it" in claimed_delete.json()["error"]["message"]
+    removed = postgres_client.delete(f"/datasets/{unused}", headers=postgres_admin_auth_headers)
+    assert removed.status_code == 200, removed.text
+    denied = postgres_client.delete(f"/datasets/{claimed}", headers=postgres_admin_auth_headers)
+    assert denied.status_code == 422, denied.text
+    assert denied.json()["error"]["code"] == "validation_error"
+    assert "claims reference it" in denied.json()["error"]["message"]
+
+    remaining = project.page("/datasets", total=1, project_id=project.project_id)
+    assert [row["dataset_id"] for row in remaining] == [claimed]
+    linked = project.page("/claims", total=1, dataset_id=claimed)
+    assert [row["claim_id"] for row in linked] == [claim["claim_id"]]

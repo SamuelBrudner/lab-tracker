@@ -10,12 +10,12 @@ from uuid import uuid4
 import pytest
 from alembic import command
 from alembic.script import ScriptDirectory
-from sqlalchemy import CheckConstraint, create_engine, event, inspect, text
+from sqlalchemy import CheckConstraint, event, inspect, text
 from sqlalchemy.engine import Engine
 from sqlalchemy.exc import IntegrityError
 
 from lab_tracker.db_models import ClaimModel
-from tests.support.database import alembic_config
+from tests.support.database import alembic_config, create_test_engine
 
 _REVISION = "0056_claim_confidence_bounds"
 _PREVIOUS_REVISION = "0055_evidence_bundles"
@@ -23,7 +23,7 @@ _CONSTRAINT_NAME = "ck_claims_confidence_range"
 
 
 def _current_revision(database_url: str) -> str:
-    engine = create_engine(database_url, future=True)
+    engine = create_test_engine(database_url, future=True)
     try:
         with engine.connect() as connection:
             revision = connection.scalar(text("SELECT version_num FROM alembic_version"))
@@ -34,7 +34,7 @@ def _current_revision(database_url: str) -> str:
 
 
 def _check_constraint_names(database_url: str) -> set[str | None]:
-    engine = create_engine(database_url, future=True)
+    engine = create_test_engine(database_url, future=True)
     try:
         return {
             constraint["name"]
@@ -47,7 +47,7 @@ def _check_constraint_names(database_url: str) -> set[str | None]:
 def _claims_schema_snapshot(database_url: str) -> dict[str, object]:
     """Capture schema details that a SQLite batch rebuild must preserve."""
 
-    engine = create_engine(database_url, future=True)
+    engine = create_test_engine(database_url, future=True)
     try:
         inspector = inspect(engine)
         return {
@@ -91,7 +91,7 @@ def _seed_claims(
     edge_id = str(uuid4()) if with_edge else None
     assert not with_edge or len(claim_ids) >= 2
 
-    engine = create_engine(database_url, future=True)
+    engine = create_test_engine(database_url, future=True)
     try:
         with engine.begin() as connection:
             connection.execute(
@@ -141,7 +141,7 @@ def _seed_claims(
 
 
 def _claim_confidences(database_url: str) -> dict[str, float]:
-    engine = create_engine(database_url, future=True)
+    engine = create_test_engine(database_url, future=True)
     try:
         with engine.connect() as connection:
             rows = connection.execute(
@@ -153,7 +153,7 @@ def _claim_confidences(database_url: str) -> dict[str, float]:
 
 
 def _edge_rows(database_url: str) -> set[tuple[str, str, str, str]]:
-    engine = create_engine(database_url, future=True)
+    engine = create_test_engine(database_url, future=True)
     try:
         with engine.connect() as connection:
             rows = connection.execute(
@@ -176,7 +176,7 @@ def _edge_rows(database_url: str) -> set[tuple[str, str, str, str]]:
 
 
 def _sqlite_foreign_key_check(database_url: str) -> list[tuple[object, ...]]:
-    engine = create_engine(database_url, future=True)
+    engine = create_test_engine(database_url, future=True)
     try:
         with engine.connect() as connection:
             return [tuple(row) for row in connection.execute(text("PRAGMA foreign_key_check"))]
@@ -185,7 +185,7 @@ def _sqlite_foreign_key_check(database_url: str) -> list[tuple[object, ...]]:
 
 
 def _table_names(database_url: str) -> set[str]:
-    engine = create_engine(database_url, future=True)
+    engine = create_test_engine(database_url, future=True)
     try:
         return set(inspect(engine).get_table_names())
     finally:
@@ -193,7 +193,7 @@ def _table_names(database_url: str) -> set[str]:
 
 
 def _update_confidence(database_url: str, claim_id: str, confidence: float) -> None:
-    engine = create_engine(database_url, future=True)
+    engine = create_test_engine(database_url, future=True)
     try:
         with engine.begin() as connection:
             connection.execute(

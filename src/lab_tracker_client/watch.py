@@ -1751,10 +1751,6 @@ class _SourceCheck:
     payload: bytes | None = None
 
 
-def _stale_reason(event: Mapping[str, Any]) -> str:
-    return _check_source(event).stale_reason
-
-
 def _check_source(event: Mapping[str, Any]) -> _SourceCheck:
     source = _json_mapping(event.get("source") or {})
     if source.get("manifest_path") and event.get("sink") == SINK_ACQUISITION_OUTPUT:

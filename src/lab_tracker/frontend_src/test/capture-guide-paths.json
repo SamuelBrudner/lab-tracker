@@ -1,0 +1,5 @@
+[
+  "/app",
+  "/app/devices",
+  "/app/sessions/{session_id}"
+]

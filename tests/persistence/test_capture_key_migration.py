@@ -5,13 +5,13 @@ from uuid import uuid4
 import pytest
 from alembic import command
 from fastapi.testclient import TestClient
-from sqlalchemy import CheckConstraint, create_engine, inspect, text
+from sqlalchemy import CheckConstraint, inspect, text
 from sqlalchemy.exc import IntegrityError
 
 from lab_tracker.app import create_app
 from lab_tracker.auth import LOCAL_AUTH_USER_ID
 from lab_tracker.db_models import ProjectModel
-from tests.support.database import alembic_config
+from tests.support.database import alembic_config, create_test_engine
 
 
 def test_project_model_declares_capture_creator_check() -> None:
@@ -35,7 +35,7 @@ def _insert_keyed_project(
     name: str | None = None,
 ) -> str:
     project_id = str(uuid4())
-    engine = create_engine(database_url, future=True)
+    engine = create_test_engine(database_url, future=True)
     try:
         with engine.begin() as connection:
             connection.execute(
@@ -60,7 +60,7 @@ def _insert_keyed_project(
 
 def _insert_question_child(database_url: str, project_id: str) -> str:
     question_id = str(uuid4())
-    engine = create_engine(database_url, future=True)
+    engine = create_test_engine(database_url, future=True)
     try:
         with engine.begin() as connection:
             connection.execute(
@@ -83,7 +83,7 @@ def _insert_question_child(database_url: str, project_id: str) -> str:
 
 
 def _project_constraints(database_url: str) -> tuple[dict[str, tuple[str, ...]], set[str]]:
-    engine = create_engine(database_url, future=True)
+    engine = create_test_engine(database_url, future=True)
     try:
         inspector = inspect(engine)
         unique_constraints = {
@@ -105,7 +105,7 @@ def _assert_project_tree_exists(
     project_id: str,
     question_id: str,
 ) -> None:
-    engine = create_engine(database_url, future=True)
+    engine = create_test_engine(database_url, future=True)
     try:
         with engine.connect() as connection:
             project_count = connection.scalar(

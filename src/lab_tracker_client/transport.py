@@ -23,6 +23,8 @@ authority and re-checks Content-Length.
 from __future__ import annotations
 
 import os
+import shutil
+import tempfile
 import threading
 import time
 from collections.abc import Callable, Mapping
@@ -358,34 +360,32 @@ class HttpTransport:
     ) -> httpx.Response:
         """Streaming multipart upload with a single 401 retry.
 
-        ``open_file`` returns a *fresh* binary handle per attempt, so a 401 retry
-        re-opens the file rather than replaying an already-consumed stream. A
-        seekable handle lets httpx send Content-Length, so the server's size
-        preflight still fires.
+        A producer can replace or edit the source while we refresh credentials.
+        Take one disk-backed snapshot, then rewind it to replay the same bytes.
+        The seekable handle also lets httpx send Content-Length.
         """
 
         headers = self._headers(authenticated)
-        with open_file() as handle:
-            response = self.send(
-                method,
-                path,
-                data=data,
-                files={field_name: (filename, handle, content_type)},
-                headers=headers,
-                timeout=timeout,
-            )
-        if response.status_code == 401 and authenticated and retry_on_unauthorized:
-            headers["Authorization"] = f"Bearer {self._auth.refresh_bearer(response)}"
-            with open_file() as handle:
-                response = self.send(
+        with tempfile.TemporaryFile() as snapshot:
+            with open_file() as source:
+                shutil.copyfileobj(source, snapshot, length=128 * 1024)
+
+            def send_snapshot() -> httpx.Response:
+                snapshot.seek(0)
+                return self.send(
                     method,
                     path,
                     data=data,
-                    files={field_name: (filename, handle, content_type)},
+                    files={field_name: (filename, snapshot, content_type)},
                     headers=headers,
                     timeout=timeout,
                 )
-        return response
+
+            response = send_snapshot()
+            if response.status_code == 401 and authenticated and retry_on_unauthorized:
+                headers["Authorization"] = f"Bearer {self._auth.refresh_bearer(response)}"
+                return send_snapshot()
+            return response
 
     def _headers(self, authenticated: bool) -> dict[str, str]:
         headers: dict[str, str] = {"X-LabTracker-Surface": self._auth.surface}

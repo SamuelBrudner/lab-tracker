@@ -488,8 +488,8 @@ class WorktreeTree:
 
 
 # (checkout, signature) -> result; the signature covers HEAD, the exclusions,
-# and every changed/untracked path with its mode, size, mtime and inode, so a
-# hit means the working copy git would hash is the same one.
+# and the file stamps of changed and untracked paths. Only reuse dirty
+# results where ctime tracks edits even when a tool restores the mtime.
 _WORKTREE_CACHE: OrderedDict[tuple[str, str], WorktreeTree] = OrderedDict()
 
 
@@ -652,7 +652,8 @@ def _worktree_state(
         )
         return too_big, dirty, top_path
     cache_key = (str(top_path), signature.hexdigest())
-    cached = _WORKTREE_CACHE.get(cache_key)
+    cacheable = not entries or os.name == "posix"
+    cached = _WORKTREE_CACHE.get(cache_key) if cacheable else None
     if cached is not None:
         _WORKTREE_CACHE.move_to_end(cache_key)
         return cached, dirty, top_path
@@ -665,7 +666,7 @@ def _worktree_state(
             excluded_entries=[entry for entry in all_entries if _is_excluded(entry[1], excluded)],
             head_tree=head_tree,
         )
-    if result.tree:
+    if result.tree and cacheable:
         _WORKTREE_CACHE[cache_key] = result
         while len(_WORKTREE_CACHE) > _WORKTREE_CACHE_LIMIT:
             _WORKTREE_CACHE.popitem(last=False)
@@ -886,4 +887,5 @@ def _path_stamp(path: Path) -> tuple[str, int]:
     except OSError:
         return "missing", 0
     size = info.st_size if stat.S_ISREG(info.st_mode) else 0
-    return f"{info.st_mode}:{info.st_size}:{info.st_mtime_ns}:{info.st_ino}", size
+    stamp = (info.st_mode, info.st_size, info.st_mtime_ns, info.st_ctime_ns, info.st_ino)
+    return repr(stamp), size

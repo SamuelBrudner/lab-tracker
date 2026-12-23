@@ -52,6 +52,7 @@ def reset_figure_capture_state(
     monkeypatch.setenv("LAB_TRACKER_WATCH_OUTBOX", str(tmp_path / "outbox"))
     monkeypatch.delenv("LAB_TRACKER_SESSION_ID", raising=False)
     for key in (
+        "LAB_TRACKER_CAPTURE_OUTBOX",
         "LAB_TRACKER_PROJECT_ID",
         "LAB_TRACKER_BASE_URL",
         "LAB_TRACKER_MCP_BASE_URL",
@@ -494,8 +495,11 @@ def test_coalesced_metadata_patch_transport_failure_opens_circuit(tmp_path: Path
         first = savefig(FakeFigure(b"one"), figure_path, client=lt)
         second = savefig(FakeFigure(b"two"), tmp_path / "second.png", client=lt)
 
-    assert first.action == "coalesced"
-    assert first.reason == "metadata_patch_failed"
+    assert first.action == "queued"
+    assert first.reason == "offline_queued"
+    assert first.errors
+    assert first.note.id == "note-existing"
+    assert Path(first.queued_event).is_file()
     assert first.stale_review_bytes is True
     # The failed metadata patch opened the breaker; the next save is queued
     # rather than attempted (or lost).

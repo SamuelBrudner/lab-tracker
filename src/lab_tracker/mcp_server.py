@@ -41,6 +41,7 @@ from lab_tracker.mcp_api_client import (
     LabTrackerAPIUnavailableError,
     LabTrackerAPIValidationError,
     MCPSettings,
+    checked_connection,
     client_from_env,
     lab_tracker_api_error,
     redact_auth_secrets,
@@ -425,10 +426,11 @@ def main() -> None:
     if update_notice is not None:
         print(f"NOTICE: {update_notice}", file=sys.stderr, flush=True)
     runtime_server = build_server(runtime_settings, client_update_notice=update_notice)
-    if runtime_settings.transport == "streamable-http":
-        _run_streamable_http(runtime_server, runtime_settings)
-    else:
-        runtime_server.run(transport=runtime_settings.transport)
+    with checked_connection(api_settings):
+        if runtime_settings.transport == "streamable-http":
+            _run_streamable_http(runtime_server, runtime_settings)
+        else:
+            runtime_server.run(transport=runtime_settings.transport)
 
 
 def _run_streamable_http(

@@ -22,8 +22,11 @@ const authEnabled = process.env.E2E_AUTH_ENABLED === "true";
 const fakeOnboardingProvider = process.env.E2E_FAKE_ONBOARDING_PROVIDER === "true";
 const workDir = mkdtempSync(join(tmpdir(), "lt-e2e-"));
 
+// Run outside the checkout so a developer's .env cannot supply app settings.
+// uv still uses the project's dependencies and installed commands.
 const serverEnv = {
-  ...process.env,
+  ...Object.fromEntries(Object.entries(process.env).filter(([name]) => !/^LAB_TRACKER_/i.test(name))),
+  UV_PROJECT: repoRoot,
   LAB_TRACKER_ENVIRONMENT: "local",
   LAB_TRACKER_AUTH_ENABLED: authEnabled ? "true" : "false",
   LAB_TRACKER_E2E_FAKE_ONBOARDING_PROVIDER: fakeOnboardingProvider ? "true" : "false",
@@ -31,6 +34,9 @@ const serverEnv = {
   LAB_TRACKER_FILE_STORAGE_PATH: join(workDir, "file-storage"),
   LAB_TRACKER_NOTE_STORAGE_PATH: join(workDir, "note-storage"),
   LAB_TRACKER_AUTH_SECRET_KEY: "e2e-secret-key",
+  // All browser tests register their own accounts from one loopback address.
+  // Leave room for the full suite and retries on the disposable server.
+  LAB_TRACKER_AUTH_RATE_LIMIT_ATTEMPTS: "50",
   // Do not inherit a developer machine's live-instance URL: invitation links
   // must remain inside the disposable server under test.
   LAB_TRACKER_PUBLIC_BASE_URL:
@@ -41,7 +47,7 @@ if (authEnabled && process.env.E2E_BOOTSTRAP_TOKEN) {
 }
 
 function run(cmd, args) {
-  const result = spawnSync(cmd, args, { cwd: repoRoot, env: serverEnv, stdio: "inherit" });
+  const result = spawnSync(cmd, args, { cwd: workDir, env: serverEnv, stdio: "inherit" });
   if (result.status !== 0) {
     throw new Error(`${cmd} ${args.join(" ")} failed (${result.status})`);
   }
@@ -68,12 +74,12 @@ process.on("SIGINT", () => {
 });
 process.on("exit", cleanup);
 
-run("uv", ["run", "alembic", "upgrade", "head"]);
+run("uv", ["run", "alembic", "-c", join(repoRoot, "alembic.ini"), "upgrade", "head"]);
 // Seed a demo project (questions/notes/etc.) so routing/link flows have real
 // rendered content to navigate. Auth-disabled runs act as the local admin.
 if (!authEnabled) {
   run("uv", ["run", "lab-tracker", "seed-demo"]);
-  run("uv", ["run", "python", "e2e/seed-graph-drafts.py"]);
+  run("uv", ["run", "python", join(repoRoot, "e2e/seed-graph-drafts.py")]);
 }
 
 server = spawn(
@@ -84,12 +90,14 @@ server = spawn(
     fakeOnboardingProvider
       ? "e2e.onboarding_fake_provider_app:app"
       : "lab_tracker.asgi:app",
+    "--app-dir",
+    repoRoot,
     "--host",
     "127.0.0.1",
     "--port",
     port,
   ],
-  { cwd: repoRoot, env: serverEnv, stdio: "inherit" }
+  { cwd: workDir, env: serverEnv, stdio: "inherit" }
 );
 server.on("exit", (code) => {
   cleanup();

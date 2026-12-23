@@ -31,6 +31,7 @@ from .common import (
     SQLAlchemyModelRepository,
     apply_pagination,
     count_from_statement,
+    matches_pattern,
     substring_pattern,
     uuid_values,
 )
@@ -133,8 +134,8 @@ class SQLAlchemyExperimentRepository(SQLAlchemyModelRepository[Experiment, Exper
         pattern = substring_pattern(search)
         if pattern is not None:
             search_condition = or_(
-                ExperimentModel.name.ilike(pattern, escape="\\"),
-                ExperimentModel.description.ilike(pattern, escape="\\"),
+                matches_pattern(ExperimentModel.name, pattern),
+                matches_pattern(ExperimentModel.description, pattern),
             )
             stmt = stmt.where(search_condition)
             count_stmt = count_stmt.where(search_condition)

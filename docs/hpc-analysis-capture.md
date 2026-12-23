@@ -100,6 +100,9 @@ question saved at submission. Changing the defaults while a job runs
 leaves those choices intact. A manual finish can override them. A default
 question stays marked as a default. Without an explicit state, a nonzero
 exit code means the job failed, including when the code comes from a manifest.
+This applies to both `lt hpc finish` and `lt hpc watch`. If several Slurm
+array tasks use the same manifest, each manual finish records its own task
+number and exit code. Retrying that task reuses its finish record.
 
 `finish` can also include log excerpts (the last 4,000 characters, with
 tokens, passwords and `user:password@` URLs scrubbed):

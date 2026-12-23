@@ -3,17 +3,11 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
-from dataclasses import dataclass, field
-from threading import Event, Lock
+from threading import Event
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import create_engine, event
-from sqlalchemy.orm import sessionmaker
-from sqlalchemy.pool import QueuePool
 
 from lab_tracker.store_authority_registry import (
     STORE_AUTHORITY_CONFIG_SCHEMA,
@@ -27,91 +21,9 @@ from lab_tracker.store_health import (
     StoreProbeTarget,
 )
 from tests.support.api import TEST_STORE_AUTHORITY_GRANT_ID
+from tests.support.postgres import OneSlotState, one_slot_request_factory
 
-pytestmark = pytest.mark.postgres
-
-
-@dataclass(slots=True)
-class _OneSlotState:
-    first_connection_released: Event = field(default_factory=Event)
-    first_session_closed: Event = field(default_factory=Event)
-    second_connection_acquired: Event = field(default_factory=Event)
-    lock: Lock = field(default_factory=Lock)
-    checkout_attempts: int = 0
-    connection_checkins: int = 0
-    factory_calls: int = 0
-    closed_session_indexes: list[int] = field(default_factory=list)
-
-
-@contextmanager
-def _one_slot_request_factory(
-    client: TestClient,
-) -> Iterator[_OneSlotState]:
-    """Replace request sessions with one real PostgreSQL pool slot."""
-
-    state = _OneSlotState()
-    original_factory = client.app.state.db_session_factory
-
-    class _OneSlotSignalingPool(QueuePool):
-        def _do_get(self):
-            with state.lock:
-                state.checkout_attempts += 1
-                attempt = state.checkout_attempts
-            connection = super()._do_get()
-            if attempt == 2:
-                assert state.first_connection_released.is_set()
-                state.second_connection_acquired.set()
-            return connection
-
-    bounded_engine = create_engine(
-        client.app.state.settings.database_url,
-        future=True,
-        pool_pre_ping=True,
-        poolclass=_OneSlotSignalingPool,
-        pool_size=1,
-        max_overflow=0,
-        pool_timeout=5.0,
-    )
-    bounded_factory = sessionmaker(
-        bind=bounded_engine,
-        autoflush=False,
-        autocommit=False,
-        future=True,
-    )
-
-    @event.listens_for(bounded_engine, "checkin")
-    def record_connection_release(*_args: object) -> None:
-        with state.lock:
-            state.connection_checkins += 1
-            checkin = state.connection_checkins
-        if checkin == 1:
-            state.first_connection_released.set()
-
-    def tracking_session_factory():
-        with state.lock:
-            state.factory_calls += 1
-            session_index = state.factory_calls
-        session = bounded_factory()
-        original_close = session.close
-
-        def tracked_close() -> None:
-            try:
-                original_close()
-            finally:
-                with state.lock:
-                    state.closed_session_indexes.append(session_index)
-                if session_index == 1:
-                    state.first_session_closed.set()
-
-        session.close = tracked_close
-        return session
-
-    client.app.state.db_session_factory = tracking_session_factory
-    try:
-        yield state
-    finally:
-        client.app.state.db_session_factory = original_factory
-        bounded_engine.dispose()
+pytestmark = [pytest.mark.postgres, pytest.mark.usefixtures("postgres_store_grant")]
 
 
 def _create_remote_http_store(
@@ -199,7 +111,7 @@ def test_postgres_health_releases_one_slot_before_slow_remote_probe(
     health_client = TestClient(postgres_client.app, raise_server_exceptions=False)
     try:
         with (
-            _one_slot_request_factory(postgres_client) as pool_state,
+            one_slot_request_factory(postgres_client) as pool_state,
             ThreadPoolExecutor(max_workers=1) as executor,
         ):
             health_future = executor.submit(
@@ -266,7 +178,7 @@ def test_postgres_health_revalidates_after_release_and_denies_without_probe(
     )
     original_checker = postgres_client.app.state.store_health_checker
 
-    pool_state: _OneSlotState
+    pool_state: OneSlotState
 
     def blocked_snapshot_provider() -> StoreAuthorityRegistry:
         nonlocal provider_calls
@@ -288,7 +200,7 @@ def test_postgres_health_revalidates_after_release_and_denies_without_probe(
     health_client = TestClient(postgres_client.app, raise_server_exceptions=False)
     try:
         with (
-            _one_slot_request_factory(postgres_client) as pool_state,
+            one_slot_request_factory(postgres_client) as pool_state,
             ThreadPoolExecutor(max_workers=1) as executor,
         ):
             health_future = executor.submit(

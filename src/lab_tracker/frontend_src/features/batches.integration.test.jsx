@@ -240,7 +240,7 @@ describe("App", () => {
     await waitFor(() => expect(window.location.pathname).toBe(`/app/batches/${batchId}`));
     expect(await screen.findByRole("heading", { name: "Listen & respond" })).toBeInTheDocument();
     expect(screen.queryByRole("heading", { name: "Dashboard" })).not.toBeInTheDocument();
-    expect(document.querySelector(".review-app-shell")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Review", current: "page" })).toBeVisible();
   });
 
   it("does not expose the lab-wide graph-draft review queue route", async () => {

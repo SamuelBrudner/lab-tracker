@@ -419,3 +419,75 @@ def test_commit_failure_rolls_back_canonical_changes(
     )
     assert questions.status_code == 200
     assert questions.json()["data"] == []
+
+
+def test_graph_commit_checks_access_and_rolls_back_a_late_note_conflict(
+    client, admin_auth_headers, scoped_project_member
+):
+    owner = admin_auth_headers
+    viewer = scoped_project_member.member_headers
+    project = scoped_project_member.visible_project_id
+    source = upload_image_note(client, owner, project)
+    existing = client.post(
+        "/notes",
+        json={"project_id": project, "raw_content": "Original", "client_capture_id": "taken"},
+        headers=owner,
+    )
+    assert existing.status_code == 201
+    # The second write needs the newly created question and conflicts with
+    # a capture key already in use. Neither write should survive that failure.
+    patch = draft_patch(project)
+    note = patch["operations"][1]
+    note["payload_json"] = json.dumps(
+        {**json.loads(note["payload_json"]), "client_capture_id": "taken"}
+    )
+    client.app.state.graph_draft_client_factory = lambda settings: FakeDraftClient(patch)
+    generated = client.post(f"/notes/{source}/graph-drafts", headers=owner)
+    assert generated.status_code == 201, generated.text
+    draft = generated.json()["data"]
+    assert draft["status"] == "ready"
+    url = "/graph-drafts/" + draft["change_set_id"]
+
+    def records():
+        def read(path):
+            response = client.get(path, params={"project_id": project}, headers=viewer)
+            assert response.status_code == 200, response.text
+            return response.json()["data"]
+
+        return read("/questions"), read("/notes")
+
+    before = records()
+    assert client.post(url + "/accept-all", headers=viewer).status_code == 403
+    accepted = client.post(url + "/accept-all", headers=owner)
+    assert accepted.status_code == 200, accepted.text
+
+    def commit(headers):
+        return client.post(url + "/commit", json={"message": "Review"}, headers=headers)
+
+    assert commit(viewer).status_code == 403
+    assert records() == before
+    conflict = commit(owner)
+    assert conflict.status_code == 409, conflict.text
+    assert records() == before
+    original = client.get("/notes/" + existing.json()["data"]["note_id"], headers=viewer)
+    assert original.status_code == 200, original.text
+    assert original.json()["data"]["raw_content"] == "Original"
+    assert original.json()["data"]["client_capture_id"] == "taken"
+    saved = client.get(url, headers=owner).json()["data"]
+    assert saved["status"] == "ready"
+    assert saved["operations"] == accepted.json()["data"]["operations"]
+
+    second = saved["operations"][1]
+    corrected = client.patch(
+        url + "/operations/" + second["operation_id"],
+        json={"payload": {**second["payload"], "client_capture_id": "free"}, "status": "accepted"},
+        headers=owner,
+    )
+    assert corrected.status_code == 200, corrected.text
+    committed = commit(owner)
+    assert committed.status_code == 200, committed.text
+    questions, notes = records()
+    (question,) = questions
+    (added,) = [row for row in notes if row["client_capture_id"] == "free"]
+    assert added["targets"] == [{"entity_type": "question", "entity_id": question["question_id"]}]
+    assert len(notes) == len(before[1]) + 1

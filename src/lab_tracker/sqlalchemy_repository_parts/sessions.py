@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import datetime
 from uuid import UUID
 
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.orm import Session as OrmSession
 
 from lab_tracker.db_models import AcquisitionOutputModel, SessionModel
@@ -33,6 +33,28 @@ class SQLAlchemySessionRepository(SQLAlchemyModelRepository[Session, SessionMode
             from_model=session_from_model,
             apply_to_model=apply_session_to_model,
         )
+
+    def update_if_current(self, entity: Session, *, expected_updated_at: datetime) -> bool:
+        result = self._session.execute(
+            update(SessionModel)
+            .where(
+                SessionModel.session_id == entity.session_id,
+                SessionModel.updated_at == expected_updated_at,
+            )
+            .values(
+                session_type=entity.session_type,
+                primary_question_id=entity.primary_question_id,
+                status=entity.status,
+                ended_at=entity.ended_at,
+                origin=entity.origin.value,
+                change_set_id=entity.change_set_id,
+                origin_provider=entity.origin_provider,
+                origin_model=entity.origin_model,
+                origin_prompt_version=entity.origin_prompt_version,
+                updated_at=entity.updated_at,
+            )
+        )
+        return result.rowcount == 1
 
     def query(
         self,

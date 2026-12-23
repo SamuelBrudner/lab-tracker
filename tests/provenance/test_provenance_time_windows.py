@@ -43,7 +43,8 @@ from lab_tracker.services.session_clock import (
     zone_for_name,
 )
 from lab_tracker.sqlalchemy_repository_parts.repository import SQLAlchemyLabTrackerRepository
-from tests.support.provenance import list_links, run_detection
+from tests.provenance.helpers import list_links, run_detection
+from tests.support.drafts import stage_note
 
 T0 = datetime(2026, 9, 28, 9, 0, tzinfo=timezone.utc)
 
@@ -371,25 +372,6 @@ def _session_id(
     return session_id
 
 
-def _staged_note(
-    client: TestClient,
-    headers: dict[str, str],
-    project_id: str,
-    text: str,
-    *,
-    metadata: dict[str, str] | None = None,
-    targets: list[dict[str, str]] | None = None,
-) -> str:
-    payload: dict[str, Any] = {"project_id": project_id, "raw_content": text, "status": "staged"}
-    if metadata:
-        payload["metadata"] = metadata
-    if targets:
-        payload["targets"] = targets
-    response = client.post("/notes", json=payload, headers=headers)
-    assert response.status_code == 201, response.text
-    return response.json()["data"]["note_id"]
-
-
 def _time_window_links(
     client: TestClient, headers: dict[str, str], project_id: str, status: str = "proposed"
 ) -> list[dict[str, Any]]:
@@ -416,21 +398,21 @@ def test_batch_run_proposes_a_time_window_link_for_a_sessionless_capture(
         started_at=start,
         ended_at=start + timedelta(hours=1),
     )
-    inside = _staged_note(
+    inside = stage_note(
         client,
         admin_auth_headers,
         project_id,
         "Added 5 ml buffer",
         metadata={"captured_at": _iso(start + timedelta(minutes=20))},
     )
-    _staged_note(
+    stage_note(
         client,
         admin_auth_headers,
         project_id,
         "Before the session",
         metadata={"captured_at": _iso(start - timedelta(minutes=20))},
     )
-    _staged_note(
+    stage_note(
         client,
         admin_auth_headers,
         project_id,
@@ -463,7 +445,7 @@ def test_time_window_detector_is_idempotent_and_a_decline_sticks(
 ) -> None:
     project_id = _project(client, admin_auth_headers)
     _session_id(client, admin_auth_headers, project_id)
-    _staged_note(client, admin_auth_headers, project_id, "Bench photo caption")
+    stage_note(client, admin_auth_headers, project_id, "Bench photo caption")
 
     run_detection(client, admin_auth_headers, project_id)
     run_detection(client, admin_auth_headers, project_id)
@@ -496,7 +478,7 @@ def test_a_note_linked_to_any_session_is_not_given_a_second_one(
         started_at=start,
         ended_at=start + timedelta(hours=2),
     )
-    _staged_note(
+    stage_note(
         client,
         admin_auth_headers,
         project_id,
@@ -524,14 +506,14 @@ def test_time_window_detector_stays_silent_for_overlaps_and_session_carriers(
     start = _now() - timedelta(hours=2)
     first = _session_id(client, admin_auth_headers, project_id, started_at=start)
     _session_id(client, admin_auth_headers, project_id, started_at=start + timedelta(minutes=30))
-    _staged_note(
+    stage_note(
         client,
         admin_auth_headers,
         project_id,
         "Both sessions were open",
         metadata={"captured_at": _iso(start + timedelta(hours=1))},
     )
-    _staged_note(
+    stage_note(
         client,
         admin_auth_headers,
         project_id,
@@ -565,7 +547,7 @@ def test_time_window_detector_scans_only_recent_notes(
 ) -> None:
     project_id = _project(client, admin_auth_headers)
     _session_id(client, admin_auth_headers, project_id)
-    _staged_note(client, admin_auth_headers, project_id, "Old capture")
+    stage_note(client, admin_auth_headers, project_id, "Old capture")
 
     def propose(now: datetime) -> int:
         with client.app.state.db_session_factory() as session:
@@ -587,7 +569,7 @@ def test_time_window_detector_failure_never_fails_the_batch(
 ) -> None:
     project_id = _project(client, admin_auth_headers)
     session_id = _session_id(client, admin_auth_headers, project_id)
-    _staged_note(
+    stage_note(
         client,
         admin_auth_headers,
         project_id,
@@ -632,8 +614,8 @@ def test_a_colleagues_open_session_does_not_claim_your_capture(
     project_id = _project(client, admin_auth_headers)
     bob = _member_headers(client, admin_auth_headers, project_id)
     alices_session = _session_id(client, admin_auth_headers, project_id)
-    alices_note = _staged_note(client, admin_auth_headers, project_id, "Alice at the bench")
-    _staged_note(client, bob, project_id, "Bob at his desk")
+    alices_note = stage_note(client, admin_auth_headers, project_id, "Alice at the bench")
+    stage_note(client, bob, project_id, "Bob at his desk")
 
     run_detection(client, admin_auth_headers, project_id)
 
@@ -647,8 +629,8 @@ def test_link_listing_can_be_scoped_to_sources_or_targets(
 ) -> None:
     project_id = _project(client, admin_auth_headers)
     session_id = _session_id(client, admin_auth_headers, project_id)
-    first = _staged_note(client, admin_auth_headers, project_id, "first")
-    second = _staged_note(client, admin_auth_headers, project_id, "second")
+    first = stage_note(client, admin_auth_headers, project_id, "first")
+    second = stage_note(client, admin_auth_headers, project_id, "second")
     run_detection(client, admin_auth_headers, project_id)
 
     with client.app.state.db_session_factory() as session:

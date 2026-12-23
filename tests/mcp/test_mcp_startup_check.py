@@ -311,6 +311,7 @@ def test_a_token_straddling_the_error_line_cut_is_redacted_whole(monkeypatch, tm
 
 
 @pytest.mark.usefixtures("offline_server")
+@pytest.mark.slow
 def test_doctor_and_status_survive_a_hung_import(monkeypatch, tmp_path, capsys) -> None:
     _use_module(monkeypatch, tmp_path, "import time\ntime.sleep(30)\n")
     monkeypatch.setattr(setup_helpers, "_MCP_IMPORT_TIMEOUT_SECONDS", HANG_TIMEOUT_SECONDS)

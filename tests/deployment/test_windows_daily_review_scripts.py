@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import os
-import re
 import shutil
 import subprocess
 import threading
@@ -27,116 +26,130 @@ def _text(path: Path) -> str:
     return path.read_text(encoding="utf-8")
 
 
-def _task_argument(installer: str) -> str:
-    match = re.search(r"New-ScheduledTaskAction[^\n]*`\n\s*-Argument (\"[^\n]*\")", installer)
-    assert match, "installer must build the task action with -Argument"
-    return match.group(1)
-
-
-def _base_url_pattern(installer: str) -> re.Pattern[str]:
-    match = re.search(r"\$SafeBaseUrlPattern = '([^']+)'", installer)
-    assert match, "installer must validate -BaseUrl against $SafeBaseUrlPattern"
-    # .NET's \z (absolute end) is Python's \Z.
-    return re.compile(match.group(1).replace(r"\z", r"\Z"))
-
-
-def test_task_definition_carries_the_secrets_file_path_but_no_secret() -> None:
-    installer = _text(INSTALLER)
-    argument = _task_argument(installer)
-
-    assert '-SecretsFile `"$SecretsFile`"' in argument
-    assert '-LogFile `"$LogFile`"' in argument
-    for key in SECRET_KEYS:
-        assert key not in argument
-    for secret_param in ("-ApiKey", "-AdminUser", "-AdminPass"):
-        assert secret_param not in argument
-
-
-def test_installer_persists_credentials_to_a_private_per_user_json_file() -> None:
-    installer = _text(INSTALLER)
-
-    assert "$env:LOCALAPPDATA" in installer
-    assert "daily-review.secrets.json" in installer
-    for key in SECRET_KEYS:
-        assert f"$env:{key}" in installer
-    assert "ConvertTo-Json" in installer
-    # ACL: inheritance disabled and inherited rules dropped, current user only.
-    assert "SetAccessRuleProtection($true, $false)" in installer
-    assert "[System.Security.Principal.WindowsIdentity]::GetCurrent().User" in installer
-    assert "FileSystemAccessRule" in installer
-    assert "Set-Acl" in installer
-    # The ACL is applied before any secret is written into the file.
-    assert installer.index("Set-PrivateAcl -Path $SecretsFile") < installer.index(
-        "WriteAllText($SecretsFile"
+@pytest.fixture
+def install_task(tmp_path):
+    """Run the actual Windows installer without registering or removing a task."""
+    if os.name != "nt":
+        pytest.skip("requires the Windows task scheduler and file permissions")
+    shell = shutil.which("powershell.exe") or shutil.which("pwsh.exe")
+    assert shell
+    sandbox = tmp_path / "local app data"
+    task = tmp_path / "task.json"
+    driver = tmp_path / "install.ps1"
+    driver.write_text(
+        r"""
+$ErrorActionPreference = "Stop"
+Import-Module ScheduledTasks
+$testName = "LabTrackerTest-" + [Guid]::NewGuid().ToString()
+function Unregister-ScheduledTask { param($TaskName, $Confirm, $ErrorAction) }
+function Register-ScheduledTask {
+    param($TaskName, $Action, $Trigger, $Settings, $Description)
+    if ($TaskName -ne $testName) { throw "Unexpected task name" }
+    @{ executable = $Action.Execute; arguments = $Action.Arguments } |
+        ConvertTo-Json | Set-Content -LiteralPath $env:TEST_TASK -Encoding UTF8
+}
+if ($env:TEST_DENY_ACL -eq "1") {
+    function Set-Acl { throw "Permissions unavailable" }
+}
+& $env:TEST_INSTALLER -BaseUrl $env:TEST_URL -TaskName $testName
+$path = Join-Path $env:LOCALAPPDATA 'LabTracker\daily-review.secrets.json'
+if (Test-Path -LiteralPath $path) {
+    $acl = Get-Acl -LiteralPath $path
+    $sid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User
+    $rules = @($acl.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier]))
+    if (-not $acl.AreAccessRulesProtected -or $rules.Count -ne 1 -or
+        $rules[0].IdentityReference -ne $sid -or $rules[0].AccessControlType -ne 'Allow' -or
+        $rules[0].FileSystemRights -ne 'FullControl') {
+        throw "The saved credentials are not private to the current user"
+    }
+}
+""",
+        encoding="utf-8",
     )
-    # A planted reparse point (symlink/junction) at the secrets path is refused.
-    assert "ReparsePoint" in installer
+
+    def install(
+        url="https://lab.example.org", *, success=True, deny_permissions=False, **credentials
+    ):
+        env = {k: v for k, v in os.environ.items() if k not in SECRET_KEYS}
+        env.update(
+            LOCALAPPDATA=str(sandbox),
+            TEST_INSTALLER=str(INSTALLER),
+            TEST_DENY_ACL=str(int(deny_permissions)),
+            TEST_TASK=str(task),
+            TEST_URL=url,
+            **credentials,
+        )
+        task.unlink(missing_ok=True)
+        result = subprocess.run(
+            [
+                shell,
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+                str(driver),
+            ],
+            env=env,
+            text=True,
+            capture_output=True,
+            timeout=30,
+        )
+        assert (result.returncode == 0) == success, result.stdout + result.stderr
+        assert task.exists() == success
+        if success:
+            action = json.loads(task.read_text(encoding="utf-8-sig"))
+            assert action["executable"].lower() == "powershell.exe"
+            args = action["arguments"]
+            assert f'-File "{TRIGGER}"' in args
+            assert f'-SecretsFile "{sandbox / "LabTracker" / "daily-review.secrets.json"}"' in args
+            assert f'-LogFile "{sandbox / "LabTracker" / "daily-review.log"}"' in args
+            assert f'-BaseUrl "{url.rstrip("/")}"' in args
+            for secret in credentials.values():
+                assert secret not in args + result.stdout + result.stderr
+        return result
+
+    return install, sandbox / "LabTracker" / "daily-review.secrets.json"
 
 
-def test_installer_keeps_existing_credentials_when_none_exported() -> None:
-    installer = _text(INSTALLER)
-
-    assert "keeping the existing credentials" in installer
-
-
-def test_installer_completes_a_lone_admin_credential_from_the_stored_file() -> None:
-    # Only LAB_TRACKER_ADMIN_PASS (or only _USER) set in the session must not
-    # overwrite the file with half a login: the missing half is carried over
-    # from the stored file, or the installer refuses before writing anything.
-    installer = _text(INSTALLER)
-
-    assert (
-        '$credentials.Contains("LAB_TRACKER_ADMIN_USER") -xor '
-        '$credentials.Contains("LAB_TRACKER_ADMIN_PASS")'
-    ) in installer
-    completion = installer.index("-xor")
-    stored_read = installer.index("Get-Content -LiteralPath $SecretsFile -Raw", completion)
-    carried = installer.index("$credentials[$missing] = [string]$stored", completion)
-    refusal = installer.index("throw", completion)
-    write = installer.index("WriteAllText($SecretsFile")
-    assert completion < stored_read < write
-    assert completion < carried < write
-    assert completion < refusal < write
-    # The refusal names the way out: drop the lone variable or add its pair.
-    assert "unset $provided, or set $missing too" in installer
-    assert "export both" not in installer
+@pytest.mark.windows
+def test_reinstall_keeps_private_credentials_and_supports_password_rotation(install_task):
+    install, path = install_task
+    install(LAB_TRACKER_ADMIN_USER="first-reviewer", LAB_TRACKER_ADMIN_PASS="dummy-initial")
+    original = path.read_bytes()
+    # Simulate credentials inherited from an older installation with a shared ACL.
+    subprocess.run(["icacls", str(path), "/inheritance:e"], check=True)
+    install()
+    assert path.read_bytes() == original
+    install(LAB_TRACKER_ADMIN_PASS="dummy-rotation")
+    assert json.loads(path.read_text()) == {
+        "LAB_TRACKER_ADMIN_USER": "first-reviewer",
+        "LAB_TRACKER_ADMIN_PASS": "dummy-rotation",
+    }
 
 
-def test_installer_drops_a_stray_admin_half_next_to_an_api_key() -> None:
-    # LAB_TRACKER_API_KEY is a complete credential that takes precedence at run
-    # time, so a lone admin half beside it (with no stored pair to complete)
-    # is dropped with a notice instead of refusing the install.
-    installer = _text(INSTALLER)
-
-    completion = installer.index("-xor")
-    carried = installer.index("$credentials[$missing] = [string]$stored", completion)
-    api_key_branch = installer.index(
-        'elseif ($credentials.Contains("LAB_TRACKER_API_KEY"))', completion
-    )
-    dropped = installer.index("$credentials.Remove($provided)", completion)
-    refusal = installer.index("throw", completion)
-    write = installer.index("WriteAllText($SecretsFile")
-    assert completion < carried < api_key_branch < dropped < refusal < write
-    assert "LAB_TRACKER_API_KEY takes precedence" in installer
-    doc = " ".join(_text(DOC).split())
-    assert "takes precedence over the admin login at run time" in doc
-    assert "unset the lone variable, or export its pair too" in doc
+@pytest.mark.windows
+def test_partial_login_does_not_replace_a_complete_credential(install_task):
+    install, path = install_task
+    install(LAB_TRACKER_API_KEY="test-review-token", LAB_TRACKER_ADMIN_USER="stray-reviewer")
+    assert json.loads(path.read_text()) == {"LAB_TRACKER_API_KEY": "test-review-token"}
+    original = path.read_bytes()
+    result = install(LAB_TRACKER_ADMIN_PASS="dummy-partial", success=False)
+    assert "LAB_TRACKER_ADMIN_USER" in result.stderr
+    assert path.read_bytes() == original
 
 
-def test_installer_warns_for_a_remote_url_without_credentials() -> None:
-    installer = _text(INSTALLER)
-
-    assert "Write-Warning" in installer
-    assert "no credential" in installer.lower()
-
-
+@pytest.mark.windows
 @pytest.mark.parametrize(
     "url", ["http://127.0.0.1:8000", "https://lab.example.org", "https://lab.example.org/api"]
 )
-def test_installer_base_url_pattern_accepts_plain_urls(url: str) -> None:
-    assert _base_url_pattern(_text(INSTALLER)).match(url)
+def test_installer_accepts_plain_urls_and_warns_if_remote(install_task, url):
+    install, _ = install_task
+    result = install(url)
+    assert ("no credential" in result.stdout.lower()) == ("127.0.0.1" not in url)
 
 
+@pytest.mark.windows
 @pytest.mark.parametrize(
     "url",
     [
@@ -148,43 +161,63 @@ def test_installer_base_url_pattern_accepts_plain_urls(url: str) -> None:
         "",
     ],
 )
-def test_installer_base_url_pattern_rejects_task_argument_breakouts(url: str) -> None:
-    installer = _text(INSTALLER)
-    assert "-cnotmatch $SafeBaseUrlPattern" in installer
-    assert not _base_url_pattern(installer).match(url)
+def test_invalid_url_never_registers_a_task(install_task, url):
+    install, path = install_task
+    install(url, success=False, LAB_TRACKER_API_KEY="dummy-token")
+    assert not path.exists()
 
 
-def test_trigger_reads_the_secrets_file_structurally() -> None:
-    trigger = _text(TRIGGER)
+@pytest.mark.windows
+def test_permission_failure_never_writes_a_token(install_task):
+    install, path = install_task
+    result = install(deny_permissions=True, success=False, LAB_TRACKER_API_KEY="dummy-token")
+    assert "Permissions unavailable" in result.stderr
+    assert not path.exists() or path.read_bytes() == b""
 
-    assert "[string]$SecretsFile = $env:LAB_TRACKER_SECRETS_FILE" in trigger
-    assert "ConvertFrom-Json" in trigger
-    assert "Get-Content -LiteralPath $SecretsFile -Raw" in trigger
-    for key in SECRET_KEYS:
-        assert f"$secrets.{key}" in trigger
-    lowered = trigger.lower()
-    assert "invoke-expression" not in lowered
-    assert "iex " not in lowered
-    assert ". $secretsfile" not in lowered
+
+@pytest.mark.windows
+def test_installer_leaves_a_redirected_credentials_directory_untouched(install_task, tmp_path):
+    install, path = install_task
+    target = tmp_path / "other"
+    target.mkdir()
+    path.parent.parent.mkdir()
+    subprocess.run(
+        ["cmd.exe", "/d", "/c", "mklink", "/J", str(path.parent), str(target)], check=True
+    )
+    result = install(success=False, LAB_TRACKER_API_KEY="dummy-token")
+    assert "symbolic link or junction" in " ".join(result.stderr.split())
+    assert list(target.iterdir()) == []
 
 
 @pytest.mark.windows
 @pytest.mark.skipif(os.name != "nt", reason="Windows scheduled task")
-def test_trigger_reports_failure_then_success_to_the_scheduler(tmp_path):
+@pytest.mark.parametrize("credential", ["key", "login"])
+def test_trigger_reports_failure_then_success_to_the_scheduler(tmp_path, credential):
     shell = shutil.which("powershell.exe") or shutil.which("pwsh.exe")
     assert shell, "PowerShell is required for the Windows daily review task"
     calls = []
+    logins = []
 
     class DueHandler(BaseHTTPRequestHandler):
         def do_POST(self):
-            calls.append((self.path, self.headers.get("Authorization")))
-            self.send_response(503 if len(calls) == 1 else 200)
+            if self.path == "/auth/login":
+                logins.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
+                self.send_response(200)
+                body = b'{"data":{"access_token":"from-login"}}'
+            else:
+                calls.append((self.path, self.headers.get("Authorization")))
+                self.send_response(503 if len(calls) == 1 else 200)
+                body = b"{}"
             self.send_header("Content-Type", "application/json")
             self.end_headers()
-            self.wfile.write(b"{}")
+            self.wfile.write(body)
 
     secrets = tmp_path / "credentials.json"
-    secrets.write_text(json.dumps({"LAB_TRACKER_API_KEY": "local-review"}))
+    password = "test-$literal;(value)"
+    credentials = {"LAB_TRACKER_ADMIN_USER": "reviewer", "LAB_TRACKER_ADMIN_PASS": password}
+    if credential == "key":
+        credentials["LAB_TRACKER_API_KEY"] = "local-review"
+    secrets.write_text(json.dumps(credentials))
     log = tmp_path / "review.log"
     with HTTPServer(("127.0.0.1", 0), DueHandler) as server:
         thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -204,10 +237,10 @@ def test_trigger_reports_failure_then_success_to_the_scheduler(tmp_path):
                         f"http://127.0.0.1:{server.server_port}",
                         "-LogFile",
                         str(log),
-                        "-SecretsFile",
-                        str(secrets),
+                        *(["-SecretsFile", str(secrets)] if credential == "key" else []),
                     ],
-                    env={k: v for k, v in os.environ.items() if k not in SECRET_KEYS},
+                    env={k: v for k, v in os.environ.items() if k not in SECRET_KEYS}
+                    | {"LAB_TRACKER_SECRETS_FILE": str(secrets) if credential == "login" else ""},
                     text=True,
                     capture_output=True,
                     timeout=25,
@@ -216,11 +249,15 @@ def test_trigger_reports_failure_then_success_to_the_scheduler(tmp_path):
                 lines = log.read_text().splitlines()
                 assert len(lines) == attempt
                 assert ("triggered" if success else "failed") in lines[-1]
-                assert "local-review" not in log.read_text()
+                for secret in ("local-review", "from-login", password):
+                    assert secret not in log.read_text()
         finally:
             server.shutdown()
             thread.join(timeout=5)
-    assert calls == [("/batches/run-due", "Bearer local-review")] * 2
+    token = "local-review" if credential == "key" else "from-login"
+    assert calls == [("/batches/run-due", "Bearer " + token)] * 2
+    expected = [] if credential == "key" else [{"username": "reviewer", "password": password}] * 2
+    assert logins == expected
 
 
 def test_docs_describe_the_windows_credential_file() -> None:
@@ -228,3 +265,5 @@ def test_docs_describe_the_windows_credential_file() -> None:
 
     assert "%LOCALAPPDATA%\\LabTracker\\daily-review.secrets.json" in doc
     assert "%LOCALAPPDATA%\\LabTracker\\daily-review.log" in doc
+    assert "takes precedence over the admin login at run time" in " ".join(doc.split())
+    assert "unset the lone variable, or export its pair too" in " ".join(doc.split())

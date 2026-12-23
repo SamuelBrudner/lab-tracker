@@ -28,15 +28,14 @@ import pytest
 from alembic import command
 from alembic.config import Config
 from alembic.script import ScriptDirectory
-from sqlalchemy import create_engine, event, inspect, text
+from sqlalchemy import event, inspect, text
 from sqlalchemy.engine import Connection, Engine
 
 from lab_tracker.backup import create_sqlite_backup
-from tests.support.database import alembic_config
+from tests.support.database import alembic_config, create_test_engine
 from tests.support.paths import REPO_ROOT
 
 _ALEMBIC_DIR = REPO_ROOT / "src" / "lab_tracker" / "alembic"
-_VERSIONS_DIR = _ALEMBIC_DIR / "versions"
 _ADVISORY = "docs/advisories/2026-09-sqlite-migration-cascade.md"
 
 Statement = tuple[str, dict[str, Any]]
@@ -116,7 +115,7 @@ def _database_url(tmp_path: Path, name: str) -> str:
 
 @contextmanager
 def _engine(database_url: str) -> Iterator[Engine]:
-    engine = create_engine(
+    engine = create_test_engine(
         database_url,
         future=True,
         connect_args={"check_same_thread": False},
@@ -770,17 +769,24 @@ def test_sqlite_upgrade_refuses_to_run_over_stale_batch_tables(
     assert _current_revision(database_url) == _head_revision()
 
 
-def test_no_revision_toggles_sqlite_foreign_keys() -> None:
-    """env.py owns FK enforcement for the whole run; revisions must not toggle it.
+def test_upgrade_returns_a_connection_that_rejects_orphans(tmp_path, monkeypatch) -> None:
+    import sqlalchemy
+    from sqlalchemy.exc import IntegrityError
 
-    ``PRAGMA foreign_keys`` is a no-op inside a transaction, so a per-revision
-    OFF/ON pair either does nothing or leaves enforcement off for later
-    revisions depending on the starting revision.
-    """
-
-    offenders = sorted(
-        path.name
-        for path in _VERSIONS_DIR.glob("*.py")
-        if "foreign_keys" in path.read_text(encoding="utf-8").lower()
-    )
-    assert offenders == []
+    url = _database_url(tmp_path, "after-upgrade")
+    monkeypatch.setenv("LAB_TRACKER_DATABASE_URL", url)
+    # Retain the connection that performed the upgrade so opening a new one
+    # cannot hide an upgrade that left foreign key enforcement disabled.
+    engine = sqlalchemy.create_engine(url, poolclass=sqlalchemy.pool.StaticPool)
+    monkeypatch.setattr(sqlalchemy, "engine_from_config", lambda *args, **kwargs: engine)
+    try:
+        command.upgrade(alembic_config(), "head")
+        with engine.connect() as db:
+            db.exec_driver_sql("CREATE TEMP TABLE parent (id INTEGER PRIMARY KEY)")
+            db.exec_driver_sql("CREATE TEMP TABLE child (parent_id INTEGER REFERENCES parent)")
+            db.exec_driver_sql("INSERT INTO parent VALUES (1)")
+            db.exec_driver_sql("INSERT INTO child VALUES (1)")
+            with pytest.raises(IntegrityError, match="FOREIGN KEY"):
+                db.exec_driver_sql("INSERT INTO child VALUES (2)")
+    finally:
+        engine.dispose()

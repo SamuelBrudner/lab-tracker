@@ -1,11 +1,12 @@
 import * as React from "react";
 
 import { apiRequest } from "../../shared/api.js";
+import { useProjectRequest } from "../../hooks/useProjectRequest.js";
 import { newCaptureId } from "../../shared/capture-upload.js";
 import { formatDate } from "../../shared/formatters.js";
 import { notes as notesGateway, sessions as sessionsGateway } from "../../shared/gateways/index.js";
 
-const { useCallback, useEffect, useRef, useState } = React;
+const { useCallback, useLayoutEffect, useRef, useState } = React;
 
 // Dismissals are per device: a suggestion id is stable on the server, so one
 // key per id is enough and survives reloads without any server state.
@@ -95,37 +96,32 @@ function SessionSuggestionsCard({
   const [pendingId, setPendingId] = useState("");
   const [message, setMessage] = useState("");
   const [error, setError] = useState("");
-  const generationRef = useRef(0);
+  const startRequest = useProjectRequest(projectId, token);
   // Keep each suggestion's identity from before the first request through
   // the final attachment. Even the first successful reply can be lost.
   const appliedRef = useRef(new Map());
 
   const load = useCallback(async () => {
-    const generation = ++generationRef.current;
-    if (!projectId) {
-      setSuggestions([]);
-      return;
-    }
+    const isCurrent = startRequest(projectId);
+    if (!isCurrent) return;
     try {
       const report = await sessionsGateway.listSessionSuggestions(projectId, { token });
-      if (generation === generationRef.current) {
+      if (isCurrent()) {
         setSuggestions(report.suggestions || []);
       }
     } catch {
-      if (generation === generationRef.current) {
+      if (isCurrent()) {
         setSuggestions([]);
       }
     }
-  }, [projectId, token]);
+  }, [projectId, startRequest, token]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     setSuggestions([]);
     setMessage("");
     setError("");
+    setPendingId("");
     load();
-    return () => {
-      generationRef.current += 1;
-    };
   }, [load]);
 
   const visible = suggestions.filter(
@@ -173,6 +169,8 @@ function SessionSuggestionsCard({
   }
 
   async function apply(suggestion, { attach = false } = {}) {
+    const isCurrent = startRequest(projectId);
+    if (!isCurrent) return;
     setPendingId(suggestion.suggestion_id);
     setMessage("");
     setError("");
@@ -183,9 +181,11 @@ function SessionSuggestionsCard({
           { ended_at: suggestion.end_at, status: "closed" },
           { token }
         );
+        if (!isCurrent()) return;
         setMessage("Session ended.");
       } else {
         await applyStart(suggestion, attach);
+        if (!isCurrent()) return;
         setMessage(
           attach ? "Session recorded and captures attached." : "Session recorded."
         );
@@ -193,8 +193,11 @@ function SessionSuggestionsCard({
       appliedRef.current.delete(suggestion.suggestion_id);
       setHiddenIds((current) => new Set([...current, suggestion.suggestion_id]));
       onApplied?.();
+      setPendingId("");
       await load();
     } catch (err) {
+      if (!isCurrent()) return;
+      setPendingId("");
       const reason = err?.message || "request failed.";
       if (appliedRef.current.get(suggestion.suggestion_id)?.sessionId) {
         // The session exists; keep the suggestion so a retry can finish it
@@ -204,8 +207,6 @@ function SessionSuggestionsCard({
       } else {
         setError(err?.message || "Could not apply the suggestion.");
       }
-    } finally {
-      setPendingId("");
     }
   }
 

@@ -27,10 +27,11 @@ from collections.abc import Iterator, Sequence
 import pytest
 from alembic.autogenerate import compare_metadata
 from alembic.runtime.migration import MigrationContext
-from sqlalchemy import Index, create_engine
+from sqlalchemy import Index
 
 from lab_tracker import db_models  # noqa: F401  (registers every mapped table)
 from lab_tracker.db import Base
+from tests.support.database import create_test_engine
 
 
 def _flatten(diffs: Sequence[object]) -> Iterator[object]:
@@ -55,7 +56,7 @@ def _describe(diff: object) -> str:
 
 
 def _schema_drift(database_url: str) -> list[str]:
-    engine = create_engine(database_url, future=True)
+    engine = create_test_engine(database_url, future=True)
     try:
         with engine.connect() as connection:
             context = MigrationContext.configure(

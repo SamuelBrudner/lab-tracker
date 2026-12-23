@@ -701,6 +701,30 @@ def test_ownership_reassignment_route_records_audit_and_requires_admin(
     assert fetched.json()["data"]["reassignment_id"] == reassignment_id
 
 
+def test_transfer_with_conflicting_project_keys_preserves_owners_and_retries(client):
+    departing, successor = [_register_user(client, role=Role.ADMIN) for _ in range(2)]
+    body = {"name": "Pilot", "client_capture_id": "pilot"}
+
+    def save(headers, status):
+        response = client.post("/projects", headers=headers, json=body)
+        assert response.status_code == status, response.text
+        return response.json()["data"]["project_id"]
+
+    projects = [(headers, user, save(headers, 201)) for headers, user in (departing, successor)]
+    assert projects[0][2] != projects[1][2]
+    path = "/ownership-reassignments"
+    response = client.post(
+        path, headers=successor[0], json={"from_user_id": departing[1], "to_user_id": successor[1]}
+    )
+    assert response.status_code == 409, response.text
+    assert "client_capture_id" in response.json()["error"]["message"]
+    assert client.get(path, headers=successor[0]).json()["data"] == []
+    for headers, user_id, project_id in projects:
+        assert save(headers, 200) == project_id
+        current = client.get(f"/projects/{project_id}", headers=headers).json()["data"]
+        assert current["created_by_user_id"] == user_id
+
+
 def test_handoff_history_matches_both_source_and_destination(client, admin_auth_headers):
     _, a = _register_user(client, role=Role.EDITOR)
     _, b = _register_user(client, role=Role.EDITOR)

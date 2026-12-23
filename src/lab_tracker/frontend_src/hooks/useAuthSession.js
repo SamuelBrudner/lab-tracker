@@ -85,7 +85,7 @@ function useAuthSession({ replace, setBusy, setFlash, storage }) {
   const [user, setUser] = useState(null);
   const [authChecked, setAuthChecked] = useState(false);
   const [authEnabled, setAuthEnabled] = useState(true);
-  const [persistenceDegraded, setPersistenceDegraded] = useState(false);
+  const [persistenceDegraded, setPersistenceDegraded] = useState(() => authStorage.isDegraded());
 
   const [authMode, setAuthMode] = useState(initialInvitation.token ? "register" : "login");
   const [authUsername, setAuthUsername] = useState(initialInvitation.email);
@@ -109,20 +109,26 @@ function useAuthSession({ replace, setBusy, setFlash, storage }) {
     [user]
   );
 
+  // An older tab can keep running after someone else signs in, even while
+  // /auth/me or a token refresh is in flight. Check ownership at reply time.
+  const ownsSavedSession = useCallback(
+    () => readInitialToken(authStorage) === token,
+    [authStorage, token]
+  );
+
+  const clearSavedSession = useCallback(() => {
+    if (!ownsSavedSession()) return;
+    authStorage.removeItem(TOKEN_STORAGE_KEY);
+    authStorage.removeItem(TOKEN_EXPIRES_AT_STORAGE_KEY);
+    if (authStorage.isDegraded()) setPersistenceDegraded(true);
+  }, [authStorage, ownsSavedSession]);
+
   const clearSession = useCallback(() => {
+    clearSavedSession();
     setToken("");
     setTokenExpiresAt("");
     setUser(null);
-  }, []);
-
-  const applyAuthPayload = useCallback((payload) => {
-    // Claim before the user is set, so no draft UI mounted by this sign-in can
-    // read a different user's unsent text.
-    claimLocalDraftsFor(payload?.user?.user_id);
-    setToken(payload?.access_token || "");
-    setTokenExpiresAt(payload?.expires_at || "");
-    setUser(payload?.user || null);
-  }, []);
+  }, [clearSavedSession]);
 
   const persistTokenForReload = useCallback(
     (nextToken, nextExpiresAt = "") => {
@@ -135,20 +141,17 @@ function useAuthSession({ replace, setBusy, setFlash, storage }) {
     [authStorage]
   );
 
-  useEffect(() => {
-    // Route persistence through the adapter: these writes/removes can no longer
-    // throw into the error boundary. The in-memory state above stays the source
-    // of truth, so a degraded write never signs the user out.
-    if (token) {
-      persistTokenForReload(token, tokenExpiresAt);
-    } else {
-      authStorage.removeItem(TOKEN_STORAGE_KEY);
-      authStorage.removeItem(TOKEN_EXPIRES_AT_STORAGE_KEY);
+  const applyAuthPayload = useCallback((payload, { refresh = false } = {}) => {
+    // Interactive sign-in takes over this browser. A background refresh may
+    // update only its own tab if the saved session has since changed.
+    if (!refresh || ownsSavedSession()) {
+      claimLocalDraftsFor(payload.user.user_id);
+      persistTokenForReload(payload.access_token, payload.expires_at);
     }
-    if (authStorage.isDegraded()) {
-      setPersistenceDegraded(true);
-    }
-  }, [authStorage, persistTokenForReload, token, tokenExpiresAt]);
+    setToken(payload.access_token);
+    setTokenExpiresAt(payload.expires_at);
+    setUser(payload.user);
+  }, [ownsSavedSession, persistTokenForReload]);
 
   useEffect(() => {
     function handleAuthRejected(event) {
@@ -197,9 +200,10 @@ function useAuthSession({ replace, setBusy, setFlash, storage }) {
       .then(({ authEnabled: nextAuthEnabled, user: nextUser }) => {
         if (!canceled) {
           setAuthEnabled(nextAuthEnabled);
-          claimLocalDraftsFor(nextUser?.user_id);
+          if (ownsSavedSession()) claimLocalDraftsFor(nextUser?.user_id);
           setUser(nextUser);
           if (!nextAuthEnabled && token) {
+            clearSavedSession();
             setToken("");
             setTokenExpiresAt("");
           }
@@ -227,7 +231,7 @@ function useAuthSession({ replace, setBusy, setFlash, storage }) {
     return () => {
       canceled = true;
     };
-  }, [clearSession, setBusy, setFlash, token]);
+  }, [clearSavedSession, clearSession, ownsSavedSession, setBusy, setFlash, token]);
 
   useEffect(() => {
     if (!authEnabled || !token || !tokenExpiresAt || isStaticDemoEnabled()) {
@@ -252,7 +256,7 @@ function useAuthSession({ replace, setBusy, setFlash, storage }) {
           token,
         });
         if (!canceled) {
-          applyAuthPayload(payload);
+          applyAuthPayload(payload, { refresh: true });
         }
       } catch (err) {
         if (canceled) {
@@ -377,7 +381,7 @@ function useAuthSession({ replace, setBusy, setFlash, storage }) {
     }
     // localStorage is per-origin, so unsent research prose would otherwise be
     // offered to whoever signs in next on a shared lab machine.
-    clearAllLocalDrafts();
+    clearAllLocalDrafts(user?.user_id);
     clearSession();
     setAuthBootstrapToken("");
     setAuthPassword("");
@@ -414,4 +418,4 @@ function useAuthSession({ replace, setBusy, setFlash, storage }) {
   };
 }
 
-export { MIN_REFRESH_DELAY_MS, useAuthSession };
+export { useAuthSession };

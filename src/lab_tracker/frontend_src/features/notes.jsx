@@ -22,7 +22,7 @@ function NotePanel({
   onRestoreNoteText,
   onCreateTextNote,
   onUploadNote,
-  pendingFileName,
+  pendingUploads = [],
   onForgetFile,
   activeQuestions,
   notes,
@@ -84,15 +84,20 @@ function NotePanel({
       {selectedProjectId ? (
         <form key={selectedProjectId} className="form" onSubmit={onUploadNote}>
           <h3>File upload</h3>
-          {pendingFileName ? (
-            <div className="stack">
-              <p>The last upload of {pendingFileName} was not confirmed. Use the same file,
-                transcript and question to retry, or start a new upload to save a separate note.</p>
-              <button type="button" className="btn-secondary" disabled={busy} onClick={onForgetFile}>
+          {pendingUploads.map(({ id, name, transcript, question }, index) => (
+            <div key={id} className="stack" role="group" aria-labelledby={`pending-${id}`}>
+              <strong id={`pending-${id}`}>
+                Unconfirmed upload of {name}{pendingUploads.length > 1 ? ` (attempt ${index + 1})` : ""}
+              </strong>
+              {transcript ? <p>Transcript: {transcript}</p> : null}
+              {question ? <p>Question: {question}</p> : null}
+              <p>Use the same file, transcript and question to retry, or start a new upload
+                to save a separate note.</p>
+              <button type="button" className="btn-secondary" disabled={busy} onClick={() => onForgetFile(id)}>
                 Start a new upload
               </button>
             </div>
-          ) : null}
+          ))}
           <label>
             Select file
             <input type="file" name="file" disabled={!canWrite || busy} />
@@ -128,12 +133,12 @@ function NotePanel({
       ) : null}
       <div className="stack">
         {notes.map((note) => (
-          <article className="item" key={note.note_id}>
+          <article className="item" key={note.note_id} aria-labelledby={`recent-note-${note.note_id}`}>
             <div className="item-head">
               <span className="pill">{note.status}</span>
               <span className="subtle">{formatDate(note.created_at)}</span>
             </div>
-            <p>
+            <p id={`recent-note-${note.note_id}`}>
               {note.transcribed_text ||
                 note.raw_content ||
                 note.raw_asset?.filename ||
@@ -154,7 +159,12 @@ function NotePanel({
   );
 }
 
-function NoteDetailCard({
+// A history jump opens a new editor with independent consent and pending work.
+function NoteDetailCard(props) {
+  return <NoteEditor key={props.noteId} {...props} />;
+}
+
+function NoteEditor({
   token,
   noteId,
   projects,
@@ -202,10 +212,12 @@ function NoteDetailCard({
     !isMemberOnboardingCheckpoint && (isImage || isAudio || isText || note?.raw_content)
   );
   const [externalProviderConsent, setExternalProviderConsent] = useState(false);
-  // History can change the routed note without unmounting the card.
+  const [draftPending, setDraftPending] = useState(false);
+  const activeRef = useRef(true);
   useLayoutEffect(() => {
-    setExternalProviderConsent(false);
-  }, [noteId]);
+    activeRef.current = true;
+    return () => { activeRef.current = false; };
+  }, []);
 
   const project = useMemo(() => {
     if (!note) {
@@ -276,17 +288,8 @@ function NoteDetailCard({
     }
   }, [loadedNoteId, serverTranscript]);
 
-  // A mutation response is adopted only while the card still shows that note:
-  // the card is reused across note routes, so a slow response for the note the
-  // user just left must not replace the one now loaded. Returns whether the
-  // response belongs to the routed note.
-  const routedNoteIdRef = useRef(noteId);
-  useEffect(() => {
-    routedNoteIdRef.current = noteId;
-  }, [noteId]);
-
   function adoptUpdatedNote(updated) {
-    if (routedNoteIdRef.current !== updated.note_id) {
+    if (!activeRef.current || noteId !== updated.note_id) {
       return false;
     }
     setNote((current) => (current?.note_id === updated.note_id ? updated : current));
@@ -296,14 +299,15 @@ function NoteDetailCard({
   // The transcript editor is locked while a save or transcription is in
   // flight: its response replaces the text, which would drop anything typed.
   const [transcriptLocked, setTranscriptLocked] = useState(false);
+  const editingLocked = transcriptLocked || draftPending;
 
   async function saveTranscript({ silent = false } = {}) {
-    if (!note || !canWrite || transcriptLocked) {
+    if (!note || !canWrite || editingLocked) {
       return null;
     }
-    setBusy(true);
     setTranscriptLocked(true);
     if (!silent) {
+      setBusy(true);
       setFlash("", "");
     }
     try {
@@ -326,22 +330,22 @@ function NoteDetailCard({
           token,
         })
       );
-      adoptUpdatedNote(updated);
+      if (!adoptUpdatedNote(updated)) return null;
       if (!silent) {
         setFlash("Transcript saved.");
       }
       return updated;
     } catch (err) {
-      setFlash("", err.message || "Failed to save transcript.");
+      if (activeRef.current) setFlash("", err.message || "Failed to save transcript.");
       return null;
     } finally {
       setTranscriptLocked(false);
-      setBusy(false);
+      if (!silent) setBusy(false);
     }
   }
 
   async function handleTranscribeVoiceNote() {
-    if (!note || !canWrite || transcriptLocked || !isAudio) {
+    if (!note || !canWrite || editingLocked || !isAudio) {
       return;
     }
     setBusy(true);
@@ -362,10 +366,10 @@ function NoteDetailCard({
       // effect then leaves any edit made after this render alone.
       if (adoptUpdatedNote(updated)) {
         setTranscriptText(updated.transcribed_text || "");
+        setFlash("Voice transcript ready.");
       }
-      setFlash("Voice transcript ready.");
     } catch (err) {
-      setFlash("", err.message || "Failed to transcribe voice note.");
+      if (activeRef.current) setFlash("", err.message || "Failed to transcribe voice note.");
     } finally {
       setTranscriptLocked(false);
       setBusy(false);
@@ -373,13 +377,14 @@ function NoteDetailCard({
   }
 
   async function handleDraftGraphUpdate(mode = "graph_context") {
-    if (!note || !canWrite || transcriptLocked || !canDraft) {
+    if (!note || !canWrite || editingLocked || !canDraft) {
       return;
     }
     if (isAudio && !transcriptText.trim()) {
       setFlash("", "Transcribe or enter a transcript before drafting from voice.");
       return;
     }
+    setDraftPending(true);
     setBusy(true);
     setFlash("", "");
     try {
@@ -400,8 +405,14 @@ function NoteDetailCard({
         method: "POST",
         token,
       });
+      // A submitted draft can still finish after the person leaves this note.
+      // Its result belongs to that review, never to the current page.
+      if (!activeRef.current) return;
       if (draft?.status === "failed") {
         setFlash("", draft.error_metadata?.message || "Graph draft failed.");
+      } else if (typeof draft?.change_set_id !== "string" || !draft.change_set_id.trim()) {
+        setFlash("", "The server did not return a draft ID. Check for the draft before retrying.");
+        return;
       } else {
         setFlash(
           mode === "image_only"
@@ -413,8 +424,9 @@ function NoteDetailCard({
         navigate(`/app/graph-drafts/${draft.change_set_id}`);
       }
     } catch (err) {
-      setFlash("", err.message || "Failed to draft graph update.");
+      if (activeRef.current) setFlash("", err.message || "Failed to draft graph update.");
     } finally {
+      setDraftPending(false);
       setBusy(false);
     }
   }
@@ -449,7 +461,7 @@ function NoteDetailCard({
               <div className="subtle">Transcribed text</div>
               <textarea
                 className="transcript-editor"
-                disabled={!canWrite || isMemberOnboardingCheckpoint || transcriptLocked}
+                disabled={!canWrite || isMemberOnboardingCheckpoint || editingLocked}
                 onChange={(event) => setTranscriptText(event.target.value)}
                 value={transcriptText}
               />
@@ -518,7 +530,7 @@ function NoteDetailCard({
           <button
             type="button"
             className="btn-secondary"
-            disabled={!canWrite || transcriptLocked}
+            disabled={!canWrite || editingLocked}
             onClick={handleTranscribeVoiceNote}
           >
             Transcribe voice
@@ -528,7 +540,7 @@ function NoteDetailCard({
           <button
             type="button"
             className="btn-secondary"
-            disabled={!canWrite || transcriptLocked}
+            disabled={!canWrite || editingLocked}
             onClick={() => saveTranscript()}
           >
             Save transcript
@@ -539,7 +551,7 @@ function NoteDetailCard({
             <input
               type="checkbox"
               checked={externalProviderConsent}
-              disabled={!canWrite}
+              disabled={!canWrite || draftPending}
               onChange={(event) => setExternalProviderConsent(event.target.checked)}
             />
             I consent to send this note and its project context to the configured external
@@ -550,7 +562,7 @@ function NoteDetailCard({
           <button
             type="button"
             className="btn-primary"
-            disabled={!canWrite || transcriptLocked}
+            disabled={!canWrite || editingLocked}
             onClick={() => handleDraftGraphUpdate("graph_context")}
           >
             Draft graph update
@@ -560,7 +572,7 @@ function NoteDetailCard({
           <button
             type="button"
             className="btn-secondary"
-            disabled={!canWrite || transcriptLocked}
+            disabled={!canWrite || editingLocked}
             onClick={() => handleDraftGraphUpdate("image_only")}
           >
             Draft image-only

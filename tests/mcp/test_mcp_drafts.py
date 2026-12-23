@@ -8,8 +8,9 @@ import pytest
 
 from lab_tracker import mcp_server
 from lab_tracker.auth import PAT_SCOPE_GRAPH_CURATE
-from lab_tracker.mcp_tools import READ_TOOLS, WRITE_TOOLS, write
-from tests.support.drafts import project_note_question
+from lab_tracker.mcp_tools import write
+from tests.support.draft_reviews import review_walkthrough
+from tests.support.drafts import create_project, project_note_question, stage_note
 from tests.support.drafts_delegation import (
     curation_patch,
     draft_for_note,
@@ -19,10 +20,12 @@ from tests.support.drafts_delegation import (
     read_draft,
     token_headers,
 )
-from tests.support.drafts_patches import link_note_operation
+from tests.support.drafts_patches import batch_patch, link_note_operation
+from tests.support.drafts_providers import FakeBatchDraftClient, FakeDraftClient
 from tests.support.mcp import (
-    PROJECT_ID,
     _json_response,
+    call_data_tool,
+    call_tool,
     mcp_client,
 )
 
@@ -60,72 +63,17 @@ def test_client_request_graph_draft_posts_to_note_route() -> None:
     assert [request.url.path for request in requests] == [f"/notes/{NOTE_ID}/graph-drafts"]
 
 
-def test_client_list_my_drafts_sends_mine_true() -> None:
-    requests: list[httpx.Request] = []
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        requests.append(request)
-        return _json_response(200, {"data": [], "meta": {"total": 0}})
-
-    client = mcp_server.LabTrackerAPIClient(
-        mcp_server.MCPSettings(base_url="http://testserver"),
-        transport=httpx.MockTransport(handler),
-    )
-    try:
-        client.list_my_drafts()
-        client.list_my_drafts(status="ready", project_id=PROJECT_ID, limit=10)
-        with pytest.raises(mcp_server.LabTrackerAPIError, match="Allowed draft statuses"):
-            client.list_my_drafts(status="pending")
-        with pytest.raises(mcp_server.LabTrackerAPIValidationError, match="project_id"):
-            client.list_my_drafts(project_id="not-a-uuid")
-    finally:
-        client.close()
-
-    assert [request.url.path for request in requests] == ["/batches", "/batches"]
-    assert dict(requests[0].url.params) == {"mine": "true", "limit": "200", "offset": "0"}
-    assert dict(requests[1].url.params) == {
-        "mine": "true",
-        "status": "ready",
-        "project_id": PROJECT_ID,
-        "limit": "10",
-        "offset": "0",
-    }
-
-
-def test_client_create_calls_forward_origin_only_when_given() -> None:
-    bodies: list[dict] = []
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        bodies.append(json.loads(request.content.decode("utf-8")))
-        return _json_response(201, {"data": {}})
-
-    client = mcp_server.LabTrackerAPIClient(
-        mcp_server.MCPSettings(base_url="http://testserver"),
-        transport=httpx.MockTransport(handler),
-    )
-    try:
-        client.create_note(project_id="project-1", raw_content="capture", origin="ai_executed")
-        client.create_note(project_id="project-1", raw_content="capture")
-        client.create_question(project_id=PROJECT_ID, text="Which?", origin="user")
-        client.create_goal(
-            project_id=PROJECT_ID, goal_type="paper", title="Goal", origin="ai_executed"
-        )
-        client.record_evidence_bundle(
-            project_id=PROJECT_ID,
-            source_note={"kind": "create", "raw_content": "n"},
-            origin="ai_executed",
-        )
-        with pytest.raises(mcp_server.LabTrackerAPIError, match="Allowed origin"):
-            client.create_note(project_id="project-1", raw_content="capture", origin="ai_suggested")
-    finally:
-        client.close()
-
-    assert bodies[0]["origin"] == "ai_executed"
-    assert "origin" not in bodies[1]
-    assert bodies[2]["origin"] == "user"
-    assert bodies[3]["origin"] == "ai_executed"
-    assert bodies[4]["origin"] == "ai_executed"
-    assert len(bodies) == 5
+@pytest.mark.parametrize(
+    ("filters", "message"),
+    [
+        ({"status": "pending"}, "Allowed draft statuses"),
+        ({"project_id": "not-a-uuid"}, "project_id"),
+    ],
+)
+def test_invalid_queue_filters_explain_the_error(client, admin_auth_headers, filters, message):
+    result = call_tool(client, admin_auth_headers, "lab_tracker_list_my_drafts", **filters)
+    assert result["data"] is None
+    assert message in result["error"]["message"]
 
 
 @pytest.mark.parametrize("reviewer", ["interactive", "full", "organize"])
@@ -190,6 +138,67 @@ def test_omitting_the_selection_accepts_all_but_an_empty_list_changes_nothing(
     assert read_draft(client, admin_auth_headers, change)["operations"][0]["status"] == "accepted"
 
 
+@pytest.mark.feature_reads
+def test_personal_queue_opens_the_selected_batch_and_preserves_review_history(
+    client, admin_auth_headers, ask
+):
+    previous = review_walkthrough(client, admin_auth_headers)
+    project = create_project(client, admin_auth_headers)
+    note = stage_note(client, admin_auth_headers, project, "Quick memo")
+    client.app.state.graph_draft_client_factory = lambda settings: FakeBatchDraftClient(
+        batch_patch(project)
+    )
+    batch = ask(
+        "lab_tracker_run_graph_draft_batch", project_id=project, user_hint="Review the date"
+    )["data"]
+    queue = ask("lab_tracker_list_my_drafts", project_id=project)
+    (listed,) = queue["data"]
+    assert listed["change_set_id"] == batch["change_set_id"]
+    assert queue["next_action"]["tool"] == "lab_tracker_get_graph_draft"
+    assert "person's action" in queue["next_action"]["reason"]
+    draft = ask(queue["next_action"]["tool"], change_set_id=listed["change_set_id"])["data"]
+    assert draft["source_note_ids"] == [note]
+    assert draft["context_packet"]["user_hint"] == "Review the date"
+    assert draft["operations"][0]["semantic_type"] == "suggest_new_question"
+
+    history = ask("lab_tracker_list_my_drafts", status="committed")
+    (committed,) = history["data"]
+    assert committed["change_set_id"] == previous.first_change_set_id
+    assert ask("lab_tracker_list_my_drafts", status="committed", project_id=project)["data"] == []
+    saved = ask("lab_tracker_get_graph_draft", change_set_id=committed["change_set_id"])["data"]
+    assert saved["status"] == "committed"
+    decisions = {op["operation_id"]: op for op in saved["operations"]}
+    assert decisions[previous.rejected_operation_id]["status"] == "rejected"
+    assert decisions[previous.edited_operation_id]["payload"]["metadata"]["reviewed"] is True
+
+
+def test_delegated_commit_keeps_the_review_message_and_question_origin(client, admin_auth_headers):
+    project, note, _ = project_note_question(client, admin_auth_headers)
+    draft = draft_for_note(
+        client, admin_auth_headers, note, curation_patch(question_operation(project))
+    )
+    change = draft["change_set_id"]
+    grant_curation(client, admin_auth_headers, project, "full")
+    token = token_headers(client, admin_auth_headers, scope=PAT_SCOPE_GRAPH_CURATE)
+
+    call_data_tool(client, token, "lab_tracker_accept_graph_draft_operations", change_set_id=change)
+    call_data_tool(
+        client,
+        token,
+        "lab_tracker_commit_graph_draft",
+        change_set_id=change,
+        message="Approved from field notes",
+    )
+
+    saved = read_draft(client, admin_auth_headers, change)
+    assert saved["commit_message"] == "Approved from field notes"
+    assert saved["status"] == "committed"
+    question_id = saved["operations"][0]["result_entity_id"]
+    question = client.get(f"/questions/{question_id}", headers=admin_auth_headers)
+    assert question.status_code == 200, question.text
+    assert question.json()["data"]["origin"] == "ai_suggested"
+
+
 def test_draft_tool_hints_steer_a_curate_token_through_the_queue() -> None:
     tools = asyncio.run(mcp_server.server.list_tools())
     tools_by_name = {tool.name: tool for tool in tools}
@@ -205,66 +214,25 @@ def test_draft_tool_hints_steer_a_curate_token_through_the_queue() -> None:
     assert "never run" in get_draft
 
 
-def test_request_graph_draft_tool_posts_and_hints_review_queue(monkeypatch) -> None:
-    from lab_tracker.mcp_tools import write as write_tools
-
-    requests: list[httpx.Request] = []
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        requests.append(request)
-        return _json_response(201, {"data": {"change_set_id": "cs-1", "status": "ready"}})
-
-    api_client = mcp_server.LabTrackerAPIClient(
-        mcp_server.MCPSettings(base_url="http://testserver"),
-        transport=httpx.MockTransport(handler),
+def test_note_draft_can_be_reopened_with_its_original_hint(client, admin_auth_headers, ask):
+    project, note, _ = project_note_question(client, admin_auth_headers)
+    client.app.state.graph_draft_client_factory = lambda settings: FakeDraftClient(
+        curation_patch(question_operation(project))
     )
-    monkeypatch.setattr(write_tools, "client_from_env", lambda: api_client)
-
-    payload = write_tools.lab_tracker_request_graph_draft(NOTE_ID, user_hint="the y axis")
-
-    assert [(request.method, request.url.path) for request in requests] == [
-        ("POST", f"/notes/{NOTE_ID}/graph-drafts")
-    ]
-    assert json.loads(requests[0].content) == {"mode": "graph_context", "user_hint": "the y axis"}
-    assert payload["data"]["change_set_id"] == "cs-1"
-    assert payload["next_action"]["tool"] == "lab_tracker_list_my_drafts"
-    assert "never accept or commit" in payload["next_action"]["reason"]
-
-
-def test_write_tools_forward_origin(monkeypatch) -> None:
-    from lab_tracker.mcp_tools import write as write_tools
-
-    captured: dict[str, dict] = {}
-
-    class FakeClient:
-        def create_note(self, **kwargs):
-            captured["note"] = kwargs
-            return {"data": {"note_id": "note-1"}}
-
-        def create_question(self, **kwargs):
-            captured["question"] = kwargs
-            return {"data": {"question_id": "question-1"}}
-
-        def close(self) -> None:
-            return None
-
-    monkeypatch.setattr(write_tools, "client_from_env", lambda: FakeClient())
-
-    write_tools.lab_tracker_create_note(
-        project_id="project-1", raw_content="capture", origin="ai_executed"
-    )
-    write_tools.lab_tracker_create_question(project_id="project-1", text="Which?")
-
-    assert captured["note"]["origin"] == "ai_executed"
-    assert captured["question"]["origin"] is None
+    payload = ask("lab_tracker_request_graph_draft", note_id=note, user_hint="the y axis")
+    follow_up = payload["next_action"]
+    assert follow_up["tool"] == "lab_tracker_get_graph_draft"
+    draft = ask(follow_up["tool"], **follow_up["arguments"])["data"]
+    assert draft["change_set_id"] == payload["data"]["change_set_id"]
+    assert draft["draft_mode"] == "graph_context"
+    assert draft["source_note_id"] == note
+    assert draft["context_packet"]["user_hint"] == "the y axis"
 
 
 def test_list_my_drafts_is_a_registered_read_tool() -> None:
     tools = asyncio.run(mcp_server.server.list_tools())
     tool = {item.name: item for item in tools}["lab_tracker_list_my_drafts"]
 
-    assert "lab_tracker_list_my_drafts" in {tool.__name__ for tool in READ_TOOLS}
-    assert "lab_tracker_list_my_drafts" not in {tool.__name__ for tool in WRITE_TOOLS}
     assert tool.annotations is not None
     assert tool.annotations.readOnlyHint is True
     draft_request = {item.name: item for item in tools}["lab_tracker_request_graph_draft"]
@@ -273,33 +241,58 @@ def test_list_my_drafts_is_a_registered_read_tool() -> None:
     assert draft_request.annotations.destructiveHint is False
 
 
-def test_list_my_drafts_tool_calls_batches_mine(monkeypatch) -> None:
-    from lab_tracker.mcp_tools import read as read_tools
+def test_quality_report_includes_reviews_created_at_or_after_the_cutoff(client, admin_auth_headers):
+    walk = review_walkthrough(client, admin_auth_headers)
 
-    requests: list[httpx.Request] = []
+    def report(**bounds):
+        result = call_data_tool(
+            client,
+            admin_auth_headers,
+            "lab_tracker_draft_quality",
+            project_id=walk.project_id,
+            **bounds,
+        )
+        assert result["next_action"]["tool"] == "lab_tracker_graph_overview"
+        assert result["data"]["project_id"] == walk.project_id
+        return result["data"]
 
-    def handler(request: httpx.Request) -> httpx.Response:
-        requests.append(request)
-        return _json_response(200, {"data": [], "meta": {"total": 0}})
-
-    api_client = mcp_server.LabTrackerAPIClient(
-        mcp_server.MCPSettings(base_url="http://testserver"),
-        transport=httpx.MockTransport(handler),
-    )
-    read_tools.close_cached_read_client()
-    monkeypatch.setattr(read_tools, "client_from_env", lambda: api_client)
-    try:
-        payload = read_tools.lab_tracker_list_my_drafts(status="ready")
-    finally:
-        read_tools.close_cached_read_client()
-
-    assert [(request.method, request.url.path) for request in requests] == [("GET", "/batches")]
-    assert dict(requests[0].url.params) == {
-        "mine": "true",
-        "status": "ready",
-        "limit": "50",
-        "offset": "0",
+    full = report()
+    [both] = full["groups"]
+    assert both["change_set_count"] == full["change_set_count"] == 2
+    assert {cell["semantic_type"]: cell["proposed"] for cell in full["cells"]} == {
+        "suggest_new_question": 2,
+        "link_note_to_question": 4,
     }
-    assert payload["data"] == []
-    assert payload["next_action"]["tool"] == "lab_tracker_get_graph_draft"
-    assert "person's action" in payload["next_action"]["reason"]
+
+    recent = report(since=walk.second_created_at)
+    [group] = recent["groups"]
+    [cell] = recent["cells"]
+    assert group["change_set_count"] == recent["change_set_count"] == 1
+    assert group["clarification_request_count"] == 1
+    assert cell["semantic_type"] == "link_note_to_question"
+    assert cell["proposed"] == cell["accepted_bulk_accepted"] == 2
+    assert cell["rejected"] == 0
+
+    future = report(since="2999-01-01T00:00:00Z")
+    assert future["change_set_count"] == 0
+    assert future["groups"] == future["cells"] == []
+
+
+def test_partial_draft_receipt_warns_before_repeating_a_write(monkeypatch):
+    def incomplete_response(request):
+        return _json_response(201, {"data": {"status": "ready"}})
+
+    def connect():
+        return mcp_server.LabTrackerAPIClient(
+            mcp_server.MCPSettings(base_url="http://testserver"),
+            transport=httpx.MockTransport(incomplete_response),
+        )
+
+    monkeypatch.setattr(write, "client_from_env", connect)
+    _, body = asyncio.run(
+        mcp_server.server.call_tool("lab_tracker_request_graph_draft", {"note_id": NOTE_ID})
+    )
+    result = body.get("result", body)
+    assert result["data"]["status"] == "ready"
+    assert result["next_action"]["tool"] is None
+    assert "before retrying" in result["next_action"]["reason"]

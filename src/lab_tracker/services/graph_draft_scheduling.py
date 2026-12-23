@@ -487,6 +487,7 @@ class BatchSchedulingCoordinator(BaseService):
                 run_at_local_time=batch_settings.run_at_local_time,
                 timezone_name=batch_settings.timezone_name,
                 now=current_time,
+                previous_due=batch_settings.next_run_at,
             )
             with self.unit_of_work():
                 claimed_settings = self.scheduling_repository.claim_due_graph_draft_batch_settings(

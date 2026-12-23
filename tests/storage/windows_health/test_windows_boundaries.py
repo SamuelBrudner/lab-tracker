@@ -5,7 +5,7 @@ import io
 import pytest
 
 import lab_tracker._windows_local_store_health_helper as helper
-from tests.support.windows_health import (
+from tests.storage.windows_health.helpers import (
     _CLOUD_TAG,
     _MOUNT_TAG,
     _REPARSE_DIRECTORY,

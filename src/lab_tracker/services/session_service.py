@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING
 from uuid import UUID, uuid4
 
 from lab_tracker.auth import AuthContext
-from lab_tracker.errors import NotFoundError, ValidationError
+from lab_tracker.errors import ConflictError, NotFoundError, ValidationError
 from lab_tracker.models import (
     AcquisitionOutput,
     Dataset,
@@ -244,7 +244,11 @@ class SessionService(BaseService):
             return session
         session.updated_at = utc_now()
         with self.unit_of_work() as repository:
-            repository.sessions.save(session)
+            if not repository.sessions.update_if_current(
+                session, expected_updated_at=before.updated_at
+            ):
+                raise ConflictError("Session changed or was deleted. Refresh before editing.")
+            self.authorization.require_contributor(session.project_id, actor=actor)
         return session
 
     def delete_session(self, session_id: UUID, *, actor: AuthContext | None = None) -> Session:
@@ -375,8 +379,13 @@ class SessionService(BaseService):
                 )
             session.session_type = SessionType.SCIENTIFIC
             session.primary_question_id = primary_question_id
+            previous_update = session.updated_at
             session.updated_at = utc_now()
-            repository.sessions.save(session)
+            if not repository.sessions.update_if_current(
+                session, expected_updated_at=previous_update
+            ):
+                raise ConflictError("Session changed or was deleted. Refresh before promoting.")
+            self.authorization.require_contributor(session.project_id, actor=actor)
         return session
 
     def promote_operational_session_to_dataset(

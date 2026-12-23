@@ -1,4 +1,5 @@
 import * as React from "react";
+import { copySetupCommand, expectCommandsWithheld, setupCommands } from "../test/setup-commands.js";
 
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
@@ -225,7 +226,7 @@ describe("AgentAccessPage", () => {
     expect(mintBody.role).toBe("admin");
     expect(mintBody.scope).toBe("batch_run_due");
     expect(await screen.findByText(/This scheduler token only triggers/)).toBeInTheDocument();
-    expect(document.querySelectorAll(".command-block")).toHaveLength(0);
+    expectCommandsWithheld();
   });
 
   it("repairs admin membership in setup before revealing commands for the actual token", async () => {
@@ -250,7 +251,7 @@ describe("AgentAccessPage", () => {
     renderPage();
     fireEvent.click(screen.getByRole("button", { name: "Create agent token" }));
     const grantButton = await screen.findByRole("button", { name: "Grant project access" });
-    expect(document.querySelectorAll(".command-block")).toHaveLength(0);
+    expectCommandsWithheld();
     expect(screen.getByText("lpat_setup")).toBeInTheDocument();
     expect(granted).toBe(false);
     fireEvent.click(grantButton);
@@ -269,7 +270,7 @@ describe("AgentAccessPage", () => {
     fireEvent.click(screen.getByRole("button", { name: "Create agent token" }));
     await screen.findByRole("button", { name: "Retry access check" });
     expect(screen.queryByRole("button", { name: "Grant project access" })).toBeNull();
-    expect(document.querySelectorAll(".command-block")).toHaveLength(0);
+    expectCommandsWithheld();
     expect(screen.getByText("lpat_failed")).toBeInTheDocument();
   });
 
@@ -285,7 +286,7 @@ describe("AgentAccessPage", () => {
     fireEvent.click(screen.getByRole("button", { name: "Create agent token" }));
     await screen.findByText(/Ask a project owner for contributor access/);
     expect(screen.queryByRole("button", { name: "Grant project access" })).toBeNull();
-    expect(document.querySelectorAll(".command-block")).toHaveLength(0);
+    expectCommandsWithheld();
   });
 
   it("ignores a late access result after switching projects", async () => {
@@ -300,12 +301,12 @@ describe("AgentAccessPage", () => {
     const view = renderPage();
     fireEvent.click(screen.getByRole("button", { name: "Create agent token" }));
     await waitFor(() => expect(resolveOld).toBeDefined());
-    expect(document.querySelectorAll(".command-block")).toHaveLength(0);
+    expectCommandsWithheld();
     view.rerender(page({ selectedProject: nextProject }));
     await screen.findByRole("button", { name: "Grant project access" });
     resolveOld(apiResponse({ project_id: PROJECT.project_id, role: "owner" }));
     await waitFor(() => expect(screen.getByText(/This token has not verified/)).toHaveTextContent("Next project"));
-    expect(document.querySelectorAll(".command-block")).toHaveLength(0);
+    expectCommandsWithheld();
   });
 
   it("keeps commands hidden when granting membership fails and can retry", async () => {
@@ -323,7 +324,7 @@ describe("AgentAccessPage", () => {
     fireEvent.click(screen.getByRole("button", { name: "Create agent token" }));
     fireEvent.click(await screen.findByRole("button", { name: "Grant project access" }));
     await waitFor(() => expect(setFlash).toHaveBeenCalledWith("", "Cannot grant access"));
-    expect(document.querySelectorAll(".command-block")).toHaveLength(0);
+    expectCommandsWithheld();
     allow = true; // An owner fixes membership separately.
     fireEvent.click(screen.getByRole("button", { name: "Retry access check" }));
     await screen.findByText(`lt project bind --project-id ${PROJECT.project_id} --yes`);
@@ -391,10 +392,8 @@ describe("AgentAccessPage", () => {
     expect(screen.getByText("lpat_test-secret")).toBeInTheDocument();
     await screen.findByText(`lt project bind --project-id ${PROJECT.project_id} --yes`);
     const origin = window.location.origin;
-    const commandBlocks = document.querySelectorAll(".command-block");
-    const commandText = Array.from(commandBlocks)
-      .map((node) => node.textContent)
-      .join("\n");
+    const commands = setupCommands();
+    const commandText = commands.join("\n");
     expect(commandText).toContain(
       `lt setup connect --base-url ${origin} --project ${PROJECT.project_id} ` +
         "--save-token --yes"
@@ -415,15 +414,11 @@ describe("AgentAccessPage", () => {
     expect(commandText).toContain("} finally {");
     expect(commandText).not.toContain("LAB_TRACKER_MCP_API_KEY");
 
-    const snippets = Array.from(document.querySelectorAll(".command-snippet"));
-    for (const title of ["Windows (PowerShell)", "macOS / Linux"]) {
-      const snippet = snippets.find(
-        (node) => node.querySelector("strong")?.textContent === title
-      );
-      expect(snippet).toBeDefined();
-      fireEvent.click(snippet.querySelector("button"));
-    }
-    await waitFor(() => expect(writeText).toHaveBeenCalledTimes(2));
+    const windows = copySetupCommand("Windows (PowerShell)");
+    const unix = copySetupCommand("macOS / Linux");
+    expect(windows).toContain("Read-Host");
+    expect(unix).toContain("stty -echo");
+    await waitFor(() => expect(writeText.mock.calls.map(([text]) => text)).toEqual([windows, unix]));
     for (const [copiedSetupBlock] of writeText.mock.calls) {
       expect(copiedSetupBlock).not.toContain("lpat_test-secret");
       expect(copiedSetupBlock).toContain("--save-token --yes");
@@ -453,13 +448,10 @@ describe("AgentAccessPage", () => {
     );
     expect(commandText).toContain("codex mcp list");
     expectPerClientGuidance();
-    const applyingBlocks = Array.from(commandBlocks).filter(
-      (node) =>
-        node.textContent.includes("lt setup init") ||
-        node.textContent.includes("lt project bind") ||
-        node.textContent.includes("codex mcp")
+    const applyingCommands = commands.filter(command =>
+      /lt setup init|lt project bind|codex mcp/.test(command)
     );
-    expect(applyingBlocks.every((node) => !node.textContent.includes("\n"))).toBe(true);
+    expect(applyingCommands.every(command => !command.includes("\n"))).toBe(true);
     expect(document.body.textContent).toContain(
       `uv tool install --force "lab-tracker @ git+https://github.com/` +
         `SamuelBrudner/lab-tracker.git@${SOURCE_REVISION}"`
@@ -523,9 +515,7 @@ describe("AgentAccessPage", () => {
       expect(screen.getByRole("button", { name: "Copy token" })).toBeInTheDocument()
     );
     await screen.findByText(`lt project bind --project-id ${PROJECT.project_id} --yes`);
-    const commandText = Array.from(document.querySelectorAll(".command-block"))
-      .map((node) => node.textContent)
-      .join("\n");
+    const commandText = setupCommands().join("\n");
     expect(commandText).toContain(
       `lt project bind --project-id ${PROJECT.project_id} --yes`
     );
@@ -687,9 +677,7 @@ describe("AgentAccessPage", () => {
     await screen.findByText(
       `Install matching lt and lt-mcp (${SOURCE_REVISION.slice(0, 12)})`
     );
-    const commandText = Array.from(document.querySelectorAll(".command-block"))
-      .map((node) => node.textContent)
-      .join("\n");
+    const commandText = setupCommands().join("\n");
     expect(commandText).toContain(
       `lt setup connect --base-url ${window.location.origin} --project ` +
         `${PROJECT.project_id} --yes`
@@ -734,9 +722,7 @@ describe("AgentAccessPage", () => {
     expect(
       screen.getByText(/Local connection and repository commands are withheld/)
     ).toBeInTheDocument();
-    const commandText = Array.from(document.querySelectorAll(".command-block"))
-      .map((node) => node.textContent)
-      .join("\n");
+    const commandText = setupCommands().join("\n");
     expect(commandText).not.toContain("uv tool install");
     expect(commandText).not.toContain("lt setup connect");
     expect(commandText).not.toContain("lt setup init");

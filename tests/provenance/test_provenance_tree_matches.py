@@ -38,8 +38,8 @@ from lab_tracker.services.provenance_tree_matches import (
     normalize_tree_id,
     tree_matches_for_notes,
 )
+from tests.provenance.helpers import list_links, run_detection
 from tests.support.api import repository_backed_api
-from tests.support.provenance import list_links, run_detection
 
 TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
 OTHER_TREE = "9f2c1d4e5a6b7c8d9e0f1a2b3c4d5e6f70819203"

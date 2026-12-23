@@ -8,6 +8,7 @@ from fastapi.testclient import TestClient
 
 from lab_tracker.db_models import ProjectModel
 from lab_tracker.portfolio_query import UNREVIEWED_CAPTURE_FLAG_THRESHOLD
+from tests.support.project_graph import create_project, create_question
 
 
 class FakeDraftClient:
@@ -42,34 +43,6 @@ def _register_user(
     )
     assert response.status_code == 201
     return response.json()["data"]["access_token"]
-
-
-def _create_project(client: TestClient, headers: dict[str, str], name: str) -> str:
-    response = client.post("/projects", json={"name": name}, headers=headers)
-    assert response.status_code == 201
-    return response.json()["data"]["project_id"]
-
-
-def _create_question(
-    client: TestClient,
-    headers: dict[str, str],
-    project_id: str,
-    *,
-    text: str,
-    status: str = "active",
-) -> str:
-    response = client.post(
-        "/questions",
-        json={
-            "project_id": project_id,
-            "text": text,
-            "question_type": "descriptive",
-            "status": status,
-        },
-        headers=headers,
-    )
-    assert response.status_code == 201
-    return response.json()["data"]["question_id"]
 
 
 def _create_staged_dataset(
@@ -163,11 +136,7 @@ def _parse_utc_timestamp(raw: str) -> datetime:
 
 
 def _portfolio_projects(payload: dict[str, Any]) -> list[dict[str, Any]]:
-    return [
-        project
-        for project_group in payload["data"]
-        for project in project_group["projects"]
-    ]
+    return [project for project_group in payload["data"] for project in project_group["projects"]]
 
 
 def _triage_flags_by_key(row: dict[str, Any]) -> dict[str, dict[str, Any]]:
@@ -178,7 +147,7 @@ def test_portfolio_summary_aggregates_project_health_rows(
     client: TestClient,
     admin_auth_headers: dict[str, str],
 ):
-    project_id = _create_project(client, admin_auth_headers, "Portfolio project")
+    project_id = create_project(client, admin_auth_headers, "Portfolio project")
     owner_token = _register_user(client, "portfolio-owner")
     owner_headers = _auth_headers(owner_token)
     owner_response = client.post(
@@ -202,13 +171,13 @@ def test_portfolio_summary_aggregates_project_health_rows(
     assert viewer_response.status_code == 201
     assert contributor_response.status_code == 201
 
-    active_question_id = _create_question(
+    active_question_id = create_question(
         client,
         admin_auth_headers,
         project_id,
         text="Which signal stays active?",
     )
-    _create_question(
+    create_question(
         client,
         admin_auth_headers,
         project_id,
@@ -287,13 +256,13 @@ def test_portfolio_summary_is_scoped_to_accessible_projects(
     admin_auth_headers: dict[str, str],
     scoped_project_member,
 ):
-    visible_question_id = _create_question(
+    visible_question_id = create_question(
         client,
         admin_auth_headers,
         scoped_project_member.visible_project_id,
         text="Visible project question?",
     )
-    hidden_question_id = _create_question(
+    hidden_question_id = create_question(
         client,
         admin_auth_headers,
         scoped_project_member.hidden_project_id,
@@ -325,9 +294,7 @@ def test_portfolio_summary_is_scoped_to_accessible_projects(
     assert scoped_response.json()["meta"]["total"] == 1
 
     assert admin_response.status_code == 200
-    admin_project_ids = {
-        item["project_id"] for item in _portfolio_projects(admin_response.json())
-    }
+    admin_project_ids = {item["project_id"] for item in _portfolio_projects(admin_response.json())}
     assert {
         scoped_project_member.visible_project_id,
         scoped_project_member.hidden_project_id,
@@ -339,7 +306,7 @@ def test_portfolio_summary_rejects_unauthenticated_and_hides_all_from_non_member
     admin_auth_headers: dict[str, str],
     viewer_user,
 ):
-    _create_project(client, admin_auth_headers, "Hidden from non-member portfolio")
+    create_project(client, admin_auth_headers, "Hidden from non-member portfolio")
 
     unauthenticated = client.get("/portfolio/summary")
     response = client.get("/portfolio/summary", headers=viewer_user.headers)
@@ -354,8 +321,8 @@ def test_portfolio_summary_filters_project_status(
     client: TestClient,
     admin_auth_headers: dict[str, str],
 ):
-    active_project_id = _create_project(client, admin_auth_headers, "Active portfolio")
-    archived_project_id = _create_project(client, admin_auth_headers, "Archived portfolio")
+    active_project_id = create_project(client, admin_auth_headers, "Active portfolio")
+    archived_project_id = create_project(client, admin_auth_headers, "Archived portfolio")
     archive_response = client.patch(
         f"/projects/{archived_project_id}",
         json={"status": "archived"},
@@ -392,8 +359,8 @@ def test_portfolio_summary_paginates_group_buckets_and_validates_bounds(
         headers=admin_auth_headers,
     )
     assert group_response.status_code == 201
-    grouped_project_id = _create_project(client, admin_auth_headers, "Paged grouped")
-    ungrouped_project_id = _create_project(client, admin_auth_headers, "Paged ungrouped")
+    grouped_project_id = create_project(client, admin_auth_headers, "Paged grouped")
+    ungrouped_project_id = create_project(client, admin_auth_headers, "Paged ungrouped")
     assign_response = client.patch(
         f"/projects/{grouped_project_id}",
         json={"group_id": group_response.json()["data"]["group_id"]},
@@ -452,10 +419,10 @@ def test_portfolio_summary_groups_projects_by_project_group(
     assert group_response.status_code == 201
     group = group_response.json()["data"]
     grouped_project_ids = [
-        _create_project(client, admin_auth_headers, "Grouped portfolio A"),
-        _create_project(client, admin_auth_headers, "Grouped portfolio B"),
+        create_project(client, admin_auth_headers, "Grouped portfolio A"),
+        create_project(client, admin_auth_headers, "Grouped portfolio B"),
     ]
-    ungrouped_project_id = _create_project(
+    ungrouped_project_id = create_project(
         client,
         admin_auth_headers,
         "Ungrouped portfolio",
@@ -479,9 +446,7 @@ def test_portfolio_summary_groups_projects_by_project_group(
     assert bucket["project_group"]["name"] == "Olfaction lab"
     assert bucket["project_count"] == 2
     assert {item["project_id"] for item in bucket["projects"]} == set(grouped_project_ids)
-    assert ungrouped_project_id not in {
-        item["project_id"] for item in _portfolio_projects(payload)
-    }
+    assert ungrouped_project_id not in {item["project_id"] for item in _portfolio_projects(payload)}
 
     page_response = client.get("/portfolio/summary?limit=1", headers=owner_headers)
     assert page_response.status_code == 200
@@ -498,7 +463,7 @@ def test_portfolio_summary_normalizes_graph_change_set_activity(
     client: TestClient,
     admin_auth_headers: dict[str, str],
 ):
-    project_id = _create_project(client, admin_auth_headers, "Graph draft portfolio")
+    project_id = create_project(client, admin_auth_headers, "Graph draft portfolio")
     note = client.post(
         "/notes",
         json={"project_id": project_id, "raw_content": "Source note for graph draft."},
@@ -529,7 +494,7 @@ def test_portfolio_summary_uses_project_timestamp_for_childless_project(
     client: TestClient,
     admin_auth_headers: dict[str, str],
 ):
-    project_id = _create_project(client, admin_auth_headers, "Childless portfolio")
+    project_id = create_project(client, admin_auth_headers, "Childless portfolio")
     created_at = datetime(2026, 6, 1, 12, 0, tzinfo=timezone.utc)
     updated_at = created_at + timedelta(hours=3)
     with client.app.state.db_session_factory() as session:
@@ -550,7 +515,7 @@ def test_portfolio_summary_derives_lab_health_triage_flags(
     client: TestClient,
     admin_auth_headers: dict[str, str],
 ):
-    stale_project_id = _create_project(client, admin_auth_headers, "Stale portfolio")
+    stale_project_id = create_project(client, admin_auth_headers, "Stale portfolio")
     old_timestamp = datetime.now(timezone.utc) - timedelta(days=45)
     with client.app.state.db_session_factory() as session:
         stale_project = session.get(ProjectModel, stale_project_id)
@@ -558,8 +523,8 @@ def test_portfolio_summary_derives_lab_health_triage_flags(
         stale_project.updated_at = old_timestamp
         session.commit()
 
-    project_id = _create_project(client, admin_auth_headers, "Flagged portfolio")
-    question_id = _create_question(
+    project_id = create_project(client, admin_auth_headers, "Flagged portfolio")
+    question_id = create_question(
         client,
         admin_auth_headers,
         project_id,
@@ -655,8 +620,8 @@ def test_portfolio_summary_flags_unreviewed_captures_at_threshold(
     client: TestClient,
     admin_auth_headers: dict[str, str],
 ):
-    flagged_project_id = _create_project(client, admin_auth_headers, "Unreviewed captures")
-    below_project_id = _create_project(client, admin_auth_headers, "Below the threshold")
+    flagged_project_id = create_project(client, admin_auth_headers, "Unreviewed captures")
+    below_project_id = create_project(client, admin_auth_headers, "Below the threshold")
     for index in range(UNREVIEWED_CAPTURE_FLAG_THRESHOLD):
         note = client.post(
             "/notes",
@@ -693,7 +658,7 @@ def test_portfolio_summary_unreviewed_captures_exclude_reviewed_drafts(
     client: TestClient,
     admin_auth_headers: dict[str, str],
 ):
-    project_id = _create_project(client, admin_auth_headers, "Reviewed capture portfolio")
+    project_id = create_project(client, admin_auth_headers, "Reviewed capture portfolio")
     note = client.post(
         "/notes",
         json={"project_id": project_id, "raw_content": "Capture that gets reviewed."},

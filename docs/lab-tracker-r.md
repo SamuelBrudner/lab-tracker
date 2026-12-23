@@ -87,7 +87,9 @@ labtracker::autotrack_status()
 - `ggplot2::ggsave()` to a `.png`, `.jpg`/`.jpeg`, `.tif`/`.tiff`, `.bmp` or
   `.pdf` file, captured once after it returns (its own device is not captured
   a second time). ggsave is wrapped in ggplot2's namespace, keeping its
-  arguments, and re-wrapped whenever ggplot2 is loaded again.
+  arguments, and re-wrapped whenever ggplot2 is loaded again. For numbered
+  names such as `plot%03d.png`, the capture includes only pages written by
+  that save.
 - `png()`, `jpeg()`, `tiff()`, `bmp()` and `pdf()` opened with a file name,
   captured when `dev.off()` (or `graphics.off()`) closes the device. A
   page-numbered name (`"plot%03d.png"`) captures each page written since the

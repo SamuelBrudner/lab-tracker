@@ -4,7 +4,6 @@ from datetime import datetime, timezone
 from typing import cast
 from uuid import UUID, uuid4
 
-from sqlalchemy import create_engine
 from sqlalchemy.orm import Session
 from sqlalchemy.sql.elements import TextClause
 
@@ -21,6 +20,7 @@ from lab_tracker.models import (
 from lab_tracker.sqlalchemy_repository import SQLAlchemyLabTrackerRepository
 from lab_tracker.sqlalchemy_repository_parts import repository as repository_module
 from tests.support.api import repository_backed_api
+from tests.support.database import create_test_engine
 
 
 class _PostgresDialect:
@@ -103,7 +103,7 @@ def test_postgres_experiment_update_locks_are_canonical_and_expire_once() -> Non
 
 
 def test_sqlite_session_and_experiment_locks_are_no_ops() -> None:
-    engine = create_engine("sqlite+pysqlite:///:memory:", future=True)
+    engine = create_test_engine("sqlite+pysqlite:///:memory:", future=True)
     try:
         with Session(engine) as session:
             repository = SQLAlchemyLabTrackerRepository(session)

@@ -26,7 +26,8 @@ from lab_tracker.services.provenance_id_matches import (
     id_matches_for_note,
 )
 from lab_tracker.services.provenance_link_service import ProvenanceLinkService
-from tests.support.provenance import list_links, run_detection
+from tests.provenance.helpers import list_links, run_detection
+from tests.support.drafts import stage_note
 
 COMMIT = "9f2c1d4e5a6b7c8d9e0f1a2b3c4d5e6f70819203"
 
@@ -249,25 +250,6 @@ def _session_id(client: TestClient, headers: dict[str, str], project_id: str) ->
     return response.json()["data"]["session_id"]
 
 
-def _staged_note(
-    client: TestClient,
-    headers: dict[str, str],
-    project_id: str,
-    text: str,
-    *,
-    metadata: dict[str, str] | None = None,
-    targets: list[dict[str, str]] | None = None,
-) -> str:
-    payload: dict[str, Any] = {"project_id": project_id, "raw_content": text, "status": "staged"}
-    if metadata:
-        payload["metadata"] = metadata
-    if targets:
-        payload["targets"] = targets
-    response = client.post("/notes", json=payload, headers=headers)
-    assert response.status_code == 201, response.text
-    return response.json()["data"]["note_id"]
-
-
 def _exact_id_links(
     client: TestClient, headers: dict[str, str], project_id: str
 ) -> list[dict[str, Any]]:
@@ -286,14 +268,14 @@ def test_batch_run_proposes_exact_id_links_on_the_provenance_review_surface(
     project_id = _project(client, admin_auth_headers)
     analysis_id = _analysis_with(client, admin_auth_headers, project_id, code_version=COMMIT)
     session_id = _session_id(client, admin_auth_headers, project_id)
-    note_id = _staged_note(
+    note_id = stage_note(
         client,
         admin_auth_headers,
         project_id,
         "Figure saved from the analysis run",
         metadata={"run_git_commit": COMMIT[:12], "watch_session_id": session_id},
     )
-    _staged_note(client, admin_auth_headers, project_id, "No ids here")
+    stage_note(client, admin_auth_headers, project_id, "No ids here")
 
     run = run_detection(client, admin_auth_headers, project_id)
     assert run["status"] == "ready"
@@ -327,7 +309,7 @@ def test_exact_id_detector_is_idempotent_and_never_reproposes_a_declined_pair(
 ) -> None:
     project_id = _project(client, admin_auth_headers)
     session_id = _session_id(client, admin_auth_headers, project_id)
-    _staged_note(
+    stage_note(
         client,
         admin_auth_headers,
         project_id,
@@ -362,7 +344,7 @@ def test_exact_id_detector_stays_silent_when_unsure_or_already_linked(
     _analysis_with(
         client, admin_auth_headers, project_id, code_version="abcdef0123", status="staged"
     )
-    _staged_note(
+    stage_note(
         client,
         admin_auth_headers,
         project_id,
@@ -370,21 +352,21 @@ def test_exact_id_detector_stays_silent_when_unsure_or_already_linked(
         metadata={"watch_session_id": session_id},
         targets=[{"entity_type": "session", "entity_id": session_id}],
     )
-    _staged_note(
+    stage_note(
         client,
         admin_auth_headers,
         project_id,
         "Commit prefix matches two analyses",
         metadata={"repo_git_commit": COMMIT[:12]},
     )
-    _staged_note(
+    stage_note(
         client,
         admin_auth_headers,
         project_id,
         "Commit too short to trust",
         metadata={"git_commit": COMMIT[:5]},
     )
-    _staged_note(
+    stage_note(
         client,
         admin_auth_headers,
         project_id,
@@ -402,7 +384,7 @@ def test_exact_id_detector_failure_never_fails_the_batch_or_the_hash_detector(
 ) -> None:
     project_id = _project(client, admin_auth_headers)
     for text in ("a", "b"):
-        _staged_note(
+        stage_note(
             client,
             admin_auth_headers,
             project_id,
@@ -427,7 +409,7 @@ def test_a_detached_declared_session_is_proposed_for_review_and_a_decline_sticks
 ) -> None:
     project_id = _project(client, admin_auth_headers)
     session_id = _session_id(client, admin_auth_headers, project_id)
-    note_id = _staged_note(
+    note_id = stage_note(
         client,
         admin_auth_headers,
         project_id,
@@ -438,9 +420,7 @@ def test_a_detached_declared_session_is_proposed_for_review_and_a_decline_sticks
     run_detection(client, admin_auth_headers, project_id)
     assert list_links(client, admin_auth_headers, project_id) == []
 
-    detached = client.patch(
-        f"/notes/{note_id}", json={"targets": []}, headers=admin_auth_headers
-    )
+    detached = client.patch(f"/notes/{note_id}", json={"targets": []}, headers=admin_auth_headers)
     assert detached.status_code == 200, detached.text
     run_detection(client, admin_auth_headers, project_id)
     (link,) = list_links(client, admin_auth_headers, project_id)
@@ -465,7 +445,7 @@ def test_a_watch_note_declaring_only_a_question_gets_its_session_proposed(
     project_id = _project(client, admin_auth_headers)
     question_id = _question(client, admin_auth_headers, project_id)
     session_id = _session_id(client, admin_auth_headers, project_id)
-    note_id = _staged_note(
+    note_id = stage_note(
         client,
         admin_auth_headers,
         project_id,
@@ -488,7 +468,7 @@ def test_hash_detector_failure_still_runs_the_exact_id_detector(
 
     project_id = _project(client, admin_auth_headers)
     session_id = _session_id(client, admin_auth_headers, project_id)
-    _staged_note(
+    stage_note(
         client,
         admin_auth_headers,
         project_id,

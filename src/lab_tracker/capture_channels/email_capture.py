@@ -29,6 +29,7 @@ import imaplib
 import logging
 import re
 import ssl
+from collections import Counter
 from collections.abc import Callable, Iterable
 from contextlib import suppress
 from dataclasses import dataclass, field
@@ -574,7 +575,7 @@ def _stage_for_project(
             pointers.append(attachment)
     bundle_id = (
         stable_key("email-bundle", parsed.message_key, str(project_id), length=24)
-        if stored
+        if parsed.attachments
         else None
     )
     text_key = stable_key("email", parsed.message_key)
@@ -600,10 +601,31 @@ def _stage_for_project(
             origin_provider=EMAIL_CHANNEL,
         )
         created += int(bool(getattr(result, "created", True)))
-    for index, attachment in enumerate(stored, start=1):
-        file_key = stable_key("email", parsed.message_key, f"attachment-{index}")
-        if api.find_note_by_client_capture_id(project_id, file_key, actor=principal) is not None:
+
+    # Slot numbers in existing captures count only files eligible at the time.
+    # Even if the text note was deleted, a later slot may still hold a file.
+    # Match one occurrence per saved asset, independent of editable note labels.
+    if not stored:
+        return created
+    existing: Counter[tuple[str, str]] = Counter()
+    free_keys = []
+    for slot in range(1, min(len(parsed.attachments), MAX_STORED_ATTACHMENTS) + 1):
+        key = stable_key("email", parsed.message_key, f"attachment-{slot}")
+        previous = api.find_note_by_client_capture_id(project_id, key, actor=principal)
+        if previous is None:
+            free_keys.append(key)
+        elif previous.raw_asset is not None:
+            existing[previous.raw_asset.filename, previous.raw_asset.checksum] += 1
+
+    available = iter(free_keys)
+    for attachment in stored:
+        identity = (attachment.filename, attachment.sha256)
+        if existing[identity]:
+            existing[identity] -= 1
             continue
+        file_key = next(available, None)
+        if file_key is None:
+            break
         result = api.upload_note_raw_result(
             project_id=project_id,
             content=attachment.payload,
@@ -612,7 +634,7 @@ def _stage_for_project(
             metadata={
                 **base,
                 EVIDENCE_CAPTURE_KIND_KEY: "file",
-                EVIDENCE_CONTENT_HASH_KEY: attachment.sha256,
+                EVIDENCE_CONTENT_HASH_KEY: identity[1],
                 EVIDENCE_TITLE_KEY: attachment.filename,
                 "source_file_name": attachment.filename,
                 "source_file_content_type": attachment.content_type,

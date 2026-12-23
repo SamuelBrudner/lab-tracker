@@ -121,7 +121,7 @@ function DevicesPage({
                 dangerouslySetInnerHTML={{ __html: pendingOffer.enrollment_qr_svg }}
               />
             ) : null}
-            <details className="enrollment-fallback">
+            <details className="enrollment-fallback" aria-label="Pairing link">
               <summary>Can't scan? Open this URL on the phone</summary>
               <div className="enrollment-url">
                 <code>{pendingOffer.enrollment_url}</code>

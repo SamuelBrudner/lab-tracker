@@ -4,9 +4,9 @@ from __future__ import annotations
 
 from alembic import command
 from alembic.script import ScriptDirectory
-from sqlalchemy import create_engine, inspect, text
+from sqlalchemy import inspect, text
 
-from tests.support.database import alembic_config
+from tests.support.database import alembic_config, create_test_engine
 
 _MIGRATION_PREVIOUS = "0065_note_hash_and_external_context_policy"
 
@@ -22,7 +22,7 @@ _MIGRATION_COLUMNS = {
 
 
 def _columns(database_url: str, table_name: str) -> set[str]:
-    engine = create_engine(database_url, future=True)
+    engine = create_test_engine(database_url, future=True)
     try:
         return {column["name"] for column in inspect(engine).get_columns(table_name)}
     finally:
@@ -45,7 +45,7 @@ def test_delegated_curation_migration_defaults_existing_rows_to_off(monkeypatch,
     config = alembic_config()
     command.upgrade(config, _MIGRATION_PREVIOUS)
     assert not _MIGRATION_COLUMNS & _columns(database_url, "graph_draft_batch_settings")
-    engine = create_engine(database_url, future=True)
+    engine = create_test_engine(database_url, future=True)
     project_id = "00000000-0000-4000-8000-0000000000cc"
     settings_id = "00000000-0000-4000-8000-0000000000dd"
     try:
@@ -74,7 +74,7 @@ def test_delegated_curation_migration_defaults_existing_rows_to_off(monkeypatch,
     command.upgrade(config, _MIGRATION)
 
     assert _columns(database_url, "graph_draft_batch_settings") >= _MIGRATION_COLUMNS
-    engine = create_engine(database_url, future=True)
+    engine = create_test_engine(database_url, future=True)
     try:
         with engine.connect() as connection:
             row = connection.execute(
@@ -92,7 +92,7 @@ def test_delegated_curation_migration_defaults_existing_rows_to_off(monkeypatch,
     command.downgrade(config, _MIGRATION_PREVIOUS)
 
     assert not _MIGRATION_COLUMNS & _columns(database_url, "graph_draft_batch_settings")
-    engine = create_engine(database_url, future=True)
+    engine = create_test_engine(database_url, future=True)
     try:
         with engine.connect() as connection:
             assert connection.scalar(text("SELECT count(*) FROM graph_draft_batch_settings")) == 1

@@ -80,7 +80,11 @@ from lab_tracker.schemas import (
     GraphTraversalTruncation,
     PersistedGraphEntityType,
 )
-from lab_tracker.sqlalchemy_repository_parts.common import substring_pattern
+from lab_tracker.sqlalchemy_repository_parts.common import (
+    SearchText,
+    matches_pattern,
+    substring_pattern,
+)
 
 _PERSISTED_NODE_TYPES: tuple[PersistedGraphEntityType, ...] = (
     "question",
@@ -1439,9 +1443,9 @@ def _search_branch(
                 field_name,
                 text_value,
                 is_title,
-                func.lower(text_value) == exact_query,
-                text_value.ilike(escaped_prefix, escape="\\"),
-                text_value.ilike(escaped_substring, escape="\\"),
+                SearchText(text_value) == SearchText(query),
+                matches_pattern(text_value, escaped_prefix),
+                matches_pattern(text_value, escaped_substring),
             )
         )
     id_prefix = id_text.ilike(escaped_prefix, escape="\\")

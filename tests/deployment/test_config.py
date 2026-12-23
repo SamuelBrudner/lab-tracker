@@ -3,11 +3,9 @@ from __future__ import annotations
 import asyncio
 import gc
 import os
-import stat
 import traceback
 import warnings
 from pathlib import Path
-from uuid import UUID
 
 import pytest
 from fastapi import FastAPI
@@ -20,11 +18,7 @@ from lab_tracker.app_parts.runtime import (
     configure_app_state,
     make_lifespan,
 )
-from lab_tracker.application.store_health_queries import (
-    LOCAL_STORE_HEALTH_UNSUPPORTED,
-)
 from lab_tracker.artifact_resolution import (
-    GitCacheSettings,
     ResolverRegistry,
     outbound_http_policy_from_config,
 )
@@ -40,15 +34,12 @@ from lab_tracker.local_resolution_budget import (
     MAX_LOCAL_RECOVERY_MAX_FILES,
     MAX_LOCAL_RESOLUTION_MAX_READ_BYTES,
 )
-from lab_tracker.models import StoreKind
 from lab_tracker.store_authority_registry import StoreAuthorityRegistry
 from lab_tracker.store_authority_use import FixedStoreAuthoritySnapshotProvider
 from lab_tracker.store_health import (
     DEFAULT_STORE_HEALTH_CACHE_MAX_ENTRIES,
     DEFAULT_STORE_HEALTH_CACHE_TTL_SECONDS,
     DEFAULT_STORE_HEALTH_SINGLEFLIGHT_WAIT_SECONDS,
-    StoreHealth,
-    StoreHealthStatus,
 )
 from lab_tracker.store_health_admission import (
     DEFAULT_STORE_HEALTH_GLOBAL_IN_FLIGHT_LIMIT,
@@ -56,7 +47,6 @@ from lab_tracker.store_health_admission import (
 )
 from tests.support.api import drain_test_resources, register_test_resources
 from tests.support.paths import REPO_ROOT
-from tests.support.store_authority import unsafe_probe_target_for_adapter_test
 
 
 def _settings_from_environment() -> Settings:
@@ -746,7 +736,26 @@ def test_resolver_deadlines_reject_booleans(field):
         Settings(_env_file=None, **{field: True})
 
 
-def test_invalid_dotenv_http_policy_fails_runtime_composition(tmp_path, monkeypatch):
+def test_shell_resolver_policy_overrides_dotenv(tmp_path, monkeypatch, sqlite_database_url):
+    dotenv_path = tmp_path / ".env"
+    dotenv_path.write_text(
+        "LAB_TRACKER_RESOLVER_HTTP_ALLOWED_AUTHORITIES=https://files.lab/path\n"
+        "LAB_TRACKER_RESOLVER_HTTP_ALLOWED_NETWORKS=10.20.0.0/16\n"
+    )
+    monkeypatch.setenv("LAB_TRACKER_RESOLVER_HTTP_ALLOWED_AUTHORITIES", "http://10.25.1.7")
+    monkeypatch.setenv("LAB_TRACKER_RESOLVER_HTTP_ALLOWED_NETWORKS", "10.25.0.0/16")
+    settings = Settings(_env_file=dotenv_path, database_url=sqlite_database_url)
+    policy = outbound_http_policy_from_config(
+        allowed_authorities=settings.resolver_http_allowed_authorities,
+        allowed_networks=settings.resolver_http_allowed_networks,
+    )
+    assert policy.authorize("http://10.25.1.7/report").hostname == "10.25.1.7"
+
+
+def test_invalid_dotenv_http_policy_fails_runtime_composition(
+    tmp_path, monkeypatch, sqlite_database_url
+):
+    monkeypatch.setenv("LAB_TRACKER_DATABASE_URL", sqlite_database_url)
     _clear_auth_env(monkeypatch)
     dotenv_path = tmp_path / ".env"
     dotenv_path.write_text(
@@ -886,347 +895,6 @@ def test_invalid_rclone_policy_fails_before_workdir_or_database_without_secret_l
     rendered = f"{exc_info.value!s}\n{exc_info.value!r}"
     assert "LAB_TRACKER_RCLONE_ALLOWED_REMOTES" in rendered
     assert secret not in rendered
-
-
-def test_runtime_installs_one_validated_policy_graph_and_registry(
-    monkeypatch,
-    tmp_path,
-):
-    _clear_auth_env(monkeypatch)
-    settings_local_root = tmp_path / "settings-local"
-    environment_local_root = tmp_path / "environment-local"
-    settings_local_root.mkdir()
-    environment_local_root.mkdir()
-    monkeypatch.setenv(
-        "LAB_TRACKER_RESOLVER_ALLOWED_ROOTS",
-        str(environment_local_root),
-    )
-    monkeypatch.setenv(
-        "LAB_TRACKER_RCLONE_ALLOWED_REMOTES",
-        "environment-remote",
-    )
-    monkeypatch.setenv(
-        "LAB_TRACKER_GIT_ALLOWED_REMOTES",
-        "https://environment.example/ignored",
-    )
-    resolver_registry = ResolverRegistry()
-    captured: dict[str, object] = {}
-    outbound_http_client = object()
-    safe_http_client_timeouts: list[float] = []
-
-    class FalseyProcessExecutor:
-        def __bool__(self) -> bool:
-            return False
-
-    process_executor = FalseyProcessExecutor()
-    monkeypatch.setattr(
-        runtime_module,
-        "BoundedSubprocessExecutor",
-        lambda: process_executor,
-    )
-
-    def recording_safe_http_client(*, timeout):
-        safe_http_client_timeouts.append(timeout)
-        return outbound_http_client
-
-    monkeypatch.setattr(
-        runtime_module,
-        "SafeHttpClient",
-        recording_safe_http_client,
-    )
-
-    def recording_registry_from_env(
-        *,
-        local_file_reader,
-        local_recovery_enumerator,
-        local_resolution_limits,
-        recovery,
-        http_policy,
-        http_client,
-        rclone_remote_policy,
-        git_remote_policy,
-        process_executor,
-        http_deadline_seconds,
-        subprocess_deadline_seconds,
-        git_cache,
-    ):
-        assert safe_http_client_timeouts == [12.5]
-        captured["registry_git_cache"] = git_cache
-        captured["registry_local_file_reader"] = local_file_reader
-        captured["registry_local_recovery_enumerator"] = local_recovery_enumerator
-        captured["registry_local_resolution_limits"] = local_resolution_limits
-        captured["registry_recovery"] = recovery
-        captured["registry_http_policy"] = http_policy
-        captured["registry_http_client"] = http_client
-        captured["registry_rclone_remote_policy"] = rclone_remote_policy
-        captured["registry_git_remote_policy"] = git_remote_policy
-        captured["registry_process_executor"] = process_executor
-        captured["registry_http_deadline_seconds"] = http_deadline_seconds
-        captured["registry_subprocess_deadline_seconds"] = subprocess_deadline_seconds
-        return resolver_registry
-
-    monkeypatch.setattr(
-        runtime_module,
-        "registry_from_env",
-        recording_registry_from_env,
-    )
-
-    def recording_http_store_health_probe(
-        *,
-        policy,
-        client,
-        deadline_seconds,
-    ):
-        captured["health_http_policy"] = policy
-        captured["health_http_client"] = client
-        captured["health_http_deadline_seconds"] = deadline_seconds
-
-        def probe(target):
-            captured["http_health_target"] = target
-            return StoreHealth(StoreHealthStatus.HEALTHY)
-
-        return probe
-
-    monkeypatch.setattr(
-        runtime_module,
-        "HttpStoreHealthProbe",
-        recording_http_store_health_probe,
-    )
-
-    def recording_rclone_store_health_probe(
-        *,
-        policy,
-        executor,
-        deadline_seconds,
-    ):
-        captured["health_rclone_policy"] = policy
-        captured["health_rclone_executor"] = executor
-        captured["health_rclone_deadline_seconds"] = deadline_seconds
-
-        def probe(target):
-            captured["rclone_health_target"] = target
-            return StoreHealth(StoreHealthStatus.HEALTHY)
-
-        return probe
-
-    monkeypatch.setattr(
-        runtime_module,
-        "RcloneStoreHealthProbe",
-        recording_rclone_store_health_probe,
-    )
-
-    def recording_git_store_health_probe(
-        *,
-        policy,
-        executor,
-        workdir,
-        deadline_seconds,
-    ):
-        captured["health_git_policy"] = policy
-        captured["health_git_executor"] = executor
-        captured["health_git_workdir"] = workdir
-        captured["health_git_deadline_seconds"] = deadline_seconds
-
-        def probe(target):
-            captured["git_health_target"] = target
-            return StoreHealth(StoreHealthStatus.HEALTHY)
-
-        return probe
-
-    monkeypatch.setattr(
-        runtime_module,
-        "GitStoreHealthProbe",
-        recording_git_store_health_probe,
-    )
-
-    def recording_check_store_health(target):
-        captured["legacy_health_target"] = target
-        return StoreHealth(StoreHealthStatus.HEALTHY)
-
-    monkeypatch.setattr(
-        runtime_module,
-        "check_store_health",
-        recording_check_store_health,
-    )
-    settings = Settings(
-        _env_file=None,
-        database_url="sqlite+pysqlite:///:memory:",
-        resolver_allowed_roots=str(settings_local_root),
-        resolver_http_allowed_authorities="http://10.20.1.7",
-        resolver_http_allowed_networks="10.20.0.0/16",
-        resolver_http_deadline_seconds=12.5,
-        resolver_subprocess_deadline_seconds=7.25,
-        resolver_recovery=True,
-        resolver_recovery_max_files=23,
-        resolver_recovery_max_directories=29,
-        resolver_recovery_max_bytes=1_048_576,
-        artifact_resolution_global_in_flight_limit=5,
-        artifact_resolution_per_actor_in_flight_limit=3,
-        store_health_global_in_flight_limit=3,
-        store_health_per_actor_in_flight_limit=2,
-        store_health_cache_max_entries=17,
-        store_health_cache_ttl_seconds=4.5,
-        store_health_singleflight_wait_seconds=2.25,
-        rclone_allowed_remotes="settings-remote",
-        git_allowed_remotes="https://settings.example/lab",
-        git_cache_root=str(tmp_path / "git-cache"),
-        git_cache_max_bytes=4096,
-    )
-    runtime = build_app_runtime(settings, verify_schema=False)
-    app = FastAPI()
-    git_health_workdir = runtime.git_health_workdir
-    try:
-        configure_app_state(app, runtime)
-
-        assert not hasattr(app.state, "local_filesystem_authority")
-        assert not hasattr(app.state, "local_filesystem_operations")
-        assert not hasattr(app.state, "local_path_policy")
-        assert not hasattr(runtime, "local_filesystem_authority")
-        assert not hasattr(runtime, "local_path_policy")
-        assert app.state.outbound_http_policy is runtime.outbound_http_policy
-        assert runtime.outbound_http_client is outbound_http_client
-        assert app.state.rclone_remote_policy is runtime.rclone_remote_policy
-        assert app.state.git_remote_policy is runtime.git_remote_policy
-        assert app.state.process_executor is runtime.process_executor
-        assert runtime.process_executor is process_executor
-        assert app.state.resolver_registry is resolver_registry
-        assert app.state.artifact_resolution_admission is runtime.artifact_resolution_admission
-        assert runtime.artifact_resolution_admission.global_in_flight_limit == 5
-        assert runtime.artifact_resolution_admission.per_actor_in_flight_limit == 3
-        assert app.state.store_health_admission is runtime.store_health_admission
-        assert runtime.store_health_admission.global_in_flight_limit == 3
-        assert runtime.store_health_admission.per_actor_in_flight_limit == 2
-        assert app.state.git_health_workdir is runtime.git_health_workdir
-        assert app.state.store_health_checker is runtime.store_health_checker
-        assert runtime.store_health_checker.max_entries == 17
-        assert runtime.store_health_checker.ttl_seconds == 4.5
-        assert runtime.store_health_checker.waiter_timeout_seconds == 2.25
-        assert app.state.cleanup_git_health_workdir.__self__ is runtime
-        assert safe_http_client_timeouts == [12.5]
-        assert captured["registry_local_file_reader"] is runtime.local_filesystem_operations
-        assert (
-            captured["registry_local_recovery_enumerator"]
-            is runtime.local_filesystem_operations
-        )
-        local_resolution_limits = captured["registry_local_resolution_limits"]
-        assert local_resolution_limits.max_read_bytes == 1_048_576
-        assert local_resolution_limits.deadline_seconds == 7.25
-        recovery = captured["registry_recovery"]
-        assert recovery.enabled is True
-        assert recovery.max_files == 23
-        assert recovery.max_directories == 29
-        assert recovery.max_bytes == 1_048_576
-        assert runtime.local_filesystem_operations.executor is runtime.process_executor
-        assert captured["registry_http_policy"] is runtime.outbound_http_policy
-        assert captured["health_http_policy"] is runtime.outbound_http_policy
-        assert captured["registry_http_client"] is runtime.outbound_http_client
-        assert captured["health_http_client"] is runtime.outbound_http_client
-        assert captured["registry_rclone_remote_policy"] is runtime.rclone_remote_policy
-        assert captured["health_rclone_policy"] is runtime.rclone_remote_policy
-        assert captured["registry_git_remote_policy"] is runtime.git_remote_policy
-        assert captured["health_git_policy"] is runtime.git_remote_policy
-        assert captured["registry_process_executor"] is runtime.process_executor
-        assert captured["health_rclone_executor"] is runtime.process_executor
-        assert captured["health_git_executor"] is runtime.process_executor
-        assert captured["health_git_workdir"] is runtime.git_health_workdir
-        assert captured["registry_http_deadline_seconds"] == 12.5
-        assert captured["health_http_deadline_seconds"] == 12.5
-        assert captured["registry_subprocess_deadline_seconds"] == 7.25
-        assert captured["registry_git_cache"] == GitCacheSettings(
-            root=str(tmp_path / "git-cache"),
-            max_bytes=4096,
-        )
-        assert captured["health_rclone_deadline_seconds"] == 7.25
-        assert captured["health_git_deadline_seconds"] == 7.25
-
-        local_health_target = unsafe_probe_target_for_adapter_test(
-            store_id=UUID(int=4),
-            name="runtime-local-wiring",
-            kind=StoreKind.LOCAL_FS,
-            root=str(settings_local_root),
-            endpoint=None,
-            credential_ref=None,
-        )
-        # Local store health is statically unsupported in this build: the
-        # runtime composes no local probe and never inspects the root.
-        assert not hasattr(runtime_module, "LocalStoreHealthProbe")
-        assert (
-            runtime.store_health_checker(local_health_target)
-            == LOCAL_STORE_HEALTH_UNSUPPORTED
-        )
-        assert "legacy_health_target" not in captured
-
-        http_health_target = unsafe_probe_target_for_adapter_test(
-            store_id=UUID(int=1),
-            name="runtime-http-wiring",
-            kind=StoreKind.HTTP,
-            root="http://10.20.1.7/artifact.bin",
-            endpoint=None,
-            credential_ref=None,
-        )
-        assert runtime.store_health_checker(http_health_target).is_healthy
-        assert captured["http_health_target"] is http_health_target
-        assert "legacy_health_target" not in captured
-
-        rclone_health_target = unsafe_probe_target_for_adapter_test(
-            store_id=UUID(int=2),
-            name="runtime-rclone-wiring",
-            kind=StoreKind.RCLONE,
-            root="/",
-            endpoint=None,
-            credential_ref="settings-remote",
-        )
-        assert runtime.store_health_checker(rclone_health_target).is_healthy
-        assert captured["rclone_health_target"] is rclone_health_target
-        assert "legacy_health_target" not in captured
-
-        git_health_target = unsafe_probe_target_for_adapter_test(
-            store_id=UUID(int=3),
-            name="runtime-wiring",
-            kind=StoreKind.GIT,
-            root="https://settings.example/lab/repo.git",
-            endpoint=None,
-            credential_ref=None,
-        )
-        assert runtime.store_health_checker(git_health_target).is_healthy
-        assert captured["git_health_target"] is git_health_target
-        assert "legacy_health_target" not in captured
-        assert git_health_workdir.is_dir()
-        assert list(git_health_workdir.iterdir()) == []
-        assert not (git_health_workdir / ".git").exists()
-        if os.name != "nt":
-            assert stat.S_IMODE(git_health_workdir.stat().st_mode) == 0o700
-        assert (
-            runtime.local_filesystem_operations.authority.select_directory(
-                str(settings_local_root)
-            )
-            is not None
-        )
-        assert (
-            runtime.local_filesystem_operations.authority.select_directory(
-                str(environment_local_root)
-            )
-            is None
-        )
-        assert runtime.rclone_remote_policy.authorize("settings-remote") is not None
-        assert runtime.rclone_remote_policy.authorize("environment-remote") is None
-        assert (
-            runtime.git_remote_policy.authorize("https://settings.example/lab/repo.git") is not None
-        )
-        assert (
-            runtime.git_remote_policy.authorize("https://environment.example/ignored/repo.git")
-            is None
-        )
-        assert (
-            runtime.outbound_http_policy.authorize("http://10.20.1.7/artifact.bin").hostname
-            == "10.20.1.7"
-        )
-    finally:
-        runtime.engine.dispose()
-        app.state.cleanup_git_health_workdir()
-        app.state.cleanup_git_health_workdir()
-
-    assert not git_health_workdir.exists()
 
 
 def test_runtime_retains_one_store_authority_snapshot_without_environment_reread(

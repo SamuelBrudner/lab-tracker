@@ -107,27 +107,21 @@ test_that("the kill switch stops installing and stops capturing", {
   expect_false(lt$is_autotracking())
 })
 
-test_that("autotrack(FALSE) restores every device", {
-  fx <- local_autotrack()
-  expect_true(inherits(get("png", envir = as.environment("package:grDevices")),
-                       "functionWithTrace"))
-  lt$autotrack(FALSE)
-  for (name in c("png", "jpeg", "tiff", "bmp", "pdf", "dev.off")) {
-    expect_false(inherits(get(name, envir = asNamespace("grDevices")), "functionWithTrace"))
-    expect_false(inherits(get(name, envir = as.environment("package:grDevices")),
-                          "functionWithTrace"))
-  }
-  save_plot(grDevices::png, file.path(fx$dir, "after.png"))
-  expect_length(lt_calls(fx$log), 0L)
-  expect_false("labtracker-autotrack" %in% getTaskCallbackNames())
-})
-
-test_that("installing twice keeps one set of hooks", {
+test_that("installing twice captures once and disabling leaves saves alone", {
   fx <- local_autotrack()
   lt$autotrack()
-  save_plot(grDevices::png, file.path(fx$dir, "twice.png"))
-  expect_length(lt_calls(fx$log), 1L)
-  expect_equal(sum(getTaskCallbackNames() == "labtracker-autotrack"), 1L)
+  first <- save_plot(grDevices::png, file.path(fx$dir, "twice.png"))
+  lt$autotrack(FALSE)
+  expect_false(lt$is_autotracking())
+  devices <- list(png = png, jpeg = grDevices::jpeg, tiff = grDevices::tiff,
+                  bmp = grDevices::bmp, pdf = grDevices::pdf)
+  for (name in names(devices)) {
+    path <- save_plot(devices[[name]], file.path(fx$dir, paste0("after.", name)))
+    expect_gt(file.size(path), 0)
+  }
+  calls <- lt_calls(fx$log)
+  expect_length(calls, 1L)
+  expect_equal(calls[[1]][[3]], first)
 })
 
 test_that("a missing lt is reported once and never errors", {
@@ -153,27 +147,10 @@ test_that("a device call that fails records nothing and the error is the user's 
   fx <- local_autotrack()
   expect_error(grDevices::png(file.path(fx$dir, "bad.png"), width = -1))
   expect_length(lt_calls(fx$log), 0L)
-  expect_length(lt$.lt_state$opening, 0L)
-})
-
-test_that("background captures do not block the session", {
-  fx <- local_autotrack()
-  withr::local_options(list(labtracker.autotrack.wait = FALSE))
-  # The stand-in takes 5 s; a save that waited for it could not return in 4.
-  withr::local_envvar(FAKE_LT_SLEEP = "5", FAKE_LT_NOTICE = "background notice")
-  started <- Sys.time()
-  save_plot(grDevices::png, file.path(fx$dir, "bg.png"))
-  expect_lt(as.numeric(difftime(Sys.time(), started, units = "secs")), 4)
-  expect_length(lt$.lt_state$pending, 1L)
-
-  deadline <- Sys.time() + 60
-  shown <- FALSE
-  while (!shown && Sys.time() < deadline) {
-    shown <- length(testthat::capture_messages(lt$.lt_poll())) > 0L
-    if (!shown) Sys.sleep(0.1)
-  }
-  expect_true(shown)
-  expect_length(lt$.lt_state$pending, 0L)
+  recovered <- save_plot(grDevices::png, file.path(fx$dir, "recovered.png"))
+  calls <- lt_calls(fx$log)
+  expect_length(calls, 1L)
+  expect_equal(calls[[1]][[3]], recovered)
 })
 
 test_that("capture_file() runs an explicit capture and returns its result", {

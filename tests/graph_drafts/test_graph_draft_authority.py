@@ -13,8 +13,8 @@ from lab_tracker.models import (
     AcceptanceMode,
     GraphChangeOperationStatus,
 )
+from tests.graph_drafts.context_helpers import request_api
 from tests.support.drafts import create_note_draft
-from tests.support.drafts_context import request_api
 
 
 def _human_actor() -> AuthContext:

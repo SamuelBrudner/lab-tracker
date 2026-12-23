@@ -19,6 +19,7 @@ import threading
 import time
 from collections.abc import Iterator
 from contextlib import contextmanager
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Final
@@ -43,6 +44,12 @@ def default_state_path(*, note_storage_path: str) -> Path:
     """Where the state lives when ``LAB_TRACKER_INTEGRATIONS_STATE_PATH`` is unset."""
 
     return Path(note_storage_path).expanduser() / DEFAULT_STATE_FILENAME
+
+
+@dataclass(frozen=True)
+class StoreScanBaseline:
+    keys: frozenset[str]
+    legacy_file_keys: bool = False
 
 
 class PollState:
@@ -87,22 +94,26 @@ class PollState:
         except PollStateUnavailable:
             _logger.warning("Could not record the %s poller's outcome.", poller)
 
-    def store_scan_baseline(self, scan_key: str) -> frozenset[str] | None:
+    def store_scan_baseline(self, scan_key: str) -> StoreScanBaseline | None:
         with self._locked() as state:
             entry = state.get("store_scan_baselines", {}).get(scan_key)
             if not isinstance(entry, dict) or not isinstance(entry.get("keys"), list):
                 return None
-            return frozenset(str(key) for key in entry["keys"])
+            return StoreScanBaseline(
+                frozenset(str(key) for key in entry["keys"]),
+                legacy_file_keys="file_key_version" not in entry,
+            )
 
     def set_store_scan_baseline(self, scan_key: str, keys: frozenset[str]) -> None:
         with self._locked() as state:
             state.setdefault("store_scan_baselines", {})[scan_key] = {
                 "recorded_at": datetime.now(timezone.utc).isoformat(),
+                "file_key_version": 2,
                 "keys": sorted(keys),
             }
             self._write(state)
 
-    def adopt_store_scan_baseline(self, legacy_key: str, scan_key: str) -> frozenset[str] | None:
+    def adopt_store_scan_baseline(self, legacy_key: str, scan_key: str) -> StoreScanBaseline | None:
         """Move a legacy baseline to ``scan_key``, removing it in the same write.
 
         Removal makes adoption one-time: a later registration under the same
@@ -121,7 +132,9 @@ class PollState:
             adopted = baselines.get(scan_key)
             if not isinstance(adopted, dict) or not isinstance(adopted.get("keys"), list):
                 return None
-            return frozenset(str(key) for key in adopted["keys"])
+            return StoreScanBaseline(
+                frozenset(str(key) for key in adopted["keys"]), legacy_file_keys=True
+            )
 
     @contextmanager
     def _locked(self) -> Iterator[dict[str, Any]]:

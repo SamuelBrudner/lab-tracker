@@ -1,11 +1,11 @@
-"""Create a test principal and sign in through the HTTP API."""
+"""Create actors for direct API calls and accounts for HTTP requests."""
 
 from dataclasses import dataclass
 from uuid import uuid4
 
 from fastapi.testclient import TestClient
 
-from lab_tracker.auth import Role
+from lab_tracker.auth import AuthContext, Role
 
 
 @dataclass(frozen=True)
@@ -39,3 +39,7 @@ def register_test_user(
         user_id=str(user.user_id),
         username=username,
     )
+
+
+def make_actor(role: Role = Role.ADMIN) -> AuthContext:
+    return AuthContext(user_id=uuid4(), role=role)

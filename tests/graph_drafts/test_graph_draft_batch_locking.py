@@ -1,90 +1,87 @@
+"""Project settings and reviewer work use independent transaction locks."""
+
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
+from queue import Queue
 from typing import cast
 from uuid import UUID
 
+import pytest
+from sqlalchemy import text
 from sqlalchemy.orm import Session
-from sqlalchemy.sql.elements import TextClause
 
 from lab_tracker.sqlalchemy_repository import SQLAlchemyLabTrackerRepository
-from lab_tracker.sqlalchemy_repository_parts import repository as repository_module
-
-
-class _PostgresDialect:
-    name = "postgresql"
-
-
-class _PostgresBind:
-    dialect = _PostgresDialect()
+from tests.support.postgres import backend_pid, wait_until_blocked
 
 
 class _RecordingSession:
-    def __init__(self) -> None:
-        self.calls: list[tuple[str, dict[str, int]]] = []
-        self.expire_count = 0
+    class dialect:
+        name = "postgresql"
 
-    def get_bind(self) -> _PostgresBind:
-        return _PostgresBind()
+    def __init__(self):
+        self.keys = []
 
-    def execute(
-        self,
-        statement: TextClause,
-        parameters: dict[str, int],
-    ) -> None:
-        self.calls.append((str(statement), parameters))
+    def get_bind(self):
+        return self
 
-    def expire_all(self) -> None:
-        self.expire_count += 1
+    def execute(self, statement, parameters):
+        self.keys.append(tuple(parameters.values()))
+
+    def expire_all(self):
+        pass
 
 
-def test_postgres_batch_settings_lock_is_shared_across_reviewer_scopes() -> None:
+def _lock(repository, project, reviewer):
+    if reviewer is None:
+        repository.lock_graph_draft_batch_settings(project)
+    else:
+        repository.lock_graph_draft_batch_reviewer(project, review_assignee_user_id=reviewer)
+
+
+def test_settings_and_reviewer_locks_are_stable_and_separate_across_projects():
     session = _RecordingSession()
     repository = SQLAlchemyLabTrackerRepository(cast(Session, session))
-    project_id = UUID("12345678-0000-4000-8000-000000000001")
-    first_reviewer_id = UUID("12345678-0000-4000-8000-000000000002")
-    second_reviewer_id = UUID("12345678-0000-4000-8000-000000000003")
+    scopes = [
+        (project, reviewer)
+        for project in (UUID(int=1), UUID(int=2))
+        for reviewer in (None, UUID(int=3), UUID(int=4))
+    ]
+    for project, reviewer in scopes * 2:
+        _lock(repository, project, reviewer)
 
-    repository.lock_graph_draft_batch_settings(project_id)
-    repository.lock_graph_draft_batch_settings(project_id)
-    repository.lock_graph_draft_batch_reviewer(
-        project_id,
-        review_assignee_user_id=first_reviewer_id,
-    )
-    repository.lock_graph_draft_batch_reviewer(
-        project_id,
-        review_assignee_user_id=second_reviewer_id,
-    )
+    first = session.keys[: len(scopes)]
+    assert len(set(first)) == len(scopes)
+    assert session.keys == first * 2
 
-    assert [statement for statement, _parameters in session.calls] == [
-        "SELECT pg_advisory_xact_lock(:lock_key)",
-    ] * 4
-    settings_keys = [
-        session.calls[0][1]["lock_key"],
-        session.calls[1][1]["lock_key"],
-    ]
-    reviewer_keys = [
-        session.calls[2][1]["lock_key"],
-        session.calls[3][1]["lock_key"],
-    ]
-    assert (
-        settings_keys
-        == [
-            repository_module._graph_draft_settings_lock_key(project_id),  # noqa: SLF001
-        ]
-        * 2
-    )
-    assert reviewer_keys == [
-        repository_module._graph_draft_reviewer_lock_key(  # noqa: SLF001
-            project_id,
-            review_assignee_user_id=first_reviewer_id,
-            review_assignee=None,
-        ),
-        repository_module._graph_draft_reviewer_lock_key(  # noqa: SLF001
-            project_id,
-            review_assignee_user_id=second_reviewer_id,
-            review_assignee=None,
-        ),
-    ]
-    assert reviewer_keys[0] != reviewer_keys[1]
-    assert settings_keys[0] not in reviewer_keys
-    assert session.expire_count == 4
+
+@pytest.mark.postgres
+@pytest.mark.parametrize("reviewer", [None, UUID(int=3)], ids=["settings", "reviewer"])
+def test_only_the_same_batch_scope_waits_for_a_transaction(postgres_client, reviewer):
+    factory = postgres_client.app.state.db_session_factory
+    project = UUID(int=1)
+    other_project = UUID(int=2)
+    worker_pid = Queue()
+
+    def compete():
+        with factory() as session:
+            repository = SQLAlchemyLabTrackerRepository(session)
+            session.execute(text("SET LOCAL lock_timeout = '5s'"))
+            # All of these must succeed while the first transaction still holds its lock.
+            _lock(repository, other_project, reviewer)
+            _lock(repository, project, UUID(int=4))
+            _lock(repository, project, None if reviewer else UUID(int=3))
+            worker_pid.put(backend_pid(repository))
+            _lock(repository, project, reviewer)
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        with factory() as owner:
+            repository = SQLAlchemyLabTrackerRepository(owner)
+            _lock(repository, project, reviewer)
+            contender = pool.submit(compete)
+            wait_until_blocked(
+                postgres_client,
+                blocked_pid=worker_pid.get(timeout=8),
+                expected_blocker_pid=backend_pid(repository),
+            )
+        contender.result(timeout=10)

@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { expect, test } from "@playwright/test";
 
@@ -10,6 +11,16 @@ const image = {
   mimeType: "image/png",
   buffer: Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=", "base64"),
 };
+
+async function expectPreview(page, { name, width }) {
+  const preview = page.getByRole("img", { name, exact: true });
+  await expect(preview).toBeVisible();
+  const dimensions = await preview.evaluate(async img => {
+    await img.decode();
+    return [img.naturalWidth, img.naturalHeight];
+  });
+  expect(dimensions).toEqual([width, 1]);
+}
 
 test("a visualization downloads the saved image after a failed first attempt", async ({
   page, request,
@@ -25,12 +36,23 @@ test("a visualization downloads the saved image after a failed first attempt", a
   const { analysis_id } = await api.create("/analyses", {
     project_id, dataset_ids: [dataset_id], method_hash: "method", code_version: "v1",
   });
+  const related_claim_ids = [];
+  for (const statement of ["First result", "Second result"]) {
+    const { claim_id } = await api.create("/claims", { project_id, statement, confidence: 70 });
+    related_claim_ids.push(claim_id);
+  }
+  const caption = "Group A vs Group B";
   const { viz_id } = await api.create("/visualizations", {
-    analysis_id, file_path: "figures/plot.png", viz_type: "figure",
+    analysis_id, file_path: "figures/plot.png", viz_type: "figure", caption, related_claim_ids,
   });
   const saved = await api.upload(`/visualizations/${viz_id}/file`, image);
   await page.goto(`${authEnabledBaseURL}/app/visualizations/${viz_id}`);
-  await expect(page.getByRole("img", { name: image.name })).toBeVisible();
+  await expectPreview(page, { name: image.name, width: 1 });
+  await expect(page.getByText(caption, { exact: true })).toBeVisible();
+  await expect(page.getByRole("group", { name: "Analysis ID" }).getByText(analysis_id, { exact: true })).toBeVisible();
+  for (const claim of related_claim_ids) {
+    await expect(page.getByText(claim, { exact: true })).toBeVisible();
+  }
 
   const downloads = [];
   page.on("download", file => downloads.push(file));
@@ -46,7 +68,10 @@ test("a visualization downloads the saved image after a failed first attempt", a
   await save.click();
   const download = await delivered;
   expect(download.suggestedFilename()).toBe(image.name);
-  expect(await readFile(await download.path())).toEqual(image.buffer);
+  const bytes = await readFile(await download.path());
+  expect(bytes).toEqual(image.buffer);
+  const hash = createHash("sha256").update(bytes).digest("hex");
+  await expect(page.getByText("sha256: " + hash, { exact: true })).toBeVisible();
   expect(downloads).toHaveLength(1);
   await expect(page.getByText("Download unavailable", { exact: true })).toHaveCount(0);
 });
@@ -63,12 +88,23 @@ test("reopening a failed list shows both figures and each link opens its own pre
   });
   await api.create(`/analyses/${analysis_id}/commit`, {});
   const figures = new Map();
-  for (const name of ["warm.png", "cold.png"]) {
+  // Same file type, different dimensions. A stale preview cannot pass by
+  // picking up the next figure's name while still showing the first image.
+  const wideImage = await page.evaluate(() => {
+    const canvas = document.createElement("canvas");
+    canvas.width = 2;
+    canvas.height = 1;
+    return canvas.toDataURL().split(",")[1];
+  });
+  for (const [name, width, buffer] of [
+    ["warm.png", 1, image.buffer],
+    ["cold.png", 2, Buffer.from(wideImage, "base64")],
+  ]) {
     const { viz_id } = await api.create("/visualizations", {
       analysis_id, file_path: name, viz_type: "figure",
     });
-    const saved = await api.upload(`/visualizations/${viz_id}/file`, { ...image, name });
-    figures.set(viz_id, { name, path: saved.asset_download_path });
+    const saved = await api.upload(`/visualizations/${viz_id}/file`, { ...image, name, buffer });
+    figures.set(viz_id, { name, width, path: saved.asset_download_path });
   }
   await open();
   await page.route(authEnabledBaseURL + "/visualizations?*", route =>
@@ -85,7 +121,7 @@ test("reopening a failed list shows both figures and each link opens its own pre
   const [first, second] = await labels.allTextContents();
   await links.nth(1).click();
   await expect(page).toHaveURL(authEnabledBaseURL + "/app/visualizations/" + second);
-  await expect(page.getByRole("img", { name: figures.get(second).name })).toBeVisible();
+  await expectPreview(page, figures.get(second));
 
   await page.route(authEnabledBaseURL + figures.get(second).path, route =>
     route.fulfill({ status: 503, json: { error: { message: "File unavailable" } } }), { times: 1 });
@@ -97,6 +133,6 @@ test("reopening a failed list shows both figures and each link opens its own pre
     window.history.pushState({}, "", "/app/visualizations/" + id);
     window.dispatchEvent(new PopStateEvent("popstate"));
   }, first);
-  await expect(page.getByRole("img", { name: figures.get(first).name })).toBeVisible();
+  await expectPreview(page, figures.get(first));
   await expect(error).toHaveCount(0);
 });

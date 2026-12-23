@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
 import { apiFetch, apiListRequest, apiRequest, apiTextRequest } from "./api.js";
+import demoCaptureSetup from "./static-demo-capture-setup.json";
 import { isStaticDemoEnabled } from "./static-demo-api.js";
 import { getCurrentUser } from "./gateways/auth.js";
 import { captureSetupTips } from "../features/graph-drafts/capture-setup.js";
@@ -94,6 +95,7 @@ describe("static demo API", () => {
     expect(draft.summary).toContain("one result and one interpretation");
     expect(draft.operations).toHaveLength(2);
     expect(draft.operations[0].source_refs[0].quote).toContain("0.6x gain");
+    expect(draft.context_packet.capture_setup).toEqual(demoCaptureSetup);
     // One capture-setup tip, so the review's "Help future captures" block shows.
     expect(captureSetupTips(draft)).toEqual([
       expect.objectContaining({

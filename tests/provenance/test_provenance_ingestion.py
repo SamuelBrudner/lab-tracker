@@ -19,7 +19,7 @@ from lab_tracker.provenance_ingestion import (
     dataset_manifest_from_datalad_manifest,
     dataset_manifest_from_dvc_manifest,
 )
-from tests.support.provenance import node_by_id
+from tests.provenance.helpers import node_by_id
 
 
 def test_dvc_manifest_imports_files_and_external_artifact():

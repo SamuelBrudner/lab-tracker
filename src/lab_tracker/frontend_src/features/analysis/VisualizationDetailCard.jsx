@@ -82,8 +82,10 @@ function VisualizationDetailCard({ token, vizId, navigate }) {
           <div className="stack">
             <div className="subtle">Visualization ID</div>
             <div className="mono">{viz.viz_id}</div>
-            <div className="subtle">Analysis ID</div>
-            <div className="mono">{viz.analysis_id}</div>
+            <div role="group" aria-labelledby="source-analysis-label">
+              <div className="subtle" id="source-analysis-label">Analysis ID</div>
+              <div className="mono">{viz.analysis_id}</div>
+            </div>
             <div className="subtle">File path</div>
             <div className="mono">{viz.file_path}</div>
             <div className="subtle">Managed asset</div>

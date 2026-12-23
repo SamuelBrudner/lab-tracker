@@ -7,11 +7,9 @@ from uuid import uuid4
 import pytest
 from alembic import command
 from pydantic import ValidationError as PydanticValidationError
-from sqlalchemy import create_engine, inspect, text
+from sqlalchemy import inspect, text
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.orm import sessionmaker
 
-from lab_tracker.db import Base
 from lab_tracker.models import EvidenceBundleRecord, Project, ProjectStatus
 from lab_tracker.repository import EvidenceBundleKeyRaceError
 from lab_tracker.sqlalchemy_mappers import (
@@ -23,7 +21,7 @@ from lab_tracker.sqlalchemy_repository_parts.evidence_bundles import (
     EVIDENCE_BUNDLE_KEY_CONSTRAINT,
     _is_evidence_bundle_key_race,
 )
-from tests.support.database import alembic_config
+from tests.support.database import alembic_config, create_test_engine
 
 
 def _timestamp() -> datetime:
@@ -61,24 +59,6 @@ def _record(
         },
         created_at=_timestamp(),
     )
-
-
-@pytest.fixture()
-def db_session():
-    engine = create_engine("sqlite+pysqlite:///:memory:", future=True)
-    Base.metadata.create_all(bind=engine)
-    factory = sessionmaker(
-        bind=engine,
-        autoflush=False,
-        autocommit=False,
-        future=True,
-    )
-    session = factory()
-    try:
-        yield session
-    finally:
-        session.close()
-        engine.dispose()
 
 
 def test_evidence_bundle_mapper_round_trip_preserves_uuid_strings() -> None:
@@ -249,7 +229,7 @@ def test_0055_preserves_existing_project_across_cycle(
 
     command.upgrade(config, "0054_project_capture_key_principal_scope")
     project_id = str(uuid4())
-    engine = create_engine(database_url, future=True)
+    engine = create_test_engine(database_url, future=True)
     try:
         with engine.begin() as connection:
             connection.execute(

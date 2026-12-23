@@ -1,73 +1,70 @@
-"""Every test that needs the Postgres fixtures must carry ``@pytest.mark.postgres``.
+"""A missing PostgreSQL marker must fail collection before CI filters tests."""
 
-The default CI job has no ``LAB_TRACKER_POSTGRES_TEST_DATABASE_URL``, so the
-Postgres fixtures skip there, and the dedicated Postgres job runs
-``pytest -m postgres``, which deselects unmarked tests. An unmarked Postgres
-test therefore never runs anywhere. Collection resolves the full fixture
-closure, so indirect users of the Postgres fixtures are caught too.
-"""
-
-from __future__ import annotations
-
-import json
 import os
 import subprocess
 import sys
-from pathlib import Path
 
-from tests.support.paths import TESTS_ROOT
+import pytest
 
-_AUDIT_PLUGIN = '''
-import json
-
-POSTGRES_FIXTURES = {
-    "migrated_postgres_database_url",
-    "postgres_app",
-    "postgres_client",
-    "postgres_admin_auth_headers",
-}
+from tests.support.paths import REPO_ROOT
 
 
-def pytest_collection_finish(session):
-    unmarked = sorted(
-        item.nodeid
-        for item in session.items
-        if POSTGRES_FIXTURES & set(getattr(item, "fixturenames", ()))
-        and item.get_closest_marker("postgres") is None
+@pytest.mark.slow
+def test_unmarked_indirect_database_user_fails_even_when_filtered_out(tmp_path):
+    example = tmp_path / "test_selection.py"
+    example.write_text(
+        """import pytest
+
+@pytest.fixture
+def authenticated(postgres_client):
+    return postgres_client
+
+def test_database_write(authenticated):
+    pass
+
+def test_smoke():
+    pass
+""",
+        encoding="utf-8",
     )
-    print("POSTGRES-MARKER-AUDIT " + json.dumps(unmarked))
-'''
+    env = {
+        **os.environ,
+        "PYTEST_ADDOPTS": "-k smoke",
+        "PYTHONPATH": os.pathsep.join((str(REPO_ROOT), str(REPO_ROOT / "src"))),
+    }
 
+    def collect():
+        return subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "pytest",
+                "-p",
+                "tests.conftest",
+                "--collect-only",
+                "-q",
+                "-o",
+                "addopts=",
+                str(example),
+            ],
+            cwd=tmp_path,
+            env=env,
+            text=True,
+            capture_output=True,
+            timeout=60,
+        )
 
-def test_every_postgres_fixture_user_is_marked_postgres(tmp_path: Path) -> None:
-    (tmp_path / "postgres_marker_audit.py").write_text(_AUDIT_PLUGIN)
-    python_path = [str(tmp_path), os.environ.get("PYTHONPATH", "")]
-    env = {**os.environ, "PYTHONPATH": os.pathsep.join(filter(None, python_path))}
-    result = subprocess.run(
-        [
-            sys.executable,
-            "-m",
-            "pytest",
-            "--collect-only",
-            "-q",
-            "-n0",
-            "--no-cov",
-            "-p",
-            "no:cacheprovider",
-            "-p",
-            "postgres_marker_audit",
-            str(TESTS_ROOT),
-        ],
-        capture_output=True,
-        text=True,
-        env=env,
-        cwd=TESTS_ROOT.parent,
-        timeout=300,
+    rejected = collect()
+    assert rejected.returncode != 0
+    assert "test_database_write" in rejected.stderr
+    assert "@pytest.mark.postgres" in rejected.stderr
+
+    example.write_text(
+        example.read_text(encoding="utf-8").replace(
+            "def test_database_write", "@pytest.mark.postgres\ndef test_database_write"
+        ),
+        encoding="utf-8",
     )
-    assert result.returncode == 0, result.stdout[-4000:] + result.stderr[-4000:]
-    audit_lines = [
-        line for line in result.stdout.splitlines() if line.startswith("POSTGRES-MARKER-AUDIT ")
-    ]
-    assert len(audit_lines) == 1, result.stdout[-4000:]
-    unmarked = json.loads(audit_lines[0].removeprefix("POSTGRES-MARKER-AUDIT "))
-    assert unmarked == [], "Add @pytest.mark.postgres to: " + ", ".join(unmarked)
+    accepted = collect()
+    assert accepted.returncode == 0, accepted.stderr
+    assert "test_smoke" in accepted.stdout

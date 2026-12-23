@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
-from threading import Event, Lock
+from threading import Event
 from time import monotonic
 from typing import Any
 from uuid import UUID, uuid4
@@ -35,7 +35,7 @@ from lab_tracker.models import (
     GraphChangeSetStatus,
 )
 from lab_tracker.sqlalchemy_repository import SQLAlchemyLabTrackerRepository
-from tests.support.postgres import backend_pid, wait_until_blocked
+from tests.support.postgres import backend_pid, race_project_writes, wait_until_blocked
 
 pytestmark = pytest.mark.postgres
 
@@ -93,61 +93,6 @@ def _create_claim(
     return client.post("/claims", json=payload, headers=headers)
 
 
-def _race(
-    client: TestClient,
-    monkeypatch: pytest.MonkeyPatch,
-    first: Callable[[], Any],
-    second: Callable[[], Any],
-) -> tuple[Any, Any]:
-    """Run ``first`` holding the project reference lock, then ``second`` behind it."""
-
-    original_lock = SQLAlchemyLabTrackerRepository.lock_project_references
-    state_lock = Lock()
-    first_locked = Event()
-    second_entered = Event()
-    release_first = Event()
-    call_count = 0
-    backend_pids: dict[int, int] = {}
-
-    def coordinated_lock(repository: SQLAlchemyLabTrackerRepository, project_id: UUID) -> None:
-        nonlocal call_count
-        with state_lock:
-            call_index = call_count
-            call_count += 1
-            if call_index < 2:
-                backend_pids[call_index] = backend_pid(repository)
-        if call_index == 0:
-            original_lock(repository, project_id)
-            first_locked.set()
-            if not release_first.wait(timeout=20):
-                raise RuntimeError("Timed out holding the first reference lock.")
-            return
-        if call_index == 1:
-            second_entered.set()
-        original_lock(repository, project_id)
-
-    monkeypatch.setattr(
-        SQLAlchemyLabTrackerRepository,
-        "lock_project_references",
-        coordinated_lock,
-    )
-    with ThreadPoolExecutor(max_workers=2) as executor:
-        first_future: Future[Any] = executor.submit(first)
-        assert first_locked.wait(timeout=10)
-        second_future: Future[Any] = executor.submit(second)
-        try:
-            assert second_entered.wait(timeout=10)
-            assert backend_pids[0] != backend_pids[1]
-            wait_until_blocked(
-                client,
-                blocked_pid=backend_pids[1],
-                expected_blocker_pid=backend_pids[0],
-            )
-        finally:
-            release_first.set()
-        return first_future.result(timeout=20), second_future.result(timeout=20)
-
-
 def test_dataset_delete_first_makes_concurrent_claim_create_fail_cleanly(
     postgres_client: TestClient,
     postgres_admin_auth_headers: dict[str, str],
@@ -156,7 +101,7 @@ def test_dataset_delete_first_makes_concurrent_claim_create_fail_cleanly(
     headers = postgres_admin_auth_headers
     project_id, dataset_id = _project_with_dataset(postgres_client, headers, "Delete wins")
 
-    deleted, created = _race(
+    deleted, created = race_project_writes(
         postgres_client,
         monkeypatch,
         lambda: postgres_client.delete(f"/datasets/{dataset_id}", headers=headers),
@@ -186,7 +131,7 @@ def test_claim_create_first_blocks_concurrent_dataset_delete(
     headers = postgres_admin_auth_headers
     project_id, dataset_id = _project_with_dataset(postgres_client, headers, "Claim wins")
 
-    created, deleted = _race(
+    created, deleted = race_project_writes(
         postgres_client,
         monkeypatch,
         lambda: _create_claim(
@@ -231,7 +176,7 @@ def test_opposite_claim_edges_serialize_and_cannot_commit_a_cycle(
             headers=headers,
         )
 
-    first, second = _race(
+    first, second = race_project_writes(
         postgres_client,
         monkeypatch,
         lambda: create_edge(claim_a, claim_b),
@@ -296,7 +241,7 @@ def test_question_delete_first_makes_concurrent_goal_link_fail_cleanly(
         postgres_client, headers, "Delete beats goal link"
     )
 
-    deleted, linked = _race(
+    deleted, linked = race_project_writes(
         postgres_client,
         monkeypatch,
         lambda: postgres_client.delete(f"/questions/{question_id}", headers=headers),
@@ -319,7 +264,7 @@ def test_goal_link_first_is_cleaned_up_by_concurrent_question_delete(
         postgres_client, headers, "Goal link beats delete"
     )
 
-    linked, deleted = _race(
+    linked, deleted = race_project_writes(
         postgres_client,
         monkeypatch,
         lambda: _link_goal(postgres_client, headers, goal_id, question_id),
@@ -348,7 +293,7 @@ def test_goal_patch_waits_for_a_concurrent_link_and_keeps_it(
         postgres_client, headers, "Goal link then patch"
     )
 
-    linked, patched = _race(
+    linked, patched = race_project_writes(
         postgres_client,
         monkeypatch,
         lambda: _link_goal(postgres_client, headers, goal_id, question_id),
@@ -376,7 +321,7 @@ def test_concurrent_goal_patches_re_read_the_goal_under_the_lock(
         postgres_client, headers, "Goal patches serialize"
     )
 
-    summary_patch, title_patch = _race(
+    summary_patch, title_patch = race_project_writes(
         postgres_client,
         monkeypatch,
         lambda: _patch_goal(postgres_client, headers, goal_id, {"summary": "From the winner."}),

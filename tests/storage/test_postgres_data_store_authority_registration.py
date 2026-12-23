@@ -16,7 +16,7 @@ from lab_tracker.sqlalchemy_repository_parts.data_stores import (
 )
 from tests.support.api import TEST_STORE_AUTHORITY_GRANT_ID
 
-pytestmark = pytest.mark.postgres
+pytestmark = [pytest.mark.postgres, pytest.mark.usefixtures("postgres_store_grant")]
 
 _CONFLICT_BODY = {
     "error": {

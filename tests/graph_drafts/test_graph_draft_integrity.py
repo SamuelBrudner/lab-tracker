@@ -283,6 +283,90 @@ def test_approved_goal_keeps_its_deadline_and_question_slot(reviewer):
     assert link["slot"] == "Discussion"
 
 
+def _propose_goal(reviewer, project, source, semantic_type, payload, goal_id=None):
+    patch = draft_patch(project)
+    patch["operations"] = [
+        {
+            **patch["operations"][0],
+            "op": "update" if goal_id else "create",
+            "entity_type": "goal",
+            "semantic_type": semantic_type,
+            "target_entity_id": goal_id,
+            "payload_json": json.dumps(payload),
+        }
+    ]
+    return _propose(reviewer, source, patch)
+
+
+def test_reviewed_goal_link_is_committed_to_the_selected_question(reviewer):
+    project, source, question = project_note_question(reviewer, reviewer.headers)
+    goal = _data(
+        reviewer.post(f"/projects/{project}/goals", json={"goal_type": "paper", "title": "Paper"})
+    )
+    goal_id = goal["goal_id"]
+    target = {"entity_type": "question", "entity_id": question}
+    path, draft = _propose_goal(
+        reviewer,
+        project,
+        source,
+        "link_node_to_goal",
+        {"links": [{**target, "relation": "addresses"}]},
+        goal_id,
+    )
+    assert draft["status"] == "ready", draft
+    _accept(reviewer, path)
+    assert _data(reviewer.get(f"/goals/{goal_id}"))["links"] == []
+    _data(_commit(reviewer, path))
+    (link,) = _data(reviewer.get(f"/goals/{goal_id}"))["links"]
+    assert link["target"] == target
+    assert link["relation"] == "addresses"
+    assert link["link_status"] == "committed"
+
+
+def test_invalid_paper_attributes_cannot_create_a_goal(reviewer):
+    project = create_project(reviewer, reviewer.headers)
+    source = upload_image_note(reviewer, reviewer.headers, project)
+    _, draft = _propose_goal(
+        reviewer,
+        project,
+        source,
+        "suggest_new_goal",
+        {
+            "project_id": project,
+            "goal_type": "paper",
+            "title": "Paper",
+            "attributes": {"typo": "x"},
+        },
+    )
+    assert draft["status"] == "failed", draft
+    assert _data(reviewer.get(f"/projects/{project}/goals")) == []
+
+
+@pytest.mark.parametrize(
+    "edit, valid",
+    [
+        ({"attributes": {"typo_field": "blocked"}}, False),
+        ({"goal_type": "grant"}, False),
+        ({"goal_type": "grant", "attributes": {"funding_agency": "NIH"}}, True),
+    ],
+)
+def test_reviewed_goal_type_and_attributes_change_together(reviewer, edit, valid):
+    project = create_project(reviewer, reviewer.headers)
+    source = upload_image_note(reviewer, reviewer.headers, project)
+    original = {"goal_type": "paper", "attributes": {"target_venue": "Cell"}}
+    goal = _data(reviewer.post(f"/projects/{project}/goals", json={"title": "Pilot", **original}))
+    goal_id = goal["goal_id"]
+    path, draft = _propose_goal(reviewer, project, source, "update_goal", edit, goal_id)
+    if valid:
+        assert draft["status"] == "ready", draft
+        _accept(reviewer, path)
+        _data(_commit(reviewer, path))
+    else:
+        assert draft["status"] == "failed", draft
+    saved = _data(reviewer.get(f"/goals/{goal_id}"))
+    assert {key: saved[key] for key in original} == (edit if valid else original)
+
+
 def test_project_is_created_in_the_approved_group(reviewer):
     project = create_project(reviewer, reviewer.headers)
     group = _data(reviewer.post("/groups", json={"name": "Review team"}))["group_id"]

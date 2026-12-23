@@ -12,12 +12,7 @@ from lab_tracker.services.publication_readiness_service import (
     STALE_TESTING_CLAIM_DAYS,
     _stale_predictions,
 )
-
-
-def _create_project(client: TestClient, headers: dict[str, str], name: str) -> str:
-    response = client.post("/projects", json={"name": name}, headers=headers)
-    assert response.status_code == 201
-    return response.json()["data"]["project_id"]
+from tests.support.project_graph import create_project
 
 
 def _create_question(
@@ -77,7 +72,7 @@ def test_publication_readiness_flags_structural_failures(
     client: TestClient,
     admin_auth_headers: dict[str, str],
 ):
-    project_id = _create_project(client, admin_auth_headers, "Blocked ARA project")
+    project_id = create_project(client, admin_auth_headers, "Blocked ARA project")
     answered_question_id = _create_question(
         client,
         admin_auth_headers,
@@ -163,7 +158,7 @@ def test_publication_readiness_passes_clean_project(
     client: TestClient,
     admin_auth_headers: dict[str, str],
 ):
-    project_id = _create_project(client, admin_auth_headers, "Clean ARA project")
+    project_id = create_project(client, admin_auth_headers, "Clean ARA project")
     question_id = _create_question(
         client,
         admin_auth_headers,
@@ -216,7 +211,7 @@ def test_external_artifact_uri_is_validated_on_write(
     client: TestClient,
     admin_auth_headers: dict[str, str],
 ):
-    project_id = _create_project(client, admin_auth_headers, "Malformed refs")
+    project_id = create_project(client, admin_auth_headers, "Malformed refs")
     question_id = _create_question(client, admin_auth_headers, project_id)
     dataset_response = client.post(
         "/datasets",
@@ -300,7 +295,7 @@ def _readiness(client: TestClient, headers: dict[str, str], project_id: str) -> 
 
 
 def _shared_goal(client: TestClient, headers: dict[str, str]) -> tuple[list[str], str]:
-    projects = [_create_project(client, headers, name) for name in ("First", "Second")]
+    projects = [create_project(client, headers, name) for name in ("First", "Second")]
     links = []
     for project_id in projects:
         question_id = _create_question(client, headers, project_id)
@@ -358,7 +353,7 @@ def test_publication_readiness_flags_superseded_or_invalidated_supported_claims(
     client: TestClient,
     admin_auth_headers: dict[str, str],
 ):
-    project_id = _create_project(client, admin_auth_headers, "Contested ARA project")
+    project_id = create_project(client, admin_auth_headers, "Contested ARA project")
     question_id = _create_question(client, admin_auth_headers, project_id)
     dataset_id = _create_committed_dataset(client, admin_auth_headers, project_id, question_id)
     claim_a = _supported_claim(client, admin_auth_headers, project_id, dataset_id, "Claim A")
@@ -444,7 +439,7 @@ def test_stale_testing_prediction_is_reported_without_blocking(
     client: TestClient,
     admin_auth_headers: dict[str, str],
 ):
-    project_id = _create_project(client, admin_auth_headers, "Stale predictions")
+    project_id = create_project(client, admin_auth_headers, "Stale predictions")
     question_id = _create_question(client, admin_auth_headers, project_id)
     _create_committed_dataset(client, admin_auth_headers, project_id, question_id)
     other_question_id = _create_question(

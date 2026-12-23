@@ -465,48 +465,61 @@ def test_hooks_install_requires_consent(git_repo) -> None:
     assert not (git_repo / ".git" / "hooks" / "post-commit").exists()
 
 
-def test_hooks_install_writes_posix_hook(git_repo, capsys) -> None:
-    lt_cli.main(["hooks", "install", "--repo", str(git_repo), "--project", "p-9", "--yes"])
+def test_hooks_install_writes_posix_hook(git_repo, tmp_path, monkeypatch, capsys) -> None:
+    # Model a developer whose other repositories share hooks. Exercise the
+    # normal test environment with a real global config in a disposable home.
+    shared = tmp_path / "shared-hooks"
+    shared.mkdir()
+    monkeypatch.setenv("HOME", str(tmp_path))
+    _git(git_repo, "config", "--file", str(tmp_path / ".gitconfig"), "core.hooksPath", str(shared))
+    command = ["hooks", "install", "--repo", str(git_repo), "--project", "p-9", "--yes"]
+    lt_cli.main(command)
     payload = json.loads(capsys.readouterr().out)
     assert payload["action"] == "created"
     assert payload["project_id"] == "p-9"
-    assert payload["created_config"].endswith("repo.json")
-
-    hook_path = Path(payload["hook_path"])
-    raw = hook_path.read_bytes()
-    assert b"\r" not in raw
-    content = raw.decode("utf-8")
-    assert content.startswith("#!/usr/bin/env sh\n")
-    # The single installer writes the `lt repo` block; GRAPH DRAFT is legacy.
-    assert REPO_HOOK_BLOCK_BEGIN in content
-    assert REPO_HOOK_BLOCK_END in content
-    assert HOOK_BLOCK_BEGIN not in content
-    assert "repo report >/dev/null" in content
-    assert "git snapshot" not in content
-    assert "--request-draft" not in content
-    assert "LAB_TRACKER_REPO_HOOK_ENABLED" in content
-    assert "LAB_TRACKER_GIT_CAPTURE_ENABLED" not in content
-    # Suppress stdout only, not stderr, so lt's skip notice and its
-    # cause+remediation line survive (GH #77); the fallback warning points at
-    # the drain commands, in order.
-    report_line = next(line for line in content.splitlines() if "repo report" in line)
-    assert "2>&1" not in report_line
-    assert "lt outbox sync" in content
-    assert content.index("lt outbox sync") < content.index("lt outbox status")
-    assert "--fail-silent" not in content
-    # The project id lives in repo.json, pinned into the hook by path.
-    assert "LAB_TRACKER_PROJECT_ID" not in content
-    assert "repo.json" in content
-    config = json.loads((git_repo / ".lab-tracker" / "repo.json").read_text(encoding="utf-8"))
-    assert config["project_id"] == "p-9"
+    config = git_repo / ".lab-tracker" / "repo.json"
+    assert Path(payload["created_config"]).resolve() == config.resolve()
+    assert json.loads(config.read_text(encoding="utf-8"))["project_id"] == "p-9"
+    hook = git_repo / ".git" / "hooks" / "post-commit"
+    assert Path(payload["hook_path"]).resolve() == hook.resolve()
+    original = hook.read_bytes()
+    assert b"\r" not in original
     if sys.platform != "win32":
-        assert hook_path.stat().st_mode & 0o111
+        assert hook.stat().st_mode & 0o111
 
-    lt_cli.main(["hooks", "install", "--repo", str(git_repo), "--project", "p-9", "--yes"])
+    lt_cli.main(command)
     repeat = json.loads(capsys.readouterr().out)
     assert repeat["action"] == "updated"
     assert "created_config" not in repeat
-    assert hook_path.read_bytes() == raw
+    assert hook.read_bytes() == original
+    assert not list(shared.iterdir())
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX shell hook")
+def test_post_commit_runs_one_report_and_preserves_failure_advice(
+    git_repo, tmp_path, monkeypatch, recording_hook,
+):
+    install, _ = recording_hook
+    install("lt", "--project", "p-9")
+    hook = install("lt")
+    (tmp_path / "lt").write_text(
+        "#!/bin/sh\n"
+        'echo "$*" >> calls\n'
+        'echo "$LAB_TRACKER_REPO_CONFIG" >> configs\n'
+        "echo report-output\n"
+        "echo upload-failed >&2\n"
+        "exit 1\n"
+    )
+    result = subprocess.run([str(hook)], cwd=git_repo, capture_output=True, text=True, check=True)
+    assert "report-output" not in result.stdout + result.stderr
+    assert "upload-failed" in result.stderr
+    assert result.stderr.index("lt outbox sync") < result.stderr.index("lt outbox status")
+    monkeypatch.setenv("LAB_TRACKER_REPO_HOOK_ENABLED", "0")
+    subprocess.run([str(hook)], cwd=git_repo, check=True)
+    assert (git_repo / "calls").read_text().splitlines() == ["repo report"]
+    assert Path((git_repo / "configs").read_text().strip()).resolve() == (
+        git_repo / ".lab-tracker/repo.json"
+    ).resolve()
 
 
 def test_hooks_install_dry_run_writes_nothing(git_repo, capsys) -> None:

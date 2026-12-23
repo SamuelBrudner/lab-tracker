@@ -11,7 +11,7 @@ from lab_tracker.provenance_supervision import (
     build_with_people_supervision,
     provenance_person_user_ids,
 )
-from tests.support.provenance_example import (
+from tests.provenance.example import (
     BASE_URL,
     build_example_document,
     example_dataset,

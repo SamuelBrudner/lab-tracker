@@ -250,14 +250,9 @@ class ReviewEmailService(BaseService):
         delivery.provider_message_id = (provider_message_id or "").strip() or None
         delivery.accepted_at = when
         delivery.next_attempt_at = None
-        delivery.claimed_at = None
-        delivery.lease_expires_at = None
-        delivery.claim_token = None
         delivery.last_error = None
         delivery.updated_at = when
-        with self.unit_of_work():
-            self.repository.review_email_outbox.save(delivery)
-        return delivery
+        return self._finish_claim(delivery, claim_token)
 
     def mark_failed(
         self,
@@ -288,13 +283,8 @@ class ReviewEmailService(BaseService):
                 )
             )
         )
-        delivery.claimed_at = None
-        delivery.lease_expires_at = None
-        delivery.claim_token = None
         delivery.updated_at = when
-        with self.unit_of_work():
-            self.repository.review_email_outbox.save(delivery)
-        return delivery
+        return self._finish_claim(delivery, claim_token)
 
     def cancel(
         self,
@@ -307,12 +297,18 @@ class ReviewEmailService(BaseService):
         delivery.status = ReviewEmailDeliveryStatus.FAILED
         delivery.last_error = _sanitize_error(reason)
         delivery.next_attempt_at = None
+        delivery.updated_at = utc_now()
+        return self._finish_claim(delivery, claim_token)
+
+    def _finish_claim(
+        self, delivery: ReviewEmailDelivery, claim_token: UUID
+    ) -> ReviewEmailDelivery:
         delivery.claimed_at = None
         delivery.lease_expires_at = None
         delivery.claim_token = None
-        delivery.updated_at = utc_now()
-        with self.unit_of_work():
-            self.repository.review_email_outbox.save(delivery)
+        with self.unit_of_work() as repository:
+            if not repository.review_email_outbox.finish_claim(delivery, claim_token=claim_token):
+                raise ValidationError("Review email delivery lease is no longer active.")
         return delivery
 
     def get(self, delivery_id: UUID) -> ReviewEmailDelivery:

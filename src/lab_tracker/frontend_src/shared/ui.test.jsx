@@ -1,4 +1,4 @@
-import { fireEvent, render, screen } from "@testing-library/react";
+import { fireEvent, render, screen, within } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 
 import { AppNavigation, UpdateAvailableBanner, WorkflowCoverageCard } from "./ui.jsx";
@@ -24,44 +24,17 @@ describe("UpdateAvailableBanner", () => {
   });
 });
 
-function primaryLabels(nav) {
-  return Array.from(nav.children)
-    .filter((element) => element.tagName === "BUTTON")
-    .map((element) => element.textContent);
-}
-
-function settingsGroup(container) {
-  const group = container.querySelector("details.app-nav-group");
-  expect(group).not.toBeNull();
-  return group;
-}
-
-function settingsLabels(group) {
-  return Array.from(group.querySelectorAll("button")).map((element) => element.textContent);
-}
-
 describe("AppNavigation", () => {
-  it("shows Home, Capture, Review, Graph first and groups settings pages", () => {
-    const { container } = render(<AppNavigation activeKind="home" navigate={vi.fn()} />);
-
-    const nav = screen.getByRole("navigation", { name: "Primary" });
-    expect(primaryLabels(nav)).toEqual(["Home", "Capture", "Review", "Graph"]);
-    const group = settingsGroup(container);
-    expect(group.querySelector("summary")).toHaveTextContent("Settings");
-    expect(group.open).toBe(false);
-    expect(settingsLabels(group)).toEqual(["Devices", "Agents", "Setup"]);
-    expect(screen.getByRole("button", { name: "Home" })).toHaveClass("active");
-  });
-
-  it("adds Users to the Settings group only for admins", () => {
-    const { container } = render(<AppNavigation activeKind="home" isAdmin navigate={vi.fn()} />);
-
-    expect(settingsLabels(settingsGroup(container))).toEqual([
-      "Devices",
-      "Agents",
-      "Setup",
-      "Users",
-    ]);
+  it.each([false, true])("opens Settings and shows Users only for admins (admin: %s)", isAdmin => {
+    render(<AppNavigation activeKind="home" isAdmin={isAdmin} navigate={vi.fn()} />);
+    const nav = within(screen.getByRole("navigation", { name: "Primary" }));
+    expect(nav.getByRole("button", { name: "Home", current: "page" })).toBeVisible();
+    fireEvent.click(nav.getByText("Settings"));
+    for (const name of ["Devices", "Agents", "Setup"]) {
+      expect(nav.getByRole("button", { name })).toBeVisible();
+    }
+    if (isAdmin) expect(nav.getByRole("button", { name: "Users" })).toBeVisible();
+    else expect(nav.queryByRole("button", { name: "Users" })).toBeNull();
   });
 
   it("navigates to /app/batches and /app/graph", () => {
@@ -77,24 +50,20 @@ describe("AppNavigation", () => {
   it("marks Review active on batch and graph-draft routes", () => {
     for (const kind of ["batches", "batch", "graph-draft"]) {
       const { unmount } = render(<AppNavigation activeKind={kind} navigate={vi.fn()} />);
-      expect(screen.getByRole("button", { name: "Review" })).toHaveClass("active");
-      expect(screen.getByRole("button", { name: "Graph" })).not.toHaveClass("active");
+      expect(screen.getByRole("button", { name: "Review" })).toHaveAttribute("aria-current", "page");
+      expect(screen.getByRole("button", { name: "Graph" })).not.toHaveAttribute("aria-current", "page");
       unmount();
     }
 
     render(<AppNavigation activeKind="graph" navigate={vi.fn()} />);
-    expect(screen.getByRole("button", { name: "Graph" })).toHaveClass("active");
-    expect(screen.getByRole("button", { name: "Review" })).not.toHaveClass("active");
+    expect(screen.getByRole("button", { name: "Graph" })).toHaveAttribute("aria-current", "page");
+    expect(screen.getByRole("button", { name: "Review" })).not.toHaveAttribute("aria-current", "page");
   });
 
   it("opens the Settings group when a settings page is active", () => {
-    const { container } = render(<AppNavigation activeKind="devices" navigate={vi.fn()} />);
-
-    const group = settingsGroup(container);
-    expect(group.open).toBe(true);
-    expect(group.querySelector("summary")).toHaveClass("active");
-    expect(screen.getByRole("button", { name: "Devices" })).toHaveClass("active");
-    expect(screen.getByRole("button", { name: "Home" })).not.toHaveClass("active");
+    render(<AppNavigation activeKind="devices" navigate={vi.fn()} />);
+    expect(screen.getByRole("button", { name: "Devices", current: "page" })).toBeVisible();
+    expect(screen.getByRole("button", { name: "Home" })).not.toHaveAttribute("aria-current");
   });
 });
 

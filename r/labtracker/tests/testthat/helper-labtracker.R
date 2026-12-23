@@ -13,13 +13,11 @@ lt <- if ("labtracker" %in% loadedNamespaces()) {
 
 # A stand-in `lt`: logs its arguments (one per line, then "--end--") to
 # $FAKE_LT_LOG and writes an indent=2 result to its --output file, as the
-# real `lt capture file --output` does. FAKE_LT_ACTION, FAKE_LT_NOTICE and
-# FAKE_LT_SLEEP shape the result.
+# real `lt capture file --output` does. FAKE_LT_ACTION and FAKE_LT_NOTICE shape the result.
 fake_lt <- function(dir) {
   path <- file.path(dir, "lt")
   writeLines(c(
     "#!/bin/sh",
-    "if [ -n \"$FAKE_LT_SLEEP\" ]; then sleep \"$FAKE_LT_SLEEP\"; fi",
     "{ for a in \"$@\"; do printf '%s\\n' \"$a\"; done; printf '%s\\n' '--end--'; } >> \"$FAKE_LT_LOG\"",
     "out=''; prev=''",
     "for a in \"$@\"; do if [ \"$prev\" = '--output' ]; then out=\"$a\"; fi; prev=\"$a\"; done",
@@ -67,7 +65,7 @@ local_autotrack <- function(..., env = parent.frame()) {
   log <- file.path(dir, "lt.log")
   withr::local_envvar(
     c(LAB_TRACKER_LT = fake_lt(dir), FAKE_LT_LOG = log, LAB_TRACKER_AUTOTRACK = NA,
-      FAKE_LT_ACTION = NA, FAKE_LT_NOTICE = NA, FAKE_LT_SLEEP = NA),
+      FAKE_LT_ACTION = NA, FAKE_LT_NOTICE = NA),
     .local_envir = env
   )
   withr::local_options(list(labtracker.autotrack.wait = TRUE), .local_envir = env)

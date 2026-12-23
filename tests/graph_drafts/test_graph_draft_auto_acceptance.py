@@ -34,6 +34,7 @@ from lab_tracker.services.graph_draft_delegation import (
 )
 from lab_tracker.sqlalchemy_repository import SQLAlchemyLabTrackerRepository
 from lab_tracker.sqlalchemy_repository_parts.graph_drafts import operation_to_model
+from tests.graph_drafts.context_helpers import request_api
 from tests.support.drafts import (
     capture_phone_note,
     create_draft_question,
@@ -41,7 +42,6 @@ from tests.support.drafts import (
     project_note_question,
     stage_note,
 )
-from tests.support.drafts_context import request_api
 from tests.support.drafts_delegation import (
     curation_patch,
     draft_for_note,

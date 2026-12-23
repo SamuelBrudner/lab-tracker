@@ -9,8 +9,8 @@ import {
   TOKEN_STORAGE_KEY,
 } from "../shared/constants.js";
 import { apiResponse, errorResponse, installAuthFetchMock } from "../test/utils.js";
-import { MIN_REFRESH_DELAY_MS, useAuthSession } from "./useAuthSession.js";
-import { DRAFT_KEY_PREFIX, useLocalDraft } from "./useLocalDraft.js";
+import { useAuthSession } from "./useAuthSession.js";
+import { DRAFT_KEY_PREFIX, DraftOwner, useLocalDraft } from "./useLocalDraft.js";
 
 const USER = {
   created_at: "2026-06-18T12:00:00Z",
@@ -63,35 +63,29 @@ async function flushAuthEffects() {
   });
 }
 
-function captureRefreshTimers() {
-  const timers = [];
-  const realSetTimeout = window.setTimeout.bind(window);
-  const realClearTimeout = window.clearTimeout.bind(window);
-  const capturedTimerIds = new Set();
-  vi.spyOn(window, "setTimeout").mockImplementation((callback, delay, ...args) => {
-    if (callback?.name === "refreshSession") {
-      timers.push({ callback, delay });
-      const timerId = 1000 + timers.length;
-      capturedTimerIds.add(timerId);
-      return timerId;
-    }
-    return realSetTimeout(callback, delay, ...args);
-  });
-  vi.spyOn(window, "clearTimeout").mockImplementation((timerId) => {
-    if (capturedTimerIds.has(timerId)) {
-      capturedTimerIds.delete(timerId);
-      return undefined;
-    }
-    return realClearTimeout(timerId);
-  });
-  return timers;
+const minute = 60_000;
+
+function expiresIn(minutes) {
+  return new Date(Date.now() + minutes * minute).toISOString();
 }
 
-async function runRefreshTimer(timer) {
+async function advanceClock(ms) {
   await act(async () => {
-    await timer.callback();
+    await vi.advanceTimersByTimeAsync(ms);
   });
+}
+
+async function openExpiringSession(refresh, storage) {
+  vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+  localStorage.setItem(TOKEN_STORAGE_KEY, "stored-token");
+  localStorage.setItem(TOKEN_EXPIRES_AT_STORAGE_KEY, expiresIn(4));
+  installAuthFetchMock([
+    { match: "/auth/me", response: apiResponse(USER, 200, { auth_enabled: true }) },
+    { match: "/auth/refresh", method: "POST", response: refresh },
+  ]);
+  const tab = render(<AuthHarness storage={storage} />);
   await flushAuthEffects();
+  return tab;
 }
 
 describe("useAuthSession", () => {
@@ -128,87 +122,47 @@ describe("useAuthSession", () => {
 
     await waitFor(() => expect(localStorage.getItem(TOKEN_STORAGE_KEY)).toBeNull());
     expect(localStorage.getItem(TOKEN_EXPIRES_AT_STORAGE_KEY)).toBeNull();
-    expect(screen.getByTestId("token")).toHaveTextContent("");
+    expect(screen.getByTestId("token")).toBeEmptyDOMElement();
   });
 
-  it("refreshes a saved token before its server expiry", async () => {
-    const nearExpiry = new Date(Date.now() + 4 * 60 * 1000).toISOString();
-    const refreshedExpiry = new Date(Date.now() + 60 * 60 * 1000).toISOString();
-    localStorage.setItem(TOKEN_STORAGE_KEY, "stored-token");
-    localStorage.setItem(TOKEN_EXPIRES_AT_STORAGE_KEY, nearExpiry);
-    const setBusy = vi.fn();
-    const refreshTimers = captureRefreshTimers();
-    const fetchMock = installAuthFetchMock([
-      {
-        match: "/auth/me",
-        response: apiResponse(USER, 200, { auth_enabled: true }),
-      },
-      {
-        match: "/auth/refresh",
-        method: "POST",
-        response: apiResponse({
-          access_token: "refreshed-token",
-          expires_at: refreshedExpiry,
-          user: USER,
-        }),
-      },
-    ]);
+  it("refreshes before expiry and uses the new credentials on the next refresh", async () => {
+    const renewedExpiry = expiresIn(60);
+    await openExpiringSession(({ init }) => {
+      if (init.headers.Authorization === "Bearer stored-token") {
+        return apiResponse({ access_token: "short-token", expires_at: expiresIn(2), user: USER });
+      }
+      if (init.headers.Authorization === "Bearer short-token") {
+        return apiResponse({ access_token: "renewed-token", expires_at: renewedExpiry, user: USER });
+      }
+      return errorResponse("Unknown token", 401);
+    });
 
-    render(<AuthHarness setBusy={setBusy} />);
-
-    await flushAuthEffects();
-    expect(setBusy).toHaveBeenLastCalledWith(false);
-    expect(refreshTimers).toHaveLength(1);
-    expect(refreshTimers[0].delay).toBe(MIN_REFRESH_DELAY_MS);
-    await runRefreshTimer(refreshTimers[0]);
-    expect(localStorage.getItem(TOKEN_STORAGE_KEY)).toBe("refreshed-token");
-    expect(localStorage.getItem(TOKEN_EXPIRES_AT_STORAGE_KEY)).toBe(refreshedExpiry);
-    expect(screen.getByTestId("expires-at")).toHaveTextContent(refreshedExpiry);
-    expect(fetchMock).toHaveBeenCalledWith(
-      "/auth/refresh",
-      expect.objectContaining({
-        headers: expect.objectContaining({
-          Authorization: "Bearer stored-token",
-        }),
-        method: "POST",
-      })
-    );
+    // Short-lived credentials need renewing, but must not cause a refresh loop.
+    await advanceClock(minute - 1);
+    expect(screen.getByTestId("token")).toHaveTextContent("stored-token");
+    await advanceClock(1);
+    expect(screen.getByTestId("token")).toHaveTextContent("short-token");
+    expect(localStorage.getItem(TOKEN_STORAGE_KEY)).toBe("short-token");
+    await advanceClock(minute - 1);
+    expect(screen.getByTestId("token")).toHaveTextContent("short-token");
+    await advanceClock(1);
+    expect(screen.getByTestId("token")).toHaveTextContent("renewed-token");
+    expect(screen.getByTestId("expires-at")).toHaveTextContent(renewedExpiry);
+    expect(localStorage.getItem(TOKEN_STORAGE_KEY)).toBe("renewed-token");
+    expect(localStorage.getItem(TOKEN_EXPIRES_AT_STORAGE_KEY)).toBe(renewedExpiry);
   });
 
-  it("reschedules a short refreshed token with a bounded delay", async () => {
-    const nearExpiry = new Date(Date.now() + 4 * 60 * 1000).toISOString();
-    const shortRefreshedExpiry = new Date(Date.now() + 2 * 60 * 1000).toISOString();
-    localStorage.setItem(TOKEN_STORAGE_KEY, "stored-token");
-    localStorage.setItem(TOKEN_EXPIRES_AT_STORAGE_KEY, nearExpiry);
-    const setBusy = vi.fn();
-    const refreshTimers = captureRefreshTimers();
-    const fetchMock = installAuthFetchMock([
-      {
-        match: "/auth/me",
-        response: apiResponse(USER, 200, { auth_enabled: true }),
-      },
-      {
-        match: "/auth/refresh",
-        method: "POST",
-        response: apiResponse({
-          access_token: "short-refresh-token",
-          expires_at: shortRefreshedExpiry,
-          user: USER,
-        }),
-      },
+  it("keeps the session during an outage and retries before the token expires", async () => {
+    await openExpiringSession([
+      errorResponse("Server unavailable", 503),
+      apiResponse({ access_token: "retried-token", expires_at: expiresIn(60), user: USER }),
     ]);
-
-    render(<AuthHarness setBusy={setBusy} />);
-
-    await flushAuthEffects();
-    expect(setBusy).toHaveBeenLastCalledWith(false);
-    expect(refreshTimers).toHaveLength(1);
-    expect(refreshTimers[0].delay).toBe(MIN_REFRESH_DELAY_MS);
-    await runRefreshTimer(refreshTimers[0]);
-    expect(localStorage.getItem(TOKEN_STORAGE_KEY)).toBe("short-refresh-token");
-    expect(refreshTimers).toHaveLength(2);
-    expect(refreshTimers[1].delay).toBe(MIN_REFRESH_DELAY_MS);
-    expect(fetchMock.mock.calls.filter(([url]) => url === "/auth/refresh")).toHaveLength(1);
+    await advanceClock(minute);
+    expect(screen.getByTestId("token")).toHaveTextContent("stored-token");
+    expect(localStorage.getItem(TOKEN_STORAGE_KEY)).toBe("stored-token");
+    await advanceClock(minute);
+    expect(screen.getByTestId("token")).toHaveTextContent("retried-token");
+    expect(localStorage.getItem(TOKEN_STORAGE_KEY)).toBe("retried-token");
   });
 
   it("clears the current token when a later API request returns an auth 401", async () => {
@@ -237,7 +191,7 @@ describe("useAuthSession", () => {
 
     await waitFor(() => expect(localStorage.getItem(TOKEN_STORAGE_KEY)).toBeNull());
     expect(localStorage.getItem(TOKEN_EXPIRES_AT_STORAGE_KEY)).toBeNull();
-    expect(screen.getByTestId("token")).toHaveTextContent("");
+    expect(screen.getByTestId("token")).toBeEmptyDOMElement();
     expect(setFlash).toHaveBeenLastCalledWith("", "Your session expired. Please sign in again.");
   });
 
@@ -262,7 +216,7 @@ describe("useAuthSession", () => {
     fireEvent.click(screen.getByRole("button", { name: "Probe API" }));
 
     await waitFor(() => expect(localStorage.getItem(TOKEN_STORAGE_KEY)).toBeNull());
-    expect(screen.getByTestId("token")).toHaveTextContent("");
+    expect(screen.getByTestId("token")).toBeEmptyDOMElement();
   });
 
   it("ignores an auth rejection that does not name the current token", async () => {
@@ -373,7 +327,7 @@ describe("useAuthSession", () => {
     // Backing store rejects every write/remove (quota/SecurityError), but the
     // live session must survive and the degradation must be surfaced, not crash.
     const throwingStorage = createAuthStorage({
-      getItem: () => "stored-token",
+      getItem: (key) => localStorage.getItem(key),
       setItem: () => {
         throw new Error("QuotaExceededError");
       },
@@ -381,19 +335,13 @@ describe("useAuthSession", () => {
         throw new Error("SecurityError");
       },
     });
-    const setBusy = vi.fn();
-    installAuthFetchMock([
-      {
-        match: "/auth/me",
-        response: apiResponse(USER, 200, { auth_enabled: true }),
-      },
-    ]);
-
-    render(<AuthHarness setBusy={setBusy} storage={throwingStorage} />);
-
-    await waitFor(() => expect(setBusy).toHaveBeenLastCalledWith(false));
-    expect(screen.getByTestId("token")).toHaveTextContent("stored-token");
-    await waitFor(() => expect(screen.getByTestId("degraded")).toHaveTextContent("true"));
+    await openExpiringSession(
+      apiResponse({ access_token: "refreshed-token", expires_at: expiresIn(60), user: USER }),
+      throwingStorage
+    );
+    await advanceClock(minute);
+    expect(screen.getByTestId("token")).toHaveTextContent("refreshed-token");
+    expect(screen.getByTestId("degraded")).toHaveTextContent("true");
   });
 
   it("loads a surfaced first-admin token into setup mode", async () => {
@@ -456,7 +404,12 @@ describe("useAuthSession local drafts across users", () => {
           onChange={(event) => session.setAuthPassword(event.target.value)}
         />
         <button type="submit">Sign in</button>
-        {session.user ? <DraftProbe /> : null}
+        {session.user ? (
+          <DraftOwner.Provider value={session.user.user_id}>
+            <span>{session.user.username}</span>
+            <DraftProbe />
+          </DraftOwner.Provider>
+        ) : null}
       </form>
     );
   }
@@ -495,6 +448,33 @@ describe("useAuthSession local drafts across users", () => {
     fireEvent.change(screen.getByLabelText("Password"), { target: { value: "secret-pass" } });
     fireEvent.click(screen.getByRole("button", { name: "Sign in" }));
   }
+
+  it("an older tab's refresh cannot replace another person's saved session or draft", async () => {
+    const oldTab = await openExpiringSession(
+      apiResponse({ access_token: "renewed-owner", expires_at: expiresIn(60), user: USER })
+    );
+
+    // Another account has taken over this browser while the first tab is open.
+    const contributor = { ...NEXT_USER, user_id: PREVIOUS_USER_ID };
+    localStorage.setItem(TOKEN_STORAGE_KEY, "contributor-token");
+    localStorage.setItem(TOKEN_EXPIRES_AT_STORAGE_KEY, expiresIn(45));
+    leavePreviousUsersDraft();
+    await advanceClock(minute);
+    expect(screen.getByTestId("token")).toHaveTextContent("renewed-owner");
+    oldTab.unmount();
+
+    installAuthFetchMock([{
+      match: "/auth/me",
+      response: ({ init }) => apiResponse(
+        init.headers.Authorization === "Bearer contributor-token" ? contributor : USER,
+        200, { auth_enabled: true }
+      ),
+    }]);
+    render(<SignInHarness />);
+    await flushAuthEffects();
+    expect(screen.getByText(contributor.username)).toBeVisible();
+    expect(screen.getByTestId("recovered")).toHaveTextContent("Previous person's unsent notes");
+  });
 
   it("does not offer a previous user's draft to the next person who signs in", async () => {
     leavePreviousUsersDraft();

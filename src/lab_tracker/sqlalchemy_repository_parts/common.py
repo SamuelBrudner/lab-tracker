@@ -6,8 +6,10 @@ from collections.abc import Callable
 from typing import Any, Generic, TypeVar
 from uuid import UUID
 
-from sqlalchemy import delete, func, select
+from sqlalchemy import String, delete, func, select
+from sqlalchemy.ext.compiler import compiles
 from sqlalchemy.orm import Session as OrmSession
+from sqlalchemy.sql.functions import FunctionElement
 
 from lab_tracker.repository import EntityRepository
 
@@ -41,6 +43,27 @@ def apply_pagination(statement: Any, *, limit: int | None, offset: int) -> Any:
 
 def uuid_values(values: set[UUID]) -> list[str]:
     return [str(value) for value in sorted(values, key=str)]
+
+
+class SearchText(FunctionElement[str]):
+    """Case-insensitive text for search and graph title ranking."""
+
+    type = String()
+    inherit_cache = True
+
+
+@compiles(SearchText)
+def _lower_text(element, compiler, **kwargs):
+    return f"lower({compiler.process(element.clauses, **kwargs)})"
+
+
+@compiles(SearchText, "sqlite")
+def _casefold_text(element, compiler, **kwargs):
+    return f"lt_casefold({compiler.process(element.clauses, **kwargs)})"
+
+
+def matches_pattern(column: Any, pattern: str) -> Any:
+    return SearchText(column).like(SearchText(pattern), escape="\\")
 
 
 def substring_pattern(query: str | None) -> str | None:

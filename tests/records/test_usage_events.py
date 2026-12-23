@@ -7,7 +7,7 @@ from uuid import uuid4
 import httpx
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import JSON, String, Text, create_engine, event, select
+from sqlalchemy import JSON, String, Text, event, select
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
@@ -32,6 +32,7 @@ from tests.support.api import (
     ExactCandidateTestStoreAuthority,
     register_test_resources,
 )
+from tests.support.database import create_test_engine
 
 
 def test_usage_event_model_has_no_content_columns():
@@ -668,7 +669,7 @@ def test_cli_client_sends_surface_header():
 
 
 def _usage_api(*, usage_events: bool) -> LabTrackerAPI:
-    engine = create_engine(
+    engine = create_test_engine(
         "sqlite+pysqlite:///:memory:",
         future=True,
         connect_args={"check_same_thread": False},
@@ -852,7 +853,7 @@ def test_direct_evidence_bundle_call_records_usage_without_nesting_its_transacti
 def test_usage_event_rollup_reads_existing_rollups_once_and_streams_bucket_columns():
     """L118: retention must not issue one rollup SELECT per bucket or hydrate full rows."""
 
-    engine = create_engine(
+    engine = create_test_engine(
         "sqlite+pysqlite:///:memory:",
         future=True,
         connect_args={"check_same_thread": False},

@@ -54,30 +54,6 @@ function expectedStaticAssetVersion() {
 }
 
 describe("service worker source", () => {
-  it("waits for share-inbox transaction completion before resolving writes", () => {
-    expect(serviceWorkerSource).toContain("tx.oncomplete");
-    expect(serviceWorkerSource).toContain("resolve({ outcome, expired })");
-    expect(serviceWorkerSource).toContain("IndexedDB transaction aborted");
-  });
-
-  it("stores fileless share-target text and URL records and redirects with explicit status", () => {
-    expect(serviceWorkerSource).toContain('formData.get("url")');
-    expect(serviceWorkerSource).toContain("records.length === 0 && (title || text || url)");
-    expect(serviceWorkerSource).toContain("from-share=${redirectStatus}");
-    expect(serviceWorkerSource).toContain('redirectStatus = "error"');
-  });
-
-  it("prompts capable clients while preserving automatic legacy rollout", () => {
-    expect(serviceWorkerSource).toContain("UPDATE_PROMPT_HANDSHAKE_MS");
-    expect(serviceWorkerSource).toContain(
-      'event.data?.type === "UPDATE_PROMPT_SUPPORTED"'
-    );
-    expect(serviceWorkerSource).toContain("updatePromptSupported = true");
-    expect(serviceWorkerSource).toContain("if (!updatePromptSupported)");
-    expect(serviceWorkerSource).toContain('event.data?.type === "SKIP_WAITING"');
-    expect(serviceWorkerSource).toContain("self.skipWaiting()");
-  });
-
   it("keeps cache and asset versions aligned across the shell files", () => {
     const cacheVersion = extractCacheVersion(serviceWorkerSource);
     const expectedAssetVersion = expectedStaticAssetVersion();

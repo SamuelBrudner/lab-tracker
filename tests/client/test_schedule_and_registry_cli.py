@@ -364,6 +364,7 @@ def test_init_and_watch_add_record_repos(home, monkeypatch, capsys) -> None:
 
 
 @pytest.mark.usefixtures("offline_server")
+@pytest.mark.slow
 def test_doctor_all_sweeps_registry(home, monkeypatch, capsys) -> None:
     clean = home / "clean-repo"
     init_consumer_repo(clean, yes=True)

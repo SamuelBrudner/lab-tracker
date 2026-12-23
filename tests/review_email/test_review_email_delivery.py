@@ -26,7 +26,9 @@ from lab_tracker.services.review_email_service import (
 )
 from lab_tracker.sqlalchemy_repository import SQLAlchemyLabTrackerRepository
 from tests.support.accounts import register_test_user
-from tests.support.drafts import create_project, stage_note
+from tests.support.concurrent_edits import pending_update
+from tests.support.drafts import stage_note
+from tests.support.project_graph import create_project
 
 
 class _BatchDraftClient:
@@ -300,6 +302,28 @@ def test_worker_skips_obsolete_address_and_delivers_next_message(
     assert worker.claim(settings)["delivery"] is None
 
 
+def test_worker_skips_submitted_review_and_delivers_next_message(
+    client, admin_auth_headers, pending_review, external_mail
+):
+    _, change_id = pending_review
+    path = f"/graph-drafts/{change_id}"
+    accepted = client.post(path + "/accept-all", headers=admin_auth_headers)
+    assert accepted.status_code == 200, accepted.text
+    submitted = client.post(path + "/submit", headers=admin_auth_headers)
+    assert submitted.status_code == 200, submitted.text
+    assert submitted.json()["data"]["status"] == "submitted"
+
+    worker.enqueue_test(external_mail, destination_email="next@example.org")
+    assert worker.claim(external_mail)["delivery"]["to"] == "next@example.org"
+    assert worker.claim(external_mail)["delivery"] is None
+    deliveries = client.get("/review-email/deliveries", headers=admin_auth_headers)
+    assert deliveries.status_code == 200, deliveries.text
+    assert {row["destination_email"]: row["status"] for row in deliveries.json()["data"]} == {
+        "reviewer@example.org": "failed",
+        "next@example.org": "sending",
+    }
+
+
 def _queue_review(client, headers, project_id, email):
     _configure_email(
         client, headers, project_id=project_id, user_id=_admin_user_id(client, headers), email=email
@@ -402,6 +426,47 @@ def test_only_the_current_worker_can_acknowledge_a_reassigned_delivery(client):
         accepted = mailbox.get(item.delivery_id)
         assert accepted.status == ReviewEmailDeliveryStatus.ACCEPTED
         assert accepted.provider_message_id == "current"
+        assert mailbox.claim_next(now=now + timedelta(days=1)) is None
+
+
+@pytest.mark.parametrize("old_result", ["failure", "acceptance", "cancellation"])
+def test_late_worker_cannot_overwrite_an_accepted_delivery(client, old_result):
+    _enable_review_email(client)
+    with _mailbox(client) as mailbox:
+        item = mailbox.enqueue_test("review@example.org")
+        now = utc_now()
+        first = mailbox.claim_next(now=now, lease_seconds=60)
+
+    def report():
+        with _mailbox(client) as mailbox:
+            token = first.claim_token
+            if old_result == "acceptance":
+                return mailbox.mark_accepted(
+                    item.delivery_id, claim_token=token, provider_message_id="old"
+                )
+            if old_result == "cancellation":
+                return mailbox.cancel(item.delivery_id, claim_token=token, reason="old")
+            return mailbox.mark_failed(
+                item.delivery_id, claim_token=token, retryable=True, error_message="temporary"
+            )
+
+    with (
+        pending_update(client.app.state.db_engine, "review_email_outbox", report) as delayed,
+        _mailbox(client) as mailbox,
+    ):
+        current = mailbox.claim_next(now=now + timedelta(seconds=61))
+        assert current.claim_token != first.claim_token
+        mailbox.mark_accepted(
+            item.delivery_id, claim_token=current.claim_token, provider_message_id="delivered"
+        )
+
+    with pytest.raises(ValidationError, match="lease"):
+        delayed.result()
+    with _mailbox(client) as mailbox:
+        accepted = mailbox.get(item.delivery_id)
+        assert accepted.status == ReviewEmailDeliveryStatus.ACCEPTED
+        assert accepted.provider_message_id == "delivered"
+        assert accepted.attempt_count == 2
         assert mailbox.claim_next(now=now + timedelta(days=1)) is None
 
 

@@ -8,7 +8,7 @@ from typing import Any
 from alembic.runtime.migration import MigrationContext
 from alembic.script import ScriptDirectory
 from fastapi.testclient import TestClient
-from sqlalchemy import Engine, create_engine
+from sqlalchemy import Engine
 from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.pool import StaticPool
 
@@ -26,7 +26,7 @@ from lab_tracker.store_authority_registry import (
     StoreAuthorityRegistryError,
 )
 from lab_tracker.store_authority_use import FixedStoreAuthoritySnapshotProvider
-from tests.support.database import alembic_config
+from tests.support.database import alembic_config, create_test_engine
 
 TEST_STORE_AUTHORITY_GRANT_ID = "test-store-authority"
 
@@ -233,7 +233,7 @@ def repository_backed_api(
     *,
     raw_storage: LocalNoteStorage | None = None,
 ) -> LabTrackerAPI:
-    engine = create_engine(
+    engine = create_test_engine(
         "sqlite+pysqlite:///:memory:",
         future=True,
         connect_args={"check_same_thread": False},

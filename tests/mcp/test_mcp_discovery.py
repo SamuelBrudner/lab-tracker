@@ -2,13 +2,11 @@ from __future__ import annotations
 
 import asyncio
 import json
+import subprocess
 import sys
 from pathlib import Path
 
-import anyio
 import pytest
-from mcp import ClientSession, StdioServerParameters
-from mcp.client.stdio import stdio_client
 from mcp.server.fastmcp.exceptions import ToolError
 
 from lab_tracker import mcp_server
@@ -19,6 +17,7 @@ from lab_tracker.artifact_resolution_limits import (
 from lab_tracker.cli import _cursor_mcp_json, _mcp_json
 from lab_tracker.decision_context_constants import code_facing_idioms
 from lab_tracker.mcp_tools import READ_TOOLS, WRITE_TOOLS
+from tests.support.paths import REPO_ROOT
 
 
 def test_fastmcp_registers_lab_tracker_tools() -> None:
@@ -228,25 +227,32 @@ def test_committed_cursor_mcp_json_uses_mcpservers_and_matches_template() -> Non
     assert config == json.loads(_cursor_mcp_json())
 
 
-def test_mcp_entrypoint_initializes_over_stdio(tmp_path: Path) -> None:
-    async def check_server() -> None:
-        parameters = StdioServerParameters(
-            command=sys.executable,
-            args=["-m", "lab_tracker.mcp_server"],
-            env={
-                "LAB_TRACKER_BASE_URL": "http://127.0.0.1:8000",
-                "LAB_TRACKER_CONFIG_DIR": str(tmp_path),
-                "LAB_TRACKER_MCP_TRANSPORT": "stdio",
-            },
-        )
-        with anyio.fail_after(20):
-            async with (
-                stdio_client(parameters) as (read, write),
-                ClientSession(read, write) as session,
-            ):
-                initialized = await session.initialize()
-                assert initialized.serverInfo.name == mcp_server.SERVER_NAME
-                tools = await session.list_tools()
-                assert "lab_tracker_health" in {tool.name for tool in tools.tools}
+@pytest.mark.slow
+@pytest.mark.parametrize(
+    ("server", "ready"),
+    [
+        pytest.param(["-m", "lab_tracker.mcp_server"], True, id="project-over-stdio"),
+        pytest.param(["-c", "pass"], False, id="clean-exit-without-a-server"),
+    ],
+)
+def test_mcp_launch_only_passes_for_a_working_server(tmp_path, server, ready):
+    probe = REPO_ROOT / "scripts/check_mcp_launch.py"
+    check = subprocess.run(
+        [sys.executable, "-I", str(probe), sys.executable, *server],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert (check.returncode == 0) is ready, check.stderr
 
-    asyncio.run(check_server())
+
+def test_describe_claim_schema_lists_supported_statuses(ask):
+    entities = ask("lab_tracker_describe_schema", entity_type="claim")["data"]["entities"]
+    assert set(entities) == {"claim"}
+    assert set(entities["claim"]["status"]["allowed_values"]) == {
+        "proposed",
+        "testing",
+        "supported",
+        "rejected",
+    }

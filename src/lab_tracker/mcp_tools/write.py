@@ -509,20 +509,39 @@ def lab_tracker_request_graph_draft(
 ) -> JsonObject:
     """Ask the server-side model to propose graph changes from a staged note.
 
-    Creates a change set for a person to review in the Daily Review queue; the agent
-    can neither accept nor commit it. mode is graph_context (default) or image_only;
-    user_hint steers the draft. Only when the user asks.
+    Use the returned change_set_id with lab_tracker_get_graph_draft to check
+    this note. The personal batch queue omits single-note drafts. A person
+    reviews the proposal. mode is graph_context (default) or image_only.
+    Only when the user asks.
     """
-    return _write_tool(
+    result = _write_tool(
         "lab_tracker_request_graph_draft",
         lambda client: client.request_graph_draft(
             note_id=note_id,
             mode=mode,
             user_hint=user_hint,
         ),
-        hint=next_action(
-            "lab_tracker_list_my_drafts",
-            "The proposal lands in the human review queue; list it, never accept or commit it.",
+    )
+    if "error" in result:
+        return result
+    draft = result.get("data")
+    change_set_id = draft.get("change_set_id") if isinstance(draft, dict) else None
+    if not isinstance(change_set_id, str) or not change_set_id.strip():
+        return with_next_action(
+            result,
+            next_action(
+                None,
+                "The server did not return a draft ID. The draft may already exist. "
+                "Check the note in the app before retrying.",
+            ),
+        )
+    return with_next_action(
+        result,
+        next_action(
+            "lab_tracker_get_graph_draft",
+            "Read this note's proposal for the user. Leave acceptance and commitment "
+            "to the reviewer unless the project owner delegated curation.",
+            arguments={"change_set_id": change_set_id},
         ),
     )
 

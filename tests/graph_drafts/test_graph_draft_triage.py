@@ -16,8 +16,8 @@ from lab_tracker.models import (
     GraphDraftSemanticType,
 )
 from lab_tracker.services.graph_draft_batch_policy import BatchReviewer
+from tests.graph_drafts.context_helpers import request_api
 from tests.support.drafts import create_project, stage_note, upload_image_note
-from tests.support.drafts_context import request_api
 from tests.support.drafts_patches import batch_patch, draft_patch
 from tests.support.drafts_providers import FakeBatchDraftClient, FakeDraftClient
 

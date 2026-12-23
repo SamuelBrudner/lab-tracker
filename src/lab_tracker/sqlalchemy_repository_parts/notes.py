@@ -38,6 +38,7 @@ from lab_tracker.sqlalchemy_mappers import (
 from .common import (
     apply_pagination,
     count_from_statement,
+    matches_pattern,
     replace_child_rows,
     substring_pattern,
     uuid_values,
@@ -611,8 +612,8 @@ class SQLAlchemyNoteRepository(EntityRepository[Note]):
         pattern = substring_pattern(search)
         if pattern is not None:
             search_clause = or_(
-                NoteModel.raw_content.ilike(pattern, escape="\\"),
-                NoteModel.transcribed_text.ilike(pattern, escape="\\"),
+                matches_pattern(NoteModel.raw_content, pattern),
+                matches_pattern(NoteModel.transcribed_text, pattern),
             )
             stmt = stmt.where(search_clause)
             count_stmt = count_stmt.where(search_clause)

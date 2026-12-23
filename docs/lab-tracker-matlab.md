@@ -87,6 +87,10 @@ Large files are not uploaded wholesale by default. If the figure exceeds
 note with the original file URI, content hash, and size, leaving the full figure
 in your analysis folder.
 
+The default figure ID uses the path relative to the working folder. Outside
+that folder it uses the full file URI, so two files called `trace.png` in
+different folders keep separate notes.
+
 ## Project, session, and run context
 
 The MATLAB package resolves the same context the Python client does, from the
@@ -147,6 +151,7 @@ the image up to that limit and a short pointer above it. Older queued saves
 without a recorded limit use 2 MB. Keep the original in place until sync
 finishes. MATLAB omits the file modification time, so sync checks the
 content hash and size. It marks a changed or deleted file stale and skips it.
+If you restore the original file, save it again to queue a fresh attempt.
 
 After a transport failure the package pauses uploads to that server for 30
 seconds: saves in that window are queued at once instead of each waiting on

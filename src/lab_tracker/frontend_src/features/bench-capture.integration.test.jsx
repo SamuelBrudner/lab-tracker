@@ -187,12 +187,12 @@ describe("bench capture in the app", () => {
     const createdNotes = [];
     installAppFetchMock(captureRoutes(createdNotes));
 
-    const { container } = render(<App />);
+    render(<App />);
 
     const input = await screen.findByLabelText(/scan a barcode/i);
     await waitFor(() => expect(input).toBeEnabled());
     await waitFor(() => expect(screen.getByLabelText("Session")).toHaveValue("session-1"));
-    expect(container.querySelector(".app-shell")).toHaveClass("kiosk-app-shell");
+    expect(screen.queryByRole("banner")).toBeNull();
     expect(screen.queryByRole("navigation", { name: "Primary" })).not.toBeInTheDocument();
     expect(screen.queryByRole("heading", { name: "Dashboard" })).not.toBeInTheDocument();
 

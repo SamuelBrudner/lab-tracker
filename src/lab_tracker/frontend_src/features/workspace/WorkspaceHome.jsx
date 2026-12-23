@@ -98,6 +98,7 @@ function WorkspaceHome({
           projectActions.setProjectDescription(event.target.value)
         }
         onRestoreProjectDescription={projectActions.setProjectDescription}
+        onRestoreProjectName={projectActions.setProjectName}
         onCreateProject={projectActions.handleCreateProject}
         onOpenGraph={() => navigate("/app/graph")}
         onOpenBatches={() => navigate("/app/batches")}
@@ -190,7 +191,7 @@ function WorkspaceHome({
         onRestoreNoteText={workspaceForms.setNoteText}
         onCreateTextNote={noteActions.handleCreateTextNote}
         onUploadNote={noteActions.handleUploadNote}
-        pendingFileName={noteActions.pendingFileName}
+        pendingUploads={noteActions.pendingUploads}
         onForgetFile={noteActions.forgetFile}
         activeQuestions={workspaceData.activeQuestions}
         notes={noteData.notes}

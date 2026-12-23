@@ -22,6 +22,7 @@ import { WorkspaceHome } from "./features/workspace/WorkspaceHome.jsx";
 import { useAnalysisWorkflow } from "./hooks/useAnalysisWorkflow.js";
 import { useAuthSession } from "./hooks/useAuthSession.js";
 import { useDatasetWorkflow } from "./hooks/useDatasetWorkflow.js";
+import { DraftOwner } from "./hooks/useLocalDraft.js";
 import { useNoteActions } from "./hooks/useNoteActions.js";
 import { useProjectActions } from "./hooks/useProjectActions.js";
 import { useProjectNoteData } from "./hooks/useProjectNoteData.js";
@@ -59,19 +60,21 @@ function App({ onReloadForUpdate = null }) {
   // Sign-out and account changes discard all in-memory editors, including
   // forms on routes the new user hasn't visited. Token refresh keeps them.
   return (
-    <AccountWorkspace
-      key={auth.authEnabled && !auth.token ? "" : auth.user?.user_id || ""}
-      auth={auth}
-      busy={busy}
-      error={error}
-      message={message}
-      navigate={navigate}
-      onReloadForUpdate={onReloadForUpdate}
-      replace={replace}
-      route={route}
-      setBusy={setBusy}
-      setFlash={setFlash}
-    />
+    <DraftOwner.Provider value={auth.user?.user_id}>
+      <AccountWorkspace
+        key={auth.authEnabled && !auth.token ? "" : auth.user?.user_id || ""}
+        auth={auth}
+        busy={busy}
+        error={error}
+        message={message}
+        navigate={navigate}
+        onReloadForUpdate={onReloadForUpdate}
+        replace={replace}
+        route={route}
+        setBusy={setBusy}
+        setFlash={setFlash}
+      />
+    </DraftOwner.Provider>
   );
 }
 
@@ -326,6 +329,7 @@ function AccountWorkspace({
     onProjectDescriptionChange: (event) =>
       projectActions.setProjectDescription(event.target.value),
     onRestoreProjectDescription: projectActions.setProjectDescription,
+    onRestoreProjectName: projectActions.setProjectName,
     onCreateProject: projectActions.handleCreateProject,
     onOpenGraph: () => navigate("/app/graph"),
     onOpenBatches: () => navigate("/app/batches"),

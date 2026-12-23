@@ -24,9 +24,9 @@ from fastapi.testclient import TestClient
 import lab_tracker_client.figure as figure_module
 from lab_tracker_client import LabTracker, autotrack, capture, savefig, session_context, watch
 from lab_tracker_client.figure import _reset_figure_capture_state_for_tests, capture_figure_bytes
+from tests.capture.notebook_helpers import FakeFigure, FakeShell, plotting_cell
 from tests.support.capture import download_note, in_process_tracker
 from tests.support.multipart import multipart_fields
-from tests.support.notebook import FakeFigure, FakeShell, plotting_cell
 
 PNG = b"\x89PNG\r\n\x1a\n" + b"0" * 64
 
@@ -560,3 +560,105 @@ def test_edit_in_another_session_keeps_the_review_images_session_label(client, a
     assert download_note(client, admin_auth_headers, note) == PNG
     assert note["metadata"]["capture_session_id"] == sessions[0]
     assert sessions[0] in json.dumps(note["targets"])
+
+
+@pytest.mark.parametrize("received", [False, True], ids=["before-save", "lost-reply"])
+@pytest.mark.parametrize("stage", ["upload", "revision"])
+def test_a_dropped_connection_can_retry_the_last_inline_save(
+    client, admin_auth_headers, received, stage
+):
+    project = _project(client, admin_auth_headers, "Interrupted display")
+    if stage == "revision":
+        with in_process_tracker(client, admin_auth_headers, project) as tracker:
+            assert _display(tracker, PNG).action == "imported"
+    latest = PNG + b"revision"
+
+    def disconnect(request):
+        if (stage == "upload" and request.method == "POST") or request.method == "PATCH":
+            if received:
+                saved = client._transport.handle_request(request)
+                assert saved.status_code in (200, 201)
+            raise httpx.ReadError("truncated response", request=request)
+        return client._transport.handle_request(request)
+
+    with in_process_tracker(
+        client, admin_auth_headers, project, transport=httpx.MockTransport(disconnect)
+    ) as interrupted:
+        pending = _display(interrupted, latest)
+    assert pending.action == "queued", pending
+    outbox = Path(pending.queued_event).parent
+    with in_process_tracker(client, admin_auth_headers, project) as tracker:
+        for _ in range(2):
+            assert not watch.sync_outbox_path(tracker, outbox)["errors"]
+
+    [note] = _notes(client, admin_auth_headers, project)
+    assert download_note(client, admin_auth_headers, note) == (
+        PNG if stage == "revision" else latest
+    )
+    assert note["metadata"]["figure_content_hash_current"] == hashlib.sha256(latest).hexdigest()
+    assert (
+        str(note["metadata"]["figure_review_bytes_stale"]).lower()
+        == str(stage == "revision").lower()
+    )
+
+
+def test_a_rejected_credential_does_not_queue_private_figures_for_the_next_user(
+    client, admin_auth_headers, tmp_path, monkeypatch
+):
+    project = _project(client, admin_auth_headers, "Saved by intended user")
+    for name in ("ACCESS_TOKEN", "USERNAME", "PASSWORD", "BASE_URL"):
+        monkeypatch.delenv("LAB_TRACKER_" + name, raising=False)
+    profile = tmp_path / "config"
+    profile.mkdir(exist_ok=True)
+    (profile / "config.json").write_text(
+        json.dumps(
+            {
+                "base_url": "http://testserver",
+                "access_token": "rejected-token",
+                "default_project_id": project,
+            }
+        )
+    )
+
+    monkeypatch.setattr(
+        httpx.HTTPTransport,
+        "handle_request",
+        lambda _, request: client._transport.handle_request(request),
+    )
+    with LabTracker.from_env() as previous:
+        result = _display(previous, PNG)
+    assert result.action == "failed"
+    assert not result.queued_event
+    with in_process_tracker(client, admin_auth_headers, project) as active:
+        assert _display(active, PNG + b"new").action == "imported"
+    [note] = _notes(client, admin_auth_headers, project)
+    assert download_note(client, admin_auth_headers, note) == PNG + b"new"
+
+
+@pytest.mark.parametrize("failure", ["server-refusal", "outbox-disabled"])
+def test_an_unsaved_revision_cannot_report_success(
+    client, admin_auth_headers, monkeypatch, failure
+):
+    project = _project(client, admin_auth_headers, "Interrupted revision")
+    with in_process_tracker(client, admin_auth_headers, project) as tracker:
+        assert _display(tracker, PNG).action == "imported"
+
+    if failure == "outbox-disabled":
+        monkeypatch.setenv("LAB_TRACKER_CAPTURE_OUTBOX", "off")
+
+    def interrupt(request):
+        if request.method == "PATCH":
+            if failure == "server-refusal":
+                return httpx.Response(403, json={"error": {"message": "Editing refused"}})
+            raise httpx.ReadError("Connection dropped", request=request)
+        return client._transport.handle_request(request)
+
+    with in_process_tracker(
+        client, admin_auth_headers, project, transport=httpx.MockTransport(interrupt)
+    ) as tracker:
+        result = _display(tracker, PNG + b"edit")
+    assert result.action == "failed"
+    assert result.errors
+    assert not result.queued_event
+    [note] = _notes(client, admin_auth_headers, project)
+    assert note["metadata"]["figure_content_hash_current"] == hashlib.sha256(PNG).hexdigest()

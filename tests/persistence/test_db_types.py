@@ -14,10 +14,11 @@ from enum import Enum
 from uuid import UUID, uuid4
 
 import pytest
-from sqlalchemy import Column, MetaData, String, Table, create_engine, select
+from sqlalchemy import Column, MetaData, String, Table, select
 from sqlalchemy.exc import StatementError
 
 from lab_tracker.db_types import GUID, EnumType, UtcDateTime
+from tests.support.database import create_test_engine
 
 
 class _Color(str, Enum):
@@ -27,7 +28,7 @@ class _Color(str, Enum):
 
 @pytest.fixture()
 def engine():
-    eng = create_engine("sqlite+pysqlite:///:memory:", future=True)
+    eng = create_test_engine("sqlite+pysqlite:///:memory:", future=True)
     try:
         yield eng
     finally:

@@ -79,16 +79,18 @@ function CaptureComposer({
         onChange={onAudioFileChange}
         type="file"
       />
-      <input
-        accept="audio/*"
-        aria-label="Record voice note"
-        capture
-        className="sr-only"
-        disabled={!canWrite}
-        id="capture-audio-record-input"
-        onChange={onAudioFileChange}
-        type="file"
-      />
+      {!recordingSupported ? (
+        <input
+          accept="audio/*"
+          aria-label="Record voice note"
+          capture
+          className="sr-only"
+          disabled={!canWrite}
+          id="capture-audio-record-input"
+          onChange={onAudioFileChange}
+          type="file"
+        />
+      ) : null}
       <div className="capture-composer">
         <button
           aria-controls="capture-attachment-menu"
@@ -141,7 +143,7 @@ function CaptureComposer({
         <button
           aria-label="Save capture"
           className="capture-composer-send"
-          disabled={!canWrite || !readyToCapture || uploading}
+          disabled={!canWrite || !readyToCapture || uploading || isRecording}
           onClick={() => onUploadCapture()}
           title="Save capture"
           type="button"

@@ -1,8 +1,10 @@
-"""Read the text fields of an upload received by an HTTP test double."""
+"""Inspect uploaded form fields and file metadata."""
 
 from __future__ import annotations
 
+import hashlib
 from contextlib import ExitStack
+from datetime import datetime
 from io import BytesIO
 
 import httpx
@@ -26,3 +28,17 @@ def multipart_fields(request: httpx.Request) -> dict[str, str]:
             on_file=lambda file: files.callback(file.close),
         )
     return fields
+
+
+def assert_source_file_metadata(
+    metadata: dict[str, object],
+    *,
+    filename: str,
+    content_type: str,
+    content: bytes,
+) -> None:
+    assert metadata["source_file_name"] == filename
+    assert metadata["source_file_content_type"] == content_type
+    assert metadata["source_file_size_bytes"] == str(len(content))
+    assert metadata["source_file_checksum"] == hashlib.sha256(content).hexdigest()
+    datetime.fromisoformat(str(metadata["source_file_ingested_at"]))

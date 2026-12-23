@@ -138,8 +138,11 @@ describe("SessionDetailCard bench capture", () => {
     installFetchMock(sessionRoutes());
     renderDetail();
 
-    expect(await screen.findByRole("button", { name: "Write NFC tag" })).toBeInTheDocument();
-    expect(screen.getByText(`${CAPTURE_URL}&capture_channel=nfc`)).toBeInTheDocument();
+    const capture = within(await screen.findByRole("region", { name: "Capture into this session" }));
+    expect(capture.getByRole("heading", { name: "Capture into this session" })).toBeVisible();
+    expect(await capture.findByRole("button", { name: "Write NFC tag" })).toBeVisible();
+    expect(capture.getByText(`${CAPTURE_URL}&capture_channel=nfc`)).toBeVisible();
+    expect(capture.getByRole("button", { name: "Open bench kiosk" })).toBeVisible();
   });
 
   it("opens the bench kiosk preselected for this session", async () => {

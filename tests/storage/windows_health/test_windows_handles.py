@@ -6,7 +6,7 @@ from collections.abc import Sequence
 import pytest
 
 import lab_tracker._windows_local_store_health_helper as helper
-from tests.support.windows_health import (
+from tests.storage.windows_health.helpers import (
     _CHILD_HANDLE,
     _DIRECTORY,
     _FILE_HANDLE,

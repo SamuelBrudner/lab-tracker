@@ -86,10 +86,18 @@ try
 
     target = fullfile(outbox, [labtracker.internal.safeFilenamePart(captureId), ...
         '.staged-note.', labtracker.internal.safePathPart(eventId), '.json']);
-    if exist(target, 'file') ~= 2
-        javaObject('java.io.File', outbox).mkdirs();
-        labtracker.internal.writeJsonAtomic(target, event);
+    if exist(target, 'file') == 2
+        % A stale save was never delivered. An explicit save of the original
+        % bytes can now be queued again. Keep prior deliveries and retries.
+        previous = labtracker.internal.readJsonFile(target);
+        if isempty(previous) || ~isfield(previous, 'sync') || ...
+                ~strcmp(labtracker.internal.jsonText(previous.sync, 'status'), 'stale')
+            eventPath = target;
+            return
+        end
     end
+    javaObject('java.io.File', outbox).mkdirs();
+    labtracker.internal.writeJsonAtomic(target, event);
     eventPath = target;
 catch err
     labtracker.internal.warnOnce(['queue-failed:', err.identifier], 'labtracker:queueFailed', ...

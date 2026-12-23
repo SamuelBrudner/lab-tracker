@@ -20,6 +20,11 @@ import httpx
 import pytest
 
 import lab_tracker_client.figure as figure_module
+from lab_tracker.capture_client_release import (
+    EVIDENCE_ADAPTER_KEY,
+    CaptureEnvironment,
+    capture_environment,
+)
 from lab_tracker_client import LabTracker, hpc, pipeline_capture, repo, watch
 from lab_tracker_client import cli as lt_cli
 from lab_tracker_client.figure import capture_figure_bytes
@@ -251,8 +256,10 @@ def test_setup_docs_name_the_paths_that_record_the_release_and_those_that_do_not
     text = " ".join(_SETUP_DOC.read_text(encoding="utf-8").split())
     opening = "- A capture queued through the watch outbox"
     assert opening in text, "docs/setup.md must list the captures that record the release"
-    recorded, _, unrecorded = text.split(opening, 1)[1].split("The coverage read", 1)[0].partition(
-        "A note made by hand or import"
+    recorded, _, unrecorded = (
+        text.split(opening, 1)[1]
+        .split("The coverage read", 1)[0]
+        .partition("A note made by hand or import")
     )
 
     assert unrecorded, "docs/setup.md must say which notes carry no client release"
@@ -270,9 +277,7 @@ def test_setup_docs_name_every_lt_pipeline_subcommand() -> None:
     parser = lt_cli._build_parser()
     top = next(a for a in parser._actions if isinstance(a, argparse._SubParsersAction))
     pipeline = next(
-        a
-        for a in top.choices["pipeline"]._actions
-        if isinstance(a, argparse._SubParsersAction)
+        a for a in top.choices["pipeline"]._actions if isinstance(a, argparse._SubParsersAction)
     )
     recorded = _recorded_paragraph()
 
@@ -292,3 +297,41 @@ def test_setup_docs_do_not_say_a_hand_made_note_can_never_name_a_client() -> Non
     text = " ".join(_SETUP_DOC.read_text(encoding="utf-8").split())
     assert "can never produce" not in text
     assert "puts a `capture_install_id` in a note's metadata by hand" in text
+
+
+def test_notes_made_by_hand_or_import_carry_no_release_or_install_id(tmp_path: Path) -> None:
+    stamp_keys = ("capture_install_id", "capture_client_version", "capture_client_revision")
+    sent: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET":
+            return httpx.Response(200, json={"data": [], "meta": {"total": 0}})
+        sent.append(request.content.decode("utf-8", "replace"))
+        note = {"note_id": "n-1", "project_id": "p-1", "status": "staged", "metadata": {}}
+        return httpx.Response(201, json={"data": note})
+
+    client = LabTracker(base_url="http://127.0.0.1:9", transport=httpx.MockTransport(handler))
+    upload = tmp_path / "data.csv"
+    upload.write_text("a,b\n", encoding="utf-8")
+
+    client.upsert_note(project_id="p-1", content="typed note")
+    client.quick_capture("quick thought", project_id="p-1")
+    client.upload_note_file(project_id="p-1", file_path=upload)
+    client.import_evidence_file(project_id="p-1", file_path=upload)
+
+    assert len(sent) == 4
+    assert not [key for body in sent for key in stamp_keys if key in body]
+
+
+def test_lt_run_counts_as_the_tool_environment_although_it_writes_run_metadata() -> None:
+    # The `lt-` adapter is judged before `run_*` metadata, so a stale `lt run`
+    # capture gets the tool-install fix; only a non-`lt-` adapter with `run_*`
+    # metadata marks an analysis repo. docs/setup.md must say the same.
+    lt_run = {EVIDENCE_ADAPTER_KEY: "lt-run", "run_id": "r1", "run_git_commit": "abc1234"}
+    in_script = {EVIDENCE_ADAPTER_KEY: "lab-tracker-client-run", "run_id": "r1"}
+    assert capture_environment(lt_run) is CaptureEnvironment.TOOL
+    assert capture_environment(in_script) is CaptureEnvironment.ANALYSIS_REPO
+    setup_doc = " ".join(_SETUP_DOC.read_text(encoding="utf-8").split())
+    assert (
+        "since an `lt-` adapter such as `lt run` always counts as the tool environment" in setup_doc
+    )

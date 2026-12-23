@@ -70,6 +70,29 @@ def _analysis_and_figure(
     return analysis["analysis_id"], figure["viz_id"]
 
 
+def test_recent_figures_put_the_newest_first_before_limiting_results(
+    client: TestClient, admin_auth_headers: dict[str, str]
+) -> None:
+    project_id, question_id = _briefing_project(client, admin_auth_headers)
+    dataset = _dataset(client, admin_auth_headers, project_id, question_id, "input")
+    _, older = _analysis_and_figure(
+        client, admin_auth_headers, project_id, dataset["dataset_id"], "initial"
+    )
+    _, newer = _analysis_and_figure(
+        client, admin_auth_headers, project_id, dataset["dataset_id"], "revised"
+    )
+
+    for recent_first, expected in ((False, older), (True, newer)):
+        response = client.get(
+            "/visualizations",
+            params={"project_id": project_id, "recent_first": recent_first, "limit": 1},
+            headers=admin_auth_headers,
+        )
+        assert response.status_code == 200, response.text
+        assert response.json()["meta"]["total"] == 2
+        assert [row["viz_id"] for row in response.json()["data"]] == [expected]
+
+
 def test_visualizations_filter_by_author(
     client: TestClient, admin_auth_headers: dict[str, str]
 ) -> None:

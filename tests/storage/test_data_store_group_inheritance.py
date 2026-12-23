@@ -67,7 +67,7 @@ class _Lab:
 
 
 @pytest.fixture()
-def lab(client: TestClient, admin_auth_headers: dict[str, str]) -> _Lab:
+def lab(store_grant, client: TestClient, admin_auth_headers: dict[str, str]) -> _Lab:
     headers = admin_auth_headers
     group_id = _post(client, headers, "/groups", {"name": f"Lab {uuid4().hex[:6]}"})["group_id"]
     other_group_id = _post(

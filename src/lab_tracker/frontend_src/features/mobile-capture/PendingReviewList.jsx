@@ -42,7 +42,7 @@ function PendingReviewList({
           const transcriptReady = hasTranscript(note);
           const bundleBlocked = missingBundleTranscript(note, pendingNotes);
           return (
-            <article className="review-queue-item" key={note.note_id}>
+            <article className="review-queue-item" key={note.note_id} aria-labelledby={`pending-note-${note.note_id}`}>
               <div className="inline">
                 <span className="pill">{note.metadata?.capture_kind || "capture"}</span>
                 {audioCapture ? (
@@ -54,7 +54,7 @@ function PendingReviewList({
                   <span className="pill review-pending">voice transcript needed</span>
                 ) : null}
               </div>
-              <strong>{note.raw_asset?.filename || note.raw_content || "Captured note"}</strong>
+              <strong id={`pending-note-${note.note_id}`}>{note.raw_asset?.filename || note.raw_content || "Captured note"}</strong>
               <span className="subtle">{formatDate(note.created_at)}</span>
               {transcriptReady ? <p className="source-snippet">{note.transcribed_text}</p> : null}
               {pendingActionErrors[note.note_id] ? (

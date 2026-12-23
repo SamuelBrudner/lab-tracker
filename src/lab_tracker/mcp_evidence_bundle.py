@@ -170,6 +170,7 @@ def record_evidence_bundle(
                         "Visualization response included asset metadata without a storage_id.",
                         code="invalid_visualization_response",
                     )
+            _check_attachment_version(validated, existing, expected_current_storage_id, upload)
             uploaded = client.upload_visualization_file(
                 viz_id=visualization_id,
                 file_path=str(upload.path),
@@ -228,18 +229,23 @@ def _component_request(
             code="validation_error",
         )
     public_payload = dict(payload)
-    public_payload.pop("kind", None)
+    kind = public_payload.pop("kind", None)
     id_fields = _COMPONENT_ID_FIELDS[component]
-    explicit_id = next(
-        (
-            cleaned
-            for field in id_fields
-            if (cleaned := _clean(public_payload.get(field))) is not None
-        ),
-        None,
-    )
-    for field in id_fields:
-        public_payload.pop(field, None)
+    identifiers = {
+        str(value).strip().lower()
+        for field in id_fields
+        if (value := public_payload.pop(field, None)) is not None
+    }
+    if "" in identifiers or len(identifiers) > 1:
+        raise LabTrackerAPIValidationError(
+            f"Supply one non-blank {component} ID. Aliases must agree.", code="validation_error"
+        )
+    explicit_id = next(iter(identifiers), None)
+    if kind is not None and kind != ("existing" if explicit_id else "create"):
+        raise LabTrackerAPIValidationError(
+            f"{component} kind must be 'existing' with an ID or 'create' without one.",
+            code="validation_error",
+        )
     if component == "visualization":
         for field in ("upload_file", "upload_file_path", "content_type"):
             public_payload.pop(field, None)
@@ -266,7 +272,17 @@ def _refuse_local_file_upload(visualization: JsonObject | None) -> None:
 
 
 def _snapshot_upload(visualization: JsonObject | None) -> _VisualizationUpload | None:
-    if not isinstance(visualization, dict) or visualization.get("upload_file") is not True:
+    if not isinstance(visualization, dict):
+        return None
+    upload = visualization.get("upload_file", False)
+    if not isinstance(upload, bool) or (
+        not upload and visualization.get("upload_file_path") is not None
+    ):
+        raise LabTrackerAPIValidationError(
+            "Set upload_file to true to attach a local file, or omit upload_file_path.",
+            code="validation_error",
+        )
+    if not upload:
         return None
     file_path = _clean(visualization.get("upload_file_path")) or _clean(
         visualization.get("file_path")
@@ -440,6 +456,34 @@ def _visualization_asset(response: JsonObject) -> JsonObject | None:
     return dict(asset) if isinstance(asset, dict) else None
 
 
+def _check_attachment_version(
+    result: EvidenceBundleResultRead,
+    current: JsonObject,
+    observed_id: str,
+    upload: _VisualizationUpload,
+) -> None:
+    """Only retry a replacement against the file present when the graph was saved."""
+    step = next((step for step in result.plan if step.entity_type == "visualization"), None)
+    expected = (step.details or {}).get("expected_current_storage_id") if step else None
+    if expected is None:
+        # Older servers did not keep the original file ID. A replay may fill
+        # an empty slot or repair matching content, never replace a different file.
+        # Only an explicit replacement can start with a file already present.
+        if result.outcome == "created" and step is not None and step.action == "reuse":
+            return
+        expected = "absent"
+    if observed_id == expected:
+        return
+    try:
+        # Still let the upload endpoint verify the backing bytes and repair
+        # missing storage when the recorded metadata matches this exact file.
+        _validated_uploaded_asset(current, upload)
+    except LabTrackerAPIError as exc:
+        raise LabTrackerAPIError(
+            "The visualization file changed since this bundle was saved", status_code=409
+        ) from exc
+
+
 def _validated_uploaded_asset(
     response: JsonObject,
     upload: _VisualizationUpload,
@@ -526,17 +570,22 @@ def _raise_attachment_failure(
     detail: str,
     cause: Exception | None = None,
 ) -> None:
-    retry = (
-        f" Retry with the same idempotency_key ({idempotency_key!r}); the bundle "
-        "endpoint will reuse the committed graph records."
-        if idempotency_key
-        else " The graph records were not rolled back; inspect them before retrying the upload."
-    )
+    status = cause.status_code if isinstance(cause, LabTrackerAPIError) else None
+    if status == 409:
+        retry = " Inspect the current figure before requesting a separate replacement."
+    elif idempotency_key:
+        retry = (
+            f" Retry with the same idempotency_key ({idempotency_key!r}). "
+            "The bundle endpoint will reuse the committed graph records."
+        )
+    else:
+        retry = " Inspect the records before retrying the upload."
     error = LabTrackerAPIError(
         "Evidence bundle was "
         f"{outcome}, but its visualization attachment failed: {detail}. Server graph "
         f"records are already committed and were not rolled back.{retry}",
         code="evidence_bundle_attachment_failed",
+        status_code=status,
     )
     if cause is None:
         raise error

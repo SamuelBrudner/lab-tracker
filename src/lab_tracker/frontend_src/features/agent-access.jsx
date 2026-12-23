@@ -1,6 +1,7 @@
 import * as React from "react";
 
 import { auth as authGateway, projects as projectsGateway } from "../shared/gateways/index.js";
+import { CommandSnippet } from "../shared/ui.jsx";
 import { formatDate } from "../shared/formatters.js";
 import { matchingClientSetup } from "./client-setup.js";
 
@@ -154,22 +155,6 @@ function repoCommands(project, canStageEvidence) {
     title: `${commands.length + 1}. Verify repository setup`,
   });
   return commands;
-}
-
-function CommandSnippet({ title, command, onCopy }) {
-  return (
-    <div className="command-snippet">
-      <div className="row-between">
-        <strong>{title}</strong>
-        <button type="button" className="btn-secondary" onClick={onCopy}>
-          Copy
-        </button>
-      </div>
-      <pre className="command-block">
-        <code>{command}</code>
-      </pre>
-    </div>
-  );
 }
 
 function ClientMcpGuide({ clientSetup, copyText }) {

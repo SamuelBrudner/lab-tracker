@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 from collections import defaultdict
+from datetime import datetime
 from uuid import UUID
 
-from sqlalchemy import or_, select
+from sqlalchemy import or_, select, text, update
 from sqlalchemy.orm import Session as OrmSession
 
 from lab_tracker.db_models import (
@@ -54,6 +55,7 @@ from .common import (
     SQLAlchemyModelRepository,
     apply_pagination,
     count_from_statement,
+    matches_pattern,
     replace_child_rows,
     substring_pattern,
     uuid_values,
@@ -71,6 +73,23 @@ class SQLAlchemyProjectRepository(SQLAlchemyModelRepository[Project, ProjectMode
             from_model=project_from_model,
             apply_to_model=apply_project_to_model,
         )
+
+    def update_if_current(self, entity: Project, *, expected_updated_at: datetime) -> bool:
+        result = self._session.execute(
+            update(ProjectModel)
+            .where(
+                ProjectModel.project_id == entity.project_id,
+                ProjectModel.updated_at == expected_updated_at,
+            )
+            .values(
+                name=entity.name,
+                description=entity.description,
+                group_id=entity.group_id,
+                status=entity.status,
+                updated_at=entity.updated_at,
+            )
+        )
+        return result.rowcount == 1
 
     def query(
         self,
@@ -123,6 +142,23 @@ class SQLAlchemyProjectGroupRepository(
             from_model=project_group_from_model,
             apply_to_model=apply_project_group_to_model,
         )
+
+    def update_if_current(self, entity: ProjectGroup, *, expected_updated_at: datetime) -> bool:
+        result = self._session.execute(
+            update(ProjectGroupModel)
+            .where(
+                ProjectGroupModel.group_id == entity.group_id,
+                ProjectGroupModel.updated_at == expected_updated_at,
+            )
+            .values(
+                name=entity.name,
+                description=entity.description,
+                kind=entity.kind,
+                group_read_all=entity.group_read_all,
+                updated_at=entity.updated_at,
+            )
+        )
+        return result.rowcount == 1
 
     def query(
         self,
@@ -252,6 +288,20 @@ class SQLAlchemyProjectMembershipRepository(EntityRepository[ProjectMembership])
 
     def lock_project_owners(self, project_id: UUID) -> None:
         self._session.flush()
+        # Reserve the parent even when the first membership has yet to be
+        # created. SQLite needs a write to serialize competing requests.
+        if self._session.get_bind().dialect.name == "sqlite":
+            self._session.execute(
+                text("UPDATE projects SET project_id = project_id WHERE project_id = :id"),
+                {"id": str(project_id)},
+            )
+        else:
+            self._session.execute(
+                select(ProjectModel.project_id)
+                .where(ProjectModel.project_id == project_id)
+                .with_for_update()
+            )
+        self._session.expire_all()
         self._session.execute(
             select(ProjectMembershipModel.membership_id)
             .where(
@@ -401,6 +451,20 @@ class SQLAlchemyGroupMembershipRepository(EntityRepository[GroupMembership]):
 
     def lock_group_owners(self, group_id: UUID) -> None:
         self._session.flush()
+        # Reserve the parent even when the first membership has yet to be
+        # created. SQLite needs a write to serialize competing requests.
+        if self._session.get_bind().dialect.name == "sqlite":
+            self._session.execute(
+                text("UPDATE project_groups SET group_id = group_id WHERE group_id = :id"),
+                {"id": str(group_id)},
+            )
+        else:
+            self._session.execute(
+                select(ProjectGroupModel.group_id)
+                .where(ProjectGroupModel.group_id == group_id)
+                .with_for_update()
+            )
+        self._session.expire_all()
         self._session.execute(
             select(GroupMembershipModel.membership_id)
             .where(
@@ -519,8 +583,8 @@ class SQLAlchemyQuestionRepository(EntityRepository[Question]):
         pattern = substring_pattern(search)
         if pattern is not None:
             search_clause = or_(
-                QuestionModel.text.ilike(pattern, escape="\\"),
-                QuestionModel.hypothesis.ilike(pattern, escape="\\"),
+                matches_pattern(QuestionModel.text, pattern),
+                matches_pattern(QuestionModel.hypothesis, pattern),
             )
             stmt = stmt.where(search_clause)
             count_stmt = count_stmt.where(search_clause)

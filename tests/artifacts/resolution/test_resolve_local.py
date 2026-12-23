@@ -17,11 +17,7 @@ from lab_tracker.artifact_resolution_limits import (
     MAX_INLINE_ARTIFACT_BYTES,
     ArtifactContentBoundsError,
 )
-from lab_tracker.local_filesystem_operations import (
-    BoundedLocalFilesystemOperations,
-)
 from lab_tracker.local_filesystem_ports import (
-    DirectLocalRecoveryScope,
     DirectLocalRegularFileTarget,
     LocalRegularFileReadOutcome,
     LocalRegularFileReadResult,
@@ -32,7 +28,7 @@ from lab_tracker.local_resolution_budget import (
     LocalResolutionLimits,
 )
 from lab_tracker.models import ExternalArtifactReference, StoreKind
-from tests.support.artifact_resolution import (
+from tests.artifacts.resolution.helpers import (
     _CallbackLocalFileReader,
     _clean_local_read,
     _complete_local_read,
@@ -143,26 +139,31 @@ def test_local_resolver_allows_paths_within_roots(tmp_path):
     assert result.status is ResolutionStatus.VERIFIED
 
 
-def test_local_resolver_uses_falsey_policy_roots_without_retaining_path_authority(
-    tmp_path,
-):
+def test_local_resolver_reads_and_recovers_only_within_falsey_policy_roots(tmp_path):
+    root = tmp_path / "selected"
+    root.mkdir()
     data = b"explicit local authority"
-    inside = _write(tmp_path, "authorized.txt", data)
-    policy = _FalseyLocalPathPolicy([tmp_path])
-
+    inside = _write(root, "authorized.txt", data)
+    outside = _write(tmp_path, "outside.txt", b"outside")
     resolver = LocalFilesystemResolver(
-        allowed_roots=[],
-        path_policy=policy,
+        allowed_roots=[tmp_path],
+        path_policy=_FalseyLocalPathPolicy([root]),
+        recovery=RecoveryPolicy(enabled=True),
     )
-    result = resolver.resolve(_local_ref(inside, _sha256(data)))
-
-    assert not policy
-    assert isinstance(resolver._file_reader, BoundedLocalFilesystemOperations)
-    assert resolver._recovery_enumerator is resolver._file_reader
-    assert resolver._file_reader.authority.legacy_roots == (str(tmp_path),)
-    assert type(resolver._recovery_scope) is DirectLocalRecoveryScope
-    assert not hasattr(resolver, "_operator_policy")
+    ref = _local_ref(inside, _sha256(data))
+    result = resolver.resolve(ref)
     assert result.status is ResolutionStatus.VERIFIED
+    assert result.content == data
+    denied = resolver.resolve(_local_ref(outside, _sha256(b"outside")))
+    assert denied.status is ResolutionStatus.UNRESOLVED
+    assert denied.content is None
+    inside.rename(root / "moved.txt")
+    recovered = resolver.resolve(ref)
+    assert recovered.status is ResolutionStatus.VERIFIED
+    assert recovered.content == data
+    missing = resolver.resolve(_local_ref(inside, _sha256(b"outside")))
+    assert missing.status is ResolutionStatus.UNRESOLVED
+    assert missing.content is None
 
 
 def test_local_resolver_hashes_opened_stream_without_reopening_path(tmp_path):

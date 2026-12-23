@@ -120,7 +120,7 @@ function KioskCaptureCard({
   );
   const launchSessionId = readCaptureLaunchContext().sessionId;
   const { sessionId, setSessionId, needsSession } =
-    useCaptureSession(selectedProjectId, sessions, launchSessionId);
+    useCaptureSession(selectedProjectId, sessions, launchSessionId, ownerId);
   const [scanValue, setScanValue] = useState("");
   const [scans, setScans] = useState([]);
   const [online, setOnline] = useState(onlineNow);
@@ -326,8 +326,8 @@ function KioskCaptureCard({
   function handleSessionChange(nextSessionId) {
     setSessionId(nextSessionId);
     if (selectedProjectId) {
-      const remembered = readRememberedCaptureContext(selectedProjectId);
-      writeRememberedCaptureContext(selectedProjectId, {
+      const remembered = readRememberedCaptureContext(selectedProjectId, ownerId);
+      writeRememberedCaptureContext(selectedProjectId, ownerId, {
         questionId: remembered.questionId,
         sessionId: nextSessionId,
       });

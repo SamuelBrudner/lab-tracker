@@ -43,7 +43,7 @@ from lab_tracker.services.graph_draft_revision_hints import (
     compose_revise_hint,
     prior_rejection_summary,
 )
-from tests.support.drafts_records import make_change_set, stub_builder
+from tests.graph_drafts.record_helpers import make_change_set, stub_builder
 
 
 def _review_change_set(

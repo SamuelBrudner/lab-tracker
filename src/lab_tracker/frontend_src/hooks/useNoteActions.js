@@ -14,9 +14,17 @@ async function sameFile(previous, next) {
   }
   const block = 1024 * 1024;
   for (let offset = 0; offset < next.size; offset += block) {
-    const [left, right] = await Promise.all(
-      [previous, next].map((file) => file.slice(offset, offset + block).arrayBuffer())
-    );
+    // Editing a file on disk can invalidate the old browser handle. Only
+    // treat a stale *previous* selection as different. Errors reading the
+    // current selection must still reach the person uploading it.
+    let left;
+    try {
+      left = await previous.slice(offset, offset + block).arrayBuffer();
+    } catch (error) {
+      if (error.name === "NotReadableError" || error.name === "NotFoundError") return false;
+      throw error;
+    }
+    const right = await next.slice(offset, offset + block).arrayBuffer();
     const bytes = new Uint8Array(right);
     if (!new Uint8Array(left).every((byte, index) => byte === bytes[index])) return false;
   }
@@ -37,24 +45,26 @@ function useNoteActions({
   const textAttempts = useRef(new Map());
   // Unconfirmed selections stay in this signed-in workspace only. Browser
   // storage never gets a copy of the file or its transcript.
-  const [pendingFiles, setPendingFiles] = useState({});
-  function forgetFile() {
-    setPendingFiles(current => {
-      const next = { ...current };
-      delete next[selectedProjectId];
-      return next;
-    });
+  const [pendingFiles, setPendingFiles] = useState([]);
+  const projectFiles = pendingFiles.filter(item => item.projectId === selectedProjectId);
+  function forgetFile(id) {
+    setPendingFiles(current => current.filter(item => item.id !== id));
   }
 
-  async function submit(form, fields, { file, draftId } = {}) {
+  async function previousUpload(content, file) {
+    for (const item of projectFiles) {
+      if (item.content === content && await sameFile(item.file, file)) return item;
+    }
+  }
+
+  async function submit(form, fields, { file, draftId, question } = {}) {
     const key = fields.project_id;
     const content = JSON.stringify(fields);
-    const previous = file ? pendingFiles[key] : textAttempts.current.get(key);
     setBusy(true);
     setFlash("", "");
     try {
-      const retry = previous?.content === content && (!file || await sameFile(previous.file, file));
-      const id = draftId || (retry ? previous.id : newCaptureId());
+      const previous = file ? await previousUpload(content, file) : textAttempts.current.get(key);
+      const id = draftId || (previous?.content === content ? previous.id : newCaptureId());
       const body = { ...fields, client_capture_id: id };
       if (file) {
         const payload = new FormData();
@@ -65,10 +75,14 @@ function useNoteActions({
         try {
           await saveNote(UPLOAD_FILE_PATH, payload, { token });
         } catch (error) {
-          setPendingFiles(current => ({ ...current, [key]: { content, file, id } }));
+          if (!previous) {
+            setPendingFiles(current => [...current, {
+              projectId: key, content, file, id, question, transcript: fields.transcribed_text,
+            }]);
+          }
           throw error;
         }
-        forgetFile();
+        if (previous) forgetFile(id);
         form.reset();
       } else {
         textAttempts.current.set(key, { content, id });
@@ -128,12 +142,17 @@ function useNoteActions({
     if (questionId) {
       fields.targets = JSON.stringify([{ entity_id: questionId, entity_type: "question" }]);
     }
-    return submit(form, fields, { file });
+    return submit(form, fields, {
+      file,
+      question: questionId && form.elements.question.selectedOptions[0].text,
+    });
   }
 
   return {
     handleCreateTextNote, handleUploadNote, forgetFile,
-    pendingFileName: pendingFiles[selectedProjectId]?.file.name,
+    pendingUploads: projectFiles.map(({ id, file, question, transcript }) => ({
+      id, name: file.name, question, transcript,
+    })),
   };
 }
 

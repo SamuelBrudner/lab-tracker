@@ -13,10 +13,11 @@ caller-supplied ``data_root``.
 
 from __future__ import annotations
 
-import json
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
+
+from lab_tracker_client.outbox import write_json_atomic
 
 if TYPE_CHECKING:
     from lab_tracker_client.client import LabTracker, LTRecord
@@ -72,7 +73,8 @@ def _is_root_question(question: LTRecord) -> bool:
 
 
 def _write_jsonld(path: Path, document: Any) -> None:
-    path.write_text(json.dumps(document, indent=2, sort_keys=True), encoding="utf-8")
+    # Replace the sidecar itself. A symlink or hard link may name raw data.
+    write_json_atomic(path, document)
 
 
 def _identifier_root(document: Any, route: str, entity_id: str) -> str | None:
@@ -125,6 +127,7 @@ def export_project_provenance(
     result = ExportResult(out_dir=str(out))
 
     root = Path(data_root).expanduser() if data_root else None
+    resolved_root = root.resolve() if root is not None else None
     for kind, route, status in _EXPORTED_KINDS:
         params: dict[str, Any] = {"project_id": project_id, "status": status}
         if kind == "analysis":
@@ -139,12 +142,16 @@ def export_project_provenance(
             _write_jsonld(sidecar, document)
             result.files.append(str(sidecar))
             result.counts[kind] += 1
-            if kind == "dataset" and root is not None:
+            if kind == "dataset" and root is not None and resolved_root is not None:
                 written = {sidecar.resolve()}
                 for logical_path in _dataset_file_paths(record):
                     data_file = root / logical_path
                     co_located = data_file.parent / _sidecar_name(kind, entity_id)
-                    destination = co_located.resolve()
+                    # The atomic rename lands in the parent directory. Following
+                    # an existing sidecar could hide a parent outside this root.
+                    destination = co_located.parent.resolve() / co_located.name
+                    if not destination.is_relative_to(resolved_root):
+                        continue
                     if destination not in written and data_file.parent.is_dir():
                         _write_jsonld(co_located, document)
                         result.files.append(str(co_located))

@@ -6,7 +6,9 @@ import mimetypes
 import os
 import re
 import sys
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -836,7 +838,7 @@ class LabTrackerAPIClient:
             lookup_project_id: str | None,
             status: str,
         ) -> list[JsonObject]:
-            rows, total = _collect_list_pages(
+            rows, total, changed = _collect_list_pages(
                 lambda page_limit, offset: list_fn(
                     project_id=lookup_project_id,
                     status=status,
@@ -845,7 +847,7 @@ class LabTrackerAPIClient:
                 ),
                 label=label,
             )
-            if len(rows) < total:
+            if changed or len(rows) < total:
                 truncated_inputs.append(
                     {
                         "list": label,
@@ -853,11 +855,10 @@ class LabTrackerAPIClient:
                         "status": status,
                         "fetched": len(rows),
                         "total": total,
-                        # Either the per-list row cap stopped paging, or rows
-                        # disappeared between pages (an empty page came early).
+                        # Report shifting pages even if they reached the row cap.
                         "reason": (
                             "row_cap"
-                            if len(rows) >= NEXT_QUESTIONS_MAX_ROWS_PER_LIST
+                            if not changed and len(rows) >= NEXT_QUESTIONS_MAX_ROWS_PER_LIST
                             else "list_changed_while_paging"
                         ),
                     }
@@ -1426,8 +1427,6 @@ class LabTrackerAPIClient:
         resolved_content_type = (
             content_type or mimetypes.guess_type(path.name)[0] or "application/octet-stream"
         )
-        # Stream the file handle instead of reading it all into memory; open_file
-        # re-opens per attempt so a 401 retry replays cleanly.
         response = self._transport.upload(
             "POST",
             upload_path,
@@ -1773,8 +1772,15 @@ def lab_tracker_api_error(operation: str, exc: LabTrackerAPIError) -> JsonObject
         error["status_code"] = exc.status_code
     if exc.issues:
         error["issues"] = _redact_error_issues(exc.issues)
-    if isinstance(exc, LabTrackerAPIPermissionError) and exc.code in _CREDENTIAL_CAPABILITY_CODES:
+    if exc.code == "connection_changed":
         next_action: JsonObject = {
+            "action": "restart_mcp_server",
+            "tool": None,
+            "arguments": {},
+            "reason": error["message"],
+        }
+    elif isinstance(exc, LabTrackerAPIPermissionError) and exc.code in _CREDENTIAL_CAPABILITY_CODES:
+        next_action = {
             "action": "use_capable_credential",
             "tool": None,
             "arguments": {},
@@ -1851,15 +1857,13 @@ def _collect_list_pages(
     fetch: Callable[[int, int], JsonObject],
     *,
     label: str,
-) -> tuple[list[JsonObject], int]:
-    """Page a list endpoint via ``fetch(limit, offset)``.
-
-    Returns the rows read (at most ``NEXT_QUESTIONS_MAX_ROWS_PER_LIST``) and the
-    server-reported total, so callers can detect and report truncation.
-    """
-
+) -> tuple[list[JsonObject], int, bool]:
+    """Keep the first total and flag overlapping or shifting pages."""
     max_rows = NEXT_QUESTIONS_MAX_ROWS_PER_LIST
     rows: list[JsonObject] = []
+    seen: set[str] = set()
+    key = {"goals": "goal_id", "claims": "claim_id", "questions": "question_id"}[label]
+    initial_total = None
     while True:
         page_limit = min(LIST_PAGE_SIZE, max_rows - len(rows))
         payload = fetch(page_limit, len(rows))
@@ -1870,9 +1874,19 @@ def _collect_list_pages(
             raise LabTrackerAPIError(
                 f"Lab Tracker API {label} response did not include an integer meta.total."
             )
-        rows.extend(page)
-        if not page or len(rows) >= total or len(rows) >= max_rows:
-            return rows, total
+        if initial_total is None:
+            initial_total = total
+        changed = total != initial_total
+        for item in page:
+            identity = item.get(key)
+            if isinstance(identity, str):
+                if identity in seen:
+                    changed = True
+                    continue
+                seen.add(identity)
+            rows.append(item)
+        if changed or not page or len(rows) >= total or len(rows) >= max_rows:
+            return rows, initial_total, changed
 
 
 def _response_json(response: httpx.Response) -> JsonObject:
@@ -1987,5 +2001,32 @@ def _append_issue_text(message: str, issues: list[JsonObject] | None) -> str:
     return f"{message} Issues: {issue_text}."
 
 
+_startup_connection: ContextVar[MCPSettings | None] = ContextVar(
+    "mcp_startup_connection", default=None
+)
+
+
+@contextmanager
+def checked_connection(settings: MCPSettings) -> Iterator[None]:
+    """Keep every tool in this server run on the connection checked at startup."""
+    token = _startup_connection.set(settings)
+    try:
+        yield
+    finally:
+        _startup_connection.reset(token)
+
+
+def tool_settings() -> MCPSettings:
+    current = MCPSettings.from_env()
+    startup = _startup_connection.get()
+    if startup is not None and current != startup:
+        raise LabTrackerAPIError(
+            "The Lab Tracker connection changed. Restart the MCP server and confirm "
+            "the active account and project before retrying.",
+            code="connection_changed",
+        )
+    return current
+
+
 def client_from_env() -> LabTrackerAPIClient:
-    return LabTrackerAPIClient(MCPSettings.from_env())
+    return LabTrackerAPIClient(tool_settings())

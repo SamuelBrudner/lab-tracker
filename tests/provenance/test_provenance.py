@@ -65,7 +65,7 @@ from lab_tracker.provenance_ingestion import (
     encode_external_artifacts,
     external_artifacts_from_metadata,
 )
-from tests.support.provenance import node_by_id
+from tests.provenance.helpers import node_by_id
 
 
 def _node_type_includes(node: dict[str, object], node_type: str) -> bool:

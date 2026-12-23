@@ -315,9 +315,10 @@ class EvidenceNoteIndex(Protocol):
 
 
 class _ProjectEvidenceIndex(dict[EvidenceNoteKey, LTRecord]):
-    def __init__(self, project_id: str) -> None:
+    def __init__(self, project_id: str, client_scope: object) -> None:
         super().__init__()
         self.project_id = project_id
+        self.client_scope = client_scope
 
 
 # Sentinel distinguishing "caller did not supply this field" from an explicit
@@ -464,6 +465,9 @@ class LabTracker:
         self.default_project_id = default_project_id
         self._access_token = access_token
         self._supplied_access_token = bool(access_token)
+        # Never share full evidence records across connections, even when
+        # two users point at the same project. Keep credentials out of indexes.
+        self._evidence_scope = object()
         # Set by ``from_env`` when the token came from the saved connection
         # profile, so a rejection points at the file that holds it.
         self._access_token_profile_path: Path | None = None
@@ -489,6 +493,8 @@ class LabTracker:
         return self._bearer_token(required=False)
 
     def refresh_bearer(self, response: httpx.Response) -> str:
+        # A rejected token can trigger a login under a different account.
+        self._evidence_scope = object()
         supplied_token_used = bool(self._access_token and self._supplied_access_token)
         if supplied_token_used and not self._has_login_credentials():
             if self._access_token_profile_path is not None:
@@ -1339,7 +1345,7 @@ class LabTracker:
             from lab_tracker_client.evidence_index import CachedEvidenceNoteIndex
 
             return CachedEvidenceNoteIndex.load(self, project_id=project_id, cache_dir=cache_dir)
-        index = _ProjectEvidenceIndex(str(project_id))
+        index = _ProjectEvidenceIndex(str(project_id), self._evidence_scope)
         for note in self._iter_all("/notes", params={"project_id": str(project_id)}):
             key = _evidence_note_key(note)
             if key is not None:
@@ -1512,8 +1518,6 @@ class LabTracker:
             data["metadata"] = json.dumps(resolved_metadata, sort_keys=True)
         if transcribed_text:
             data["transcribed_text"] = transcribed_text
-        # Stream the file handle so a large upload never materializes in memory;
-        # open_file re-opens per attempt so a 401 retry replays cleanly.
         response = self._transport.upload(
             "POST",
             "/notes/upload-file",
@@ -1723,9 +1727,13 @@ class LabTracker:
             str(evidence_metadata["evidence_source_external_id"]),
             str(evidence_metadata["evidence_content_hash"]),
         )
-        # An index only covers the project that supplied it. On a mismatch
-        # neither trust a hit nor add the new project's note to the old index.
-        if getattr(evidence_note_index, "project_id", str(project_id)) != str(project_id):
+        # A previous client's index can contain notes the current caller
+        # cannot read. Never look up or append records outside its scope.
+        if (
+            getattr(evidence_note_index, "project_id", str(project_id)) != str(project_id)
+            or getattr(evidence_note_index, "client_scope", self._evidence_scope)
+            is not self._evidence_scope
+        ):
             evidence_note_index = None
         existing = (
             evidence_note_index.get(evidence_key) if evidence_note_index is not None else None

@@ -1,5 +1,6 @@
 import { fireEvent, screen, within } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
+import guidePaths from "../../test/capture-guide-paths.json";
 import { draftFixture, installSpeechSynthesis, openDraft } from "../../test/draft-review.jsx";
 
 describe("GraphDraftDetailCard capture-setup tips", () => {
@@ -74,6 +75,18 @@ describe("GraphDraftDetailCard capture-setup tips", () => {
       },
     ],
   };
+
+  // Python checks this list against every destination in the public guide catalog.
+  it.each(guidePaths)("opens the recorded guide destination %s", async (template) => {
+    const path = template.replace("{session_id}", sessionId);
+    const tip = recordedTips.recommendations[0];
+    const navigate = vi.fn();
+    await openDraft(tipsDraft({
+      recommendations: [{ ...tip, guide: { ...tip.guide, app_path: path } }],
+    }), { navigate });
+    fireEvent.click(within(tipsRegion()).getByRole("button", { name: /^Open / }));
+    expect(navigate).toHaveBeenCalledWith(path);
+  });
 
   function tipsRegion() {
     return screen.getByRole("region", { name: "Help future captures" });

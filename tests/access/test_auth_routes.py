@@ -12,7 +12,6 @@ from urllib.parse import parse_qs, urlparse
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
-from sqlalchemy import create_engine
 from sqlalchemy.exc import OperationalError
 from starlette.requests import Request
 
@@ -27,6 +26,7 @@ from lab_tracker.logging import JsonFormatter
 from lab_tracker.rate_limit import InMemoryRateLimiter
 from lab_tracker.routes.auth import _bootstrap_token_for_status
 from tests.support.api import stamp_schema_at_head
+from tests.support.database import create_test_engine
 
 
 def _bootstrap_database(monkeypatch, tmp_path) -> None:
@@ -41,7 +41,7 @@ def _bootstrap_database(monkeypatch, tmp_path) -> None:
     monkeypatch.setenv("LAB_TRACKER_PUBLIC_BASE_URL", "")
     monkeypatch.setenv("LAB_TRACKER_CANONICAL_BASE_URL", "")
 
-    engine = create_engine(
+    engine = create_test_engine(
         database_url,
         future=True,
         connect_args={"check_same_thread": False},

@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pytest
 from alembic import command
-from sqlalchemy import create_engine, text
+from sqlalchemy import text
 
 from lab_tracker import deployment_probe
 from lab_tracker.config import Settings
@@ -14,7 +14,7 @@ from lab_tracker.deployment_probe import (
     _provider_readiness,
     probe_deployment,
 )
-from tests.support.database import alembic_config
+from tests.support.database import alembic_config, create_test_engine
 from tests.support.paths import REPO_ROOT
 
 SOURCE_REVISION = "0123456789abcdef0123456789abcdef01234567"
@@ -31,7 +31,7 @@ def _ready_settings(
 ) -> Settings:
     database_url = f"sqlite+pysqlite:///{tmp_path / 'probe.db'}"
     _upgrade(database_url, revision)
-    engine = create_engine(database_url, future=True)
+    engine = create_test_engine(database_url, future=True)
     with engine.begin() as connection:
         if with_user:
             connection.execute(
@@ -161,7 +161,7 @@ def test_expected_heads_do_not_depend_on_installed_package_location(
 
 def test_deployment_probe_rejects_database_without_admin(tmp_path: Path) -> None:
     settings = _ready_settings(tmp_path)
-    engine = create_engine(settings.database_url, future=True)
+    engine = create_test_engine(settings.database_url, future=True)
     with engine.begin() as connection:
         connection.execute(text("UPDATE users SET role = 'editor'"))
     engine.dispose()

@@ -35,11 +35,9 @@ def server(tmp_path, monkeypatch, client, admin_auth_headers):
     monkeypatch.delenv("CLAUDE_PROJECT_DIR", raising=False)
     for key in list(os.environ):
         if key.startswith(
-            ("SLURM_", "LAB_TRACKER_HPC_", "LAB_TRACKER_WATCH_", "LAB_TRACKER_REPO_", "GIT_")
+            ("SLURM_", "LAB_TRACKER_HPC_", "LAB_TRACKER_WATCH_", "LAB_TRACKER_REPO_")
         ):
             monkeypatch.delenv(key)
-    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(tmp_path / "gitconfig"))
-    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
     for name in ("PROJECT_ID", "SESSION_ID", "SESSION_CONTEXT", "AGENT_HOOKS", "PIPELINE_CAPTURE"):
         monkeypatch.delenv("LAB_TRACKER_" + name, raising=False)
 
@@ -175,7 +173,9 @@ def test_manifest_cannot_request_a_draft_but_the_user_can(
         assert drafts == [f"/notes/{note.id}/analysis-graph-drafts"]
 
 
-@pytest.mark.parametrize("route", ["scheduler", "hpc-manifest", "watch-manifest"])
+@pytest.mark.parametrize(
+    "route", [pytest.param("scheduler", id="hpc-scheduler"), "hpc-manifest", "watch-manifest"]
+)
 def test_queued_and_delivered_logs_omit_authorization_values(server, tmp_path, route):
     lt, project, download = server
     log = "Authorization: Bearer fake-example-value\njob complete"
@@ -271,6 +271,27 @@ def test_hpc_manifests_in_different_folders_arrive_once_each(server, tmp_path, o
         assert sum(label in report for report in reports) == 1
 
 
+def test_hpc_scan_leaves_linked_manifests_out_of_the_project(server, tmp_path):
+    lt, project, download = server
+    config = hpc.init_config(project_id=project, cluster="example")
+    runs = tmp_path / "runs"
+    runs.mkdir()
+    name = "lab-tracker-hpc-run.json"
+    (runs / name).write_text('{"summary": "Included result"}')
+    archive = tmp_path / "archive.json"
+    archive.write_text('{"summary": "Another project"}')
+    (runs / "older").mkdir()
+    try:
+        (runs / "older" / name).symlink_to(archive)
+    except OSError as exc:
+        pytest.skip(f"File links unavailable: {exc}")
+
+    assert hpc.watch_manifests(config, root=runs)["errors"] == []
+    _sync(lt, config)
+    [note] = lt.list_notes(project_id=project)
+    assert b"Included result" in download(note)
+
+
 def test_touch_then_rescan_honors_exclusions_and_refreshes_the_modification_time(server, tmp_path):
     lt, project, download = server
     folder = tmp_path / "out"
@@ -317,14 +338,17 @@ def test_manifest_keeps_the_configured_session_and_its_actual_status(
     assert not watch.scan_configured(config)["errors"]
     _sync(lt, config)
     [note] = lt.list_notes(project_id=project)
-    assert session in json.dumps(note["targets"])
+    assert note["targets"] == [{"entity_type": "session", "entity_id": session}]
     fields = note["metadata"]
+    assert fields["declared_target_source"] == "explicit"
     assert fields["watch_project_id"] == project
     assert fields["watch_manifest_status"] == "failed"
     assert fields["sample"] == "trial"
 
 
-@pytest.mark.parametrize("route", ["scheduler", "hpc-manifest", "watch-manifest"])
+@pytest.mark.parametrize(
+    "route", [pytest.param("scheduler", id="hpc-scheduler"), "hpc-manifest", "watch-manifest"]
+)
 def test_secrets_stay_out_of_saved_commands_and_artifact_links(server, tmp_path, route):
     lt, project, download = server
     script = tmp_path / "submit.py"
@@ -370,7 +394,9 @@ def test_secrets_stay_out_of_saved_commands_and_artifact_links(server, tmp_path,
 
 
 @pytest.mark.parametrize("manual", [False, True])
-def test_finish_survives_scheduler_banner_and_config_change(server, tmp_path, monkeypatch, manual):
+def test_hpc_finish_survives_scheduler_banner_and_config_change(
+    server, tmp_path, monkeypatch, manual
+):
     lt, project, download = server
     other = lt.get_or_create_project(name="Other").id
     default = lt.get_or_create_question(project_id=project, text="Default?").id
@@ -406,7 +432,9 @@ def test_finish_survives_scheduler_banner_and_config_change(server, tmp_path, mo
         if fields["hpc_event_type"] == "finish":
             assert int(fields["hpc_exit_code"]) == 0
             assert b"Exit code: 0" in download(note)
-        assert (chosen if manual else default) in json.dumps(note["targets"])
+        assert note["targets"] == [
+            {"entity_type": "question", "entity_id": chosen if manual else default}
+        ]
         assert fields["declared_target_source"] == ("explicit" if manual else "config_default")
     monkeypatch.delenv("SLURM_JOB_ID")
     hpc.begin_event(config)
@@ -415,17 +443,113 @@ def test_finish_survives_scheduler_banner_and_config_change(server, tmp_path, mo
     assert later["metadata"]["hpc_cluster"] == "other-site"
 
 
-def test_failed_exit_code_in_a_manifest_marks_the_job_failed(server, tmp_path):
+def test_hpc_tasks_sharing_a_manifest_keep_separate_results(server, tmp_path, monkeypatch):
     lt, project, download = server
     config = hpc.init_config(project_id=project, cluster="example")
     path = tmp_path / "result.json"
-    path.write_text(json.dumps({"scheduler": {"exit_code": 12}}))
-    hpc.finish_event(config, manifest=path)
+    path.write_text(json.dumps({"summary": "Batch results"}))
+    monkeypatch.setenv("SLURM_ARRAY_JOB_ID", "12345")
+    expected = {"3": (0, "completed"), "4": (12, "failed")}
+    for task in ("3", "4", "3"):
+        monkeypatch.setenv("SLURM_ARRAY_TASK_ID", task)
+        monkeypatch.setenv("SLURM_JOB_ID", f"1235{task}")
+        hpc.finish_event(config, run_id="trial", manifest=path, exit_code=expected[task][0])
+    _sync(lt, config)
+    notes = lt.list_notes(project_id=project)
+    assert sorted(note["metadata"]["hpc_array_task_id"] for note in notes) == sorted(expected)
+    for note in notes:
+        task = note["metadata"]["hpc_array_task_id"]
+        code, state = expected[task]
+        report = download(note).decode()
+        assert f"Array task ID: {task}" in report
+        assert f"Exit code: {code}" in report
+        assert f"State: {state}" in report
+
+
+@pytest.mark.parametrize("other_scope", ["cluster", "project", "array_task"])
+def test_hpc_epilog_ignores_a_different_jobs_finish_in_the_same_queue(
+    server, tmp_path, monkeypatch, other_scope
+):
+    lt, project, download = server
+    config = hpc.init_config(project_id=project, cluster="default")
+    submit = hpc.run_submit_command(config, [sys.executable, "-c", "print('12345;west')"])
+    other_project = (
+        lt.get_or_create_project(name="Other").id if other_scope == "project" else project
+    )
+    scheduler = {"cluster": "east" if other_scope == "cluster" else "west", "exit_code": 9}
+    if other_scope == "array_task":
+        scheduler["array_task_id"] = "1"
+    (tmp_path / "lab-tracker-hpc-run.json").write_text(
+        json.dumps(
+            {
+                "run_id": submit["run_id"],
+                "project_id": other_project,
+                "scheduler": scheduler,
+            }
+        )
+    )
+    assert hpc.watch_manifests(config, root=tmp_path)["errors"] == []
+    monkeypatch.setenv("SLURM_JOB_ID", "12345")
+    monkeypatch.setenv("SLURM_CLUSTER_NAME", "west")
+    monkeypatch.setenv("SLURM_SUBMIT_DIR", str(tmp_path))
+    for _ in range(2):
+        hpc.epilog_finish(exit_code=0)
+    _sync(lt, config)
+    finishes = [
+        note
+        for owner in {project, other_project}
+        for note in lt.list_notes(project_id=owner)
+        if note["metadata"]["hpc_event_type"] == "finish"
+    ]
+    assert sorted(int(n["metadata"]["hpc_exit_code"]) for n in finishes) == [0, 9]
+    [finished] = [n for n in finishes if int(n["metadata"]["hpc_exit_code"]) == 0]
+    assert finished["project_id"] == project
+    assert finished["metadata"]["hpc_cluster"] == "west"
+    assert b"Exit code: 0" in download(finished)
+
+
+def test_hpc_cluster_local_ids_survive_repeat_imports_in_a_shared_outbox(server, tmp_path):
+    lt, project, download = server
+    config = hpc.init_config(project_id=project, cluster="default")
+    for cluster, result in (("east", "completed"), ("west", "failed")):
+        folder = tmp_path / cluster
+        folder.mkdir()
+        (folder / "lab-tracker-hpc-run.json").write_text(
+            json.dumps(
+                {
+                    "run_id": "batch-42",
+                    "event_id": "result",
+                    "scheduler": {"cluster": cluster, "state": result},
+                }
+            )
+        )
+    for _ in range(2):
+        assert hpc.watch_manifests(config, root=tmp_path)["errors"] == []
+        _sync(lt, config)
+    notes = lt.list_notes(project_id=project)
+    assert sorted(n["metadata"]["hpc_cluster"] for n in notes) == ["east", "west"]
+    for note in notes:
+        cluster = note["metadata"]["hpc_cluster"]
+        state = "completed" if cluster == "east" else "failed"
+        assert f"State: {state}" in download(note).decode()
+
+
+@pytest.mark.parametrize("route", ["finish", "watch"])
+@pytest.mark.parametrize(("code", "state"), [(0, "completed"), ("0", "completed"), (12, "failed")])
+def test_hpc_manifest_exit_code_sets_the_finished_job_state(server, tmp_path, route, code, state):
+    lt, project, download = server
+    config = hpc.init_config(project_id=project, cluster="example")
+    path = tmp_path / "lab-tracker-hpc-run.json"
+    path.write_text(json.dumps({"scheduler": {"exit_code": code}}))
+    if route == "watch":
+        assert hpc.watch_manifests(config, root=tmp_path)["errors"] == []
+    else:
+        hpc.finish_event(config, manifest=path)
     _sync(lt, config)
     [note] = lt.list_notes(project_id=project)
-    assert int(note["metadata"]["hpc_exit_code"]) == 12
-    assert note["metadata"]["hpc_state"] == "failed"
-    assert b"State: failed" in download(note)
+    assert int(note["metadata"]["hpc_exit_code"]) == int(code)
+    assert note["metadata"]["hpc_state"] == state
+    assert f"State: {state}" in download(note).decode()
 
 
 def test_agent_reports_the_failed_test_in_each_project_and_ignores_echo(server, tmp_path):

@@ -2,37 +2,7 @@ from __future__ import annotations
 
 from fastapi.testclient import TestClient
 
-
-def _create_project(
-    client: TestClient,
-    headers: dict[str, str],
-    name: str,
-) -> str:
-    response = client.post("/projects", json={"name": name}, headers=headers)
-    assert response.status_code == 201
-    return response.json()["data"]["project_id"]
-
-
-def _create_question(
-    client: TestClient,
-    headers: dict[str, str],
-    project_id: str,
-    *,
-    text: str,
-    status: str = "active",
-) -> str:
-    response = client.post(
-        "/questions",
-        json={
-            "project_id": project_id,
-            "text": text,
-            "question_type": "descriptive",
-            "status": status,
-        },
-        headers=headers,
-    )
-    assert response.status_code == 201
-    return response.json()["data"]["question_id"]
+from tests.support.project_graph import create_project, create_question
 
 
 def _create_experiment(
@@ -98,9 +68,9 @@ def test_experiment_filters_match_the_same_experiment(
     client: TestClient, admin_auth_headers: dict[str, str]
 ) -> None:
     headers = admin_auth_headers
-    project = _create_project(client, headers, "Experiment filters")
-    first = _create_question(client, headers, project, text="Which setting?")
-    second = _create_question(client, headers, project, text="Which protocol?")
+    project = create_project(client, headers, "Experiment filters")
+    first = create_question(client, headers, project, text="Which setting?")
+    second = create_question(client, headers, project, text="Which protocol?")
     match = _create_experiment(client, headers, project, first, name="Calibration")
     other = _create_experiment(client, headers, project, second, name="Recording")
     session = _create_session(client, headers, project)["session_id"]
@@ -125,12 +95,42 @@ def test_experiment_filters_match_the_same_experiment(
         assert result.json()["meta"]["total"] == len(expected)
 
 
+def test_experiment_changes_lists_as_it_closes_and_is_archived(client, admin_auth_headers):
+    project = create_project(client, admin_auth_headers, "Lifecycle filters")
+    question = create_question(client, admin_auth_headers, project, text="Which setting?")
+    first, second = [
+        _create_experiment(client, admin_auth_headers, project, question, name=name)[
+            "experiment_id"
+        ]
+        for name in ("Calibration", "Recording")
+    ]
+
+    def check(status, expected):
+        result = client.get(
+            "/experiments",
+            params={"project_id": project, "status": status},
+            headers=admin_auth_headers,
+        )
+        assert result.status_code == 200, result.text
+        assert [row["experiment_id"] for row in result.json()["data"]] == expected, status
+        assert result.json()["meta"]["total"] == len(expected)
+
+    for status in ("closed", "archived"):
+        changed = client.patch(
+            f"/experiments/{second}", json={"status": status}, headers=admin_auth_headers
+        )
+        assert changed.status_code == 200, changed.text
+        check("active", [first])
+        check("closed", [second] if status == "closed" else [])
+        check("archived", [second] if status == "archived" else [])
+
+
 def test_experiment_crud_and_forward_only_lifecycle(
     client: TestClient,
     admin_auth_headers: dict[str, str],
 ) -> None:
-    project_id = _create_project(client, admin_auth_headers, "Experiment CRUD")
-    question_id = _create_question(
+    project_id = create_project(client, admin_auth_headers, "Experiment CRUD")
+    question_id = create_question(
         client,
         admin_auth_headers,
         project_id,
@@ -220,8 +220,8 @@ def test_experiment_memberships_are_many_to_many_paginated_and_idempotent(
     client: TestClient,
     admin_auth_headers: dict[str, str],
 ) -> None:
-    project_id = _create_project(client, admin_auth_headers, "Memberships")
-    question_id = _create_question(
+    project_id = create_project(client, admin_auth_headers, "Memberships")
+    question_id = create_question(
         client,
         admin_auth_headers,
         project_id,
@@ -292,8 +292,8 @@ def test_experiment_memberships_are_many_to_many_paginated_and_idempotent(
 
 def test_each_experiment_page_opens_a_distinct_session_or_dataset(client, admin_auth_headers):
     headers = admin_auth_headers
-    project = _create_project(client, headers, "Two runs")
-    question = _create_question(client, headers, project, text="Does this repeat?")
+    project = create_project(client, headers, "Two runs")
+    question = create_question(client, headers, project, text="Does this repeat?")
     experiment = _create_experiment(client, headers, project, question)["experiment_id"]
     sessions = [_create_session(client, headers, project)["session_id"] for _ in range(2)]
     datasets = [_create_dataset(client, headers, project, question)["dataset_id"] for _ in range(2)]
@@ -320,18 +320,18 @@ def test_experiment_references_guard_member_and_primary_question_mutations(
     client: TestClient,
     admin_auth_headers: dict[str, str],
 ) -> None:
-    project_id = _create_project(
+    project_id = create_project(
         client,
         admin_auth_headers,
         "Reference guards",
     )
-    primary_question_id = _create_question(
+    primary_question_id = create_question(
         client,
         admin_auth_headers,
         project_id,
         text="Which question must remain linked?",
     )
-    alternate_question_id = _create_question(
+    alternate_question_id = create_question(
         client,
         admin_auth_headers,
         project_id,
@@ -437,21 +437,21 @@ def test_experiment_validates_member_project_and_question_semantics(
     client: TestClient,
     admin_auth_headers: dict[str, str],
 ) -> None:
-    project_id = _create_project(client, admin_auth_headers, "Validation")
-    other_project_id = _create_project(client, admin_auth_headers, "Other")
-    question_id = _create_question(
+    project_id = create_project(client, admin_auth_headers, "Validation")
+    other_project_id = create_project(client, admin_auth_headers, "Other")
+    question_id = create_question(
         client,
         admin_auth_headers,
         project_id,
         text="What belongs here?",
     )
-    other_question_id = _create_question(
+    other_question_id = create_question(
         client,
         admin_auth_headers,
         project_id,
         text="What belongs elsewhere?",
     )
-    cross_project_question_id = _create_question(
+    cross_project_question_id = create_question(
         client,
         admin_auth_headers,
         other_project_id,

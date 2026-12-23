@@ -116,3 +116,29 @@ def test_upload_streams_complete_file_on_both_attempts(tmp_path: Path, surface) 
 
     # Allow several MiB of allocator and multipart overhead, well below a full copy.
     assert peaks[1] < peaks[0] + 4 * MIB
+
+
+@pytest.mark.parametrize("surface", ["sdk", "mcp"])
+@pytest.mark.parametrize("rewrite", ["replace", "in-place"])
+def test_retry_sends_the_original_even_if_the_plot_is_regenerated(tmp_path, surface, rewrite):
+    path = tmp_path / "plot.png"
+    path.write_bytes(b"plot 1")
+
+    class RegeneratingReceiver(UploadReceiver):
+        def handle_request(self, request):
+            response = super().handle_request(request)
+            if response.status_code == 401:
+                if rewrite == "replace":
+                    replacement = tmp_path / "new.png"
+                    replacement.write_bytes(b"plot 2")
+                    replacement.replace(path)
+                else:
+                    path.write_bytes(b"plot 2")
+            return response
+
+    receiver = RegeneratingReceiver()
+    _upload(surface, receiver, path)
+    assert path.read_bytes() == b"plot 2"
+    first, second = receiver.received
+    assert first[2] == hashlib.sha256(b"plot 1").digest()
+    assert second == first

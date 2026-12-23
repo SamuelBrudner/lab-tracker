@@ -1,7 +1,28 @@
 import { expect, test } from "@playwright/test";
 
 import { authEnabledBaseURL } from "../playwright.config.mjs";
-import { ownerApi, ownerSession, OWNER, signIn } from "./auth.mjs";
+import { ownerApi, ownerSession, OWNER, registerOrLogin, signIn } from "./auth.mjs";
+
+for (const account of [
+  OWNER,
+  { username: "e2e-settings-viewer", password: "Settings-viewer-2026!", role: "viewer" },
+]) {
+  test(`Settings opens Agent access for the ${account.role} and reserves Users for admins`, async ({
+    page, request,
+  }) => {
+    await registerOrLogin(request, OWNER);
+    if (account !== OWNER) await registerOrLogin(request, account);
+    await page.goto(authEnabledBaseURL + "/app/");
+    await signIn(page, account);
+    const nav = page.getByRole("navigation", { name: "Primary" });
+    await expect(nav.getByRole("button")).toHaveText(["Home", "Capture", "Review", "Graph"]);
+    await nav.getByText("Settings", { exact: true }).click();
+    await expect(nav.getByRole("button", { name: "Users" })).toHaveCount(account.role === "admin" ? 1 : 0);
+    await nav.getByRole("button", { name: "Agents" }).click();
+    await expect(page.getByRole("heading", { name: "Agent access" })).toBeVisible();
+    await expect(nav.getByRole("button", { name: "Agents" })).toHaveAttribute("aria-current", "page");
+  });
+}
 
 test("revoking the second personal token leaves the first one usable", async ({
   page, request,
@@ -102,4 +123,22 @@ test("a revoked invitation stops working while a second link still opens an acco
   const accepted = await register(second);
   expect(accepted.status()).toBe(201);
   expect((await accepted.json()).data.user.username).toBe(second.email);
+});
+
+test("changing a global role updates just the selected account", async ({ page, request }, testInfo) => {
+  const api = await ownerSession(page, request, "/app/users");
+  const suffix = `${testInfo.repeatEachIndex}-${testInfo.retry}`;
+  const names = [`role-first-${suffix}`, `role-second-${suffix}`];
+  for (const username of names) {
+    await api.create("/auth/register", { username, password: "Global-role-2026!", role: "viewer" });
+  }
+  await page.reload();
+  const role = username => userRow(page, username).getByLabel("Global role");
+  await role(names[1]).selectOption("editor");
+  await expect(page.getByText("User role updated.", { exact: true })).toBeVisible();
+  await page.reload();
+  await expect(role(names[0])).toHaveValue("viewer");
+  await expect(role(names[1])).toHaveValue("editor");
+  const users = await api.get("/auth/users?limit=200");
+  expect(names.map(name => users.find(user => user.username === name).role)).toEqual(["viewer", "editor"]);
 });

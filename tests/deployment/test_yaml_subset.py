@@ -117,15 +117,9 @@ def test_rejects_constructs_outside_the_subset() -> None:
         parse_yaml_subset("key: value\n  other: 1\n")
 
 
-def test_load_yaml_prefers_pyyaml_when_installed(monkeypatch) -> None:
-    import sys
-    import types
-
-    fake = types.ModuleType("yaml")
-    fake.safe_load = lambda text: {"from": "pyyaml", "text": text}  # type: ignore[attr-defined]
-    monkeypatch.setitem(sys.modules, "yaml", fake)
-
-    assert load_yaml("a: 1\n") == {"from": "pyyaml", "text": "a: 1\n"}
+def test_load_yaml_accepts_aliases_when_pyyaml_is_installed() -> None:
+    pytest.importorskip("yaml")
+    assert load_yaml("a: &anchor true\nb: *anchor\n") == {"a": True, "b": True}
 
 
 def test_load_yaml_falls_back_to_the_subset_parser(monkeypatch) -> None:

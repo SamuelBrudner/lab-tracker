@@ -23,7 +23,7 @@ from lab_tracker.services.graph_draft_validation import (
     _SEMANTIC_ALLOWED_TARGETS,
     GraphPatchValidator,
 )
-from tests.support.drafts_records import (
+from tests.graph_drafts.record_helpers import (
     dead_end_fields,
     make_change_set,
     make_operation,

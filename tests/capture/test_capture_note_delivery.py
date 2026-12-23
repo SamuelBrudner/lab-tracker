@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import sys
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -161,15 +162,18 @@ def test_nextflow_saves_the_explicit_workflow_status_and_the_task_result(
     assert f"1 {task.lower()}" in report
 
 
-def test_nextflow_retries_only_replace_their_own_process(tmp_path, delivery, capsys):
+@pytest.mark.parametrize("reverse", [False, True])
+def test_nextflow_retries_only_replace_their_own_process(tmp_path, delivery, capsys, reverse):
     project, download = delivery
     trace = tmp_path / "trace.tsv"
-    trace.write_text(
-        "task_id\tname\tprocess\tstatus\texit\tattempt\n"
-        "1\tsample 1\ttrim\tFAILED\t4\t1\n"
-        "2\tsample 1\talign\tFAILED\t2\t1\n"
-        "3\tsample 1\talign\tCOMPLETED\t0\t2\n"
-    )
+    rows = [
+        "1\tsample 1\ttrim\tFAILED\t4\t1\n",
+        "2\tsample 1\talign\tFAILED\t2\t1\n",
+        "3\tsample 1\talign\tCOMPLETED\t0\t2\n",
+    ]
+    if reverse:
+        rows.reverse()
+    trace.write_text("task_id\tname\tprocess\tstatus\texit\tattempt\n" + "".join(rows))
     outbox = _report(project, capsys, "nextflow", "--trace", str(trace))
     [(fields, report)] = download(outbox)
     assert fields["pipeline_status"] == "error"
@@ -311,6 +315,33 @@ def test_zero_hash_limit_records_the_output_without_its_digest(tmp_path, deliver
     [(_, body)] = download(outbox)
     assert "scores.csv" in body
     assert hashlib.sha256(path.read_bytes()).hexdigest() not in body
+
+
+@pytest.mark.parametrize("reader", ["pyyaml", "builtin"])
+def test_dvc_keeps_stage_and_file_names_that_look_like_switches(
+    tmp_path, delivery, capsys, monkeypatch, reader
+):
+    if reader == "builtin":
+        monkeypatch.setitem(sys.modules, "yaml", None)
+    else:
+        pytest.importorskip("yaml")
+    project, download = delivery
+    (tmp_path / "dvc.lock").write_text("""schema: '2.0'
+stages:
+  yes:
+    outs:
+    - path: off
+      md5: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+  no:
+    outs:
+    - path: on
+      md5: bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+""")
+    [(fields, body)] = download(_report(project, capsys, "dvc"))
+    assert int(fields["pipeline_output_count"]) == 2
+    for name, stage, digest in (("off", "yes", "a"), ("on", "no", "b")):
+        [line] = [line for line in body.splitlines() if f"`{name}`" in line]
+        assert f"md5:{digest * 32}" in line and f"DVC stage {stage} output" in line
 
 
 def test_dvc_counts_a_local_intermediate_only_as_an_output(tmp_path, delivery, capsys):

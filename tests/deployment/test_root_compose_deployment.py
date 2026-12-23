@@ -18,19 +18,12 @@ from typing import Any
 
 import pytest
 
+from tests.deployment.compose_helpers import compose_command
 from tests.support.paths import REPO_ROOT
 
 ROOT_COMPOSE = REPO_ROOT / "docker-compose.yml"
-DEDICATED_COMPOSE = REPO_ROOT / "deployments" / "dedicated-instance" / "docker-compose.yml"
 
 _MCP_TOKEN_VARIABLES = ("LT_MCP_INBOUND_TOKEN", "LT_MCP_READONLY_TOKEN")
-
-
-def _docker() -> str:
-    docker = shutil.which("docker")
-    if docker is None:
-        pytest.skip("Docker Compose is required to resolve docker-compose.yml")
-    return docker
 
 
 def _compose_environment(extra: dict[str, str] | None = None) -> dict[str, str]:
@@ -55,8 +48,7 @@ def _compose_config(
         env_file.write_text("", encoding="utf-8")
     return subprocess.run(
         [
-            _docker(),
-            "compose",
+            *compose_command(),
             "--env-file",
             str(env_file),
             "-f",
@@ -245,7 +237,6 @@ def test_long_running_services_run_under_an_init_process(tmp_path: Path) -> None
 
     assert services["app"]["init"] is True
     assert services["mcp"]["init"] is True
-    assert "\n    init: true\n" in DEDICATED_COMPOSE.read_text(encoding="utf-8")
 
 
 @pytest.mark.docker
@@ -257,6 +248,36 @@ def test_app_forwards_uvicorn_trusted_proxy_setting(tmp_path: Path) -> None:
 
     assert default["FORWARDED_ALLOW_IPS"] == "127.0.0.1"
     assert configured["FORWARDED_ALLOW_IPS"] == "172.18.0.1"
+
+
+@pytest.mark.docker
+def test_review_email_control_is_opt_in_and_reads_only_the_app_volume(tmp_path: Path):
+    profile = "review-email-external"
+    assert "review-email-control" not in _resolved_services(tmp_path)
+    service = _resolved_services(tmp_path, "--profile", profile)["review-email-control"]
+    assert service["profiles"] == [profile]
+    assert not service.get("ports")
+    [volume] = service["volumes"]
+    assert volume["type"] == "volume"
+    assert volume["source"] == "app_data"
+    assert volume["target"] == "/app/data"
+    assert volume["read_only"] is True
+    environment = service["environment"]
+    assert environment["LAB_TRACKER_AUTH_SECRET_KEY_FILE"] == (
+        "/app/data/runtime-env/auth-secret-key"
+    )
+    assert environment["LAB_TRACKER_REVIEW_EMAIL_TRANSPORT"] == "external"
+    assert set(environment) == {
+        "LAB_TRACKER_ENVIRONMENT",
+        "LAB_TRACKER_DATABASE_URL",
+        "LAB_TRACKER_AUTH_SECRET_KEY_FILE",
+        "LAB_TRACKER_BASE_URL",
+        "LAB_TRACKER_REVIEW_EMAIL_ENABLED",
+        "LAB_TRACKER_REVIEW_EMAIL_TRANSPORT",
+        "LAB_TRACKER_REVIEW_EMAIL_CLAIM_LEASE_SECONDS",
+        "LAB_TRACKER_REVIEW_EMAIL_MAX_ATTEMPTS",
+        "LAB_TRACKER_REVIEW_EMAIL_LINK_TTL_MINUTES",
+    }
 
 
 @pytest.mark.docker
@@ -353,3 +374,21 @@ def test_owned_docs_start_the_mcp_service_through_its_profile() -> None:
         text = (REPO_ROOT / relative).read_text(encoding="utf-8")
         assert "docker compose --profile mcp up mcp" in text, relative
         assert "docker compose up mcp" not in text, relative
+
+
+@pytest.mark.docker
+@pytest.mark.parametrize("upstream", [None, "https://api.example.test"])
+def test_hosted_mcp_keeps_distinct_credentials_and_loopback_port(tmp_path, upstream):
+    variables = {"LT_MCP_INBOUND_TOKEN": "incoming", "LT_MCP_READONLY_TOKEN": "reader"}
+    if upstream:
+        variables["LAB_TRACKER_MCP_BASE_URL"] = upstream
+    service = _resolved_services(tmp_path, "--profile", "mcp", extra_env=variables)["mcp"]
+    env = service["environment"]
+    assert env["LAB_TRACKER_BASE_URL"] == (upstream or "http://app:8000")
+    assert env["LAB_TRACKER_MCP_API_KEY"] == "reader"
+    assert env["LAB_TRACKER_MCP_INBOUND_TOKEN"] == "incoming"
+    assert env["LAB_TRACKER_MCP_ALLOW_WRITES"] == "false"
+    assert not env.get("LAB_TRACKER_MCP_USERNAME")
+    assert not env.get("LAB_TRACKER_MCP_PASSWORD")
+    [port] = service["ports"]
+    assert (port["host_ip"], str(port["published"]), port["target"]) == ("127.0.0.1", "9000", 8000)
