@@ -3,8 +3,6 @@
 from __future__ import annotations
 
 import json
-import re
-from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -188,29 +186,11 @@ def test_release_from_health_degrades_to_unknown(payload: object) -> None:
     assert release_from_health(payload) == ReleaseIdentity()
 
 
-def test_install_command_matches_the_agents_page() -> None:
-    client_setup = Path("src/lab_tracker/frontend_src/features/client-setup.js").read_text(
-        encoding="utf-8"
-    )
-    match = re.search(r'const SOURCE_REPOSITORY =\s*"([^"]+)";', client_setup)
-
-    assert match is not None
-    assert match.group(1) == client_release.SOURCE_REPOSITORY_URL
-    assert 'toolInstallCommand: `uv tool install --force "${installRequirement}"`' in (client_setup)
-    assert client_install_command(REVISION_B) == (
-        f'uv tool install --force "lab-tracker @ git+{match.group(1)}@{REVISION_B}"'
-    )
-
-
-def test_project_install_command_matches_the_setup_page() -> None:
-    client_setup = Path("src/lab_tracker/frontend_src/features/client-setup.js").read_text(
-        encoding="utf-8"
-    )
-
-    assert 'projectInstallCommand: `uv add "${installRequirement}"`' in client_setup
-    assert project_install_command(REVISION_B) == (
-        f'uv add "lab-tracker @ git+{client_release.SOURCE_REPOSITORY_URL}@{REVISION_B}"'
-    )
+def test_install_commands_pin_the_requested_revision_of_lab_tracker() -> None:
+    revision = "0123456789abcdef0123456789abcdef01234567"
+    requirement = f"lab-tracker @ git+https://github.com/SamuelBrudner/lab-tracker.git@{revision}"
+    assert client_install_command(revision) == f'uv tool install --force "{requirement}"'
+    assert project_install_command(revision) == f'uv add "{requirement}"'
     assert project_install_command(None) is None
 
 

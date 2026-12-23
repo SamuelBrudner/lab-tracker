@@ -3,10 +3,12 @@ import * as React from "react";
 import { fireEvent, render, screen } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 
+import { useAudioRecorder } from "../../hooks/useAudioRecorder.js";
+import { installMicrophone } from "../../test/microphone.js";
 import { CaptureComposer } from "./CaptureComposer.jsx";
 
-function renderComposer(overrides = {}) {
-  return render(
+function TestComposer(props) {
+  return (
     <CaptureComposer
       attachmentMenuOpen={true}
       audioFile={null}
@@ -28,81 +30,77 @@ function renderComposer(overrides = {}) {
       setAttachmentMenuOpen={vi.fn()}
       setVoiceNoteType={vi.fn()}
       voiceNoteType="Observation"
-      {...overrides}
+      {...props}
     />
   );
 }
 
 describe("CaptureComposer accessibility", () => {
-  it("gives the visible microphone control an accessible name", () => {
-    const { container } = renderComposer();
+  it("opens the phone’s audio picker from the microphone label when recording is unavailable", () => {
+    render(<TestComposer />);
 
-    const micControl = container.querySelector('label[for="capture-audio-record-input"]');
-    expect(micControl).not.toBeNull();
-    expect(micControl).toHaveTextContent("Record voice note");
+    const micControl = screen.getByLabelText("Record voice note");
+    expect(micControl).toBeEnabled();
+    expect(micControl).toHaveAttribute("capture");
+    expect(micControl).toHaveAttribute("accept", "audio/*");
+    const pickAudio = vi.fn();
+    micControl.addEventListener("click", pickAudio);
+    fireEvent.click(screen.getByText("Record voice note"));
+    expect(pickAudio).toHaveBeenCalledOnce();
   });
 
   it("exposes the attachment menu as a named group", () => {
-    renderComposer();
+    render(<TestComposer />);
 
-    expect(screen.getByRole("group", { name: "Attachment options" })).toHaveAttribute(
-      "id",
-      "capture-attachment-menu"
+    const menu = screen.getByRole("group", { name: "Attachment options" });
+    expect(menu).toBeVisible();
+    expect(menu.id).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Add attachment" })).toHaveAttribute(
+      "aria-controls", menu.id
     );
   });
 });
 
 describe("CaptureComposer in-page recording", () => {
-  it("turns the microphone into a record/stop toggle when the browser can record", () => {
-    const onToggleRecording = vi.fn();
-    const { container, rerender } = renderComposer({
-      recordingSupported: true,
-      onToggleRecording,
-    });
+  it("offers a single microphone control and attaches the recording after stop", async () => {
+    installMicrophone();
+    function VoiceComposer() {
+      const [audioFile, setAudioFile] = React.useState(null);
+      const recorder = useAudioRecorder({ onRecorded: setAudioFile, setFlash: vi.fn() });
+      return (
+        <TestComposer
+          audioFile={audioFile}
+          recordingSupported={recorder.recordingSupported}
+          isRecording={recorder.isRecording}
+          onToggleRecording={recorder.toggleRecording}
+        />
+      );
+    }
+    render(<VoiceComposer />);
 
-    expect(container.querySelector('label[for="capture-audio-record-input"]')).toBeNull();
-    const mic = screen.getByRole("button", { name: "Record voice note" });
-    expect(mic).toHaveAttribute("aria-pressed", "false");
+    // A screen reader must not find both the file picker and the live mic.
+    const mic = screen.getByLabelText("Record voice note");
+    expect(mic).toBe(screen.getByRole("button", { name: "Record voice note", pressed: false }));
     fireEvent.click(mic);
-    expect(onToggleRecording).toHaveBeenCalledTimes(1);
-
-    rerender(
-      <CaptureComposer
-        attachmentMenuOpen={false}
-        audioFile={null}
-        canWrite={true}
-        captureMode="text"
-        composerTextValue=""
-        navigate={vi.fn()}
-        needsVoice={false}
-        onAudioFileChange={vi.fn()}
-        onClearAudioFile={vi.fn()}
-        onClearPhotoFile={vi.fn()}
-        onComposerTextChange={vi.fn()}
-        onPhotoFileChange={vi.fn()}
-        onStartBundleCapture={vi.fn()}
-        onStartTextCapture={vi.fn()}
-        onUploadCapture={vi.fn()}
-        photoFile={null}
-        readyToCapture={false}
-        setAttachmentMenuOpen={vi.fn()}
-        setVoiceNoteType={vi.fn()}
-        voiceNoteType="Observation"
-        recordingSupported={true}
-        isRecording={true}
-        onToggleRecording={onToggleRecording}
-      />
-    );
-    const stop = screen.getByRole("button", { name: "Stop recording" });
-    expect(stop).toHaveAttribute("aria-pressed", "true");
-    expect(stop).toHaveClass("recording");
-    expect(screen.getByText(/Recording… tap the microphone to stop/)).toBeInTheDocument();
+    const stop = await screen.findByRole("button", { name: "Stop recording", pressed: true });
+    expect(screen.queryByLabelText("Record voice note")).toBeNull();
+    expect(screen.getByText(/Recording… tap the microphone to stop/)).toBeVisible();
+    fireEvent.click(stop);
+    expect(await screen.findByRole("button", { name: "Remove voice recording" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "Record voice note", pressed: false })).toBeEnabled();
+    expect(screen.queryByText(/Recording… tap the microphone to stop/)).toBeNull();
   });
 
   it("offers to restore an unsent capture and routes both choices to the controller", () => {
     const onRestoreDraft = vi.fn();
     const onDiscardDraft = vi.fn();
-    renderComposer({ draftSavedAt: Date.now(), onRestoreDraft, onDiscardDraft });
+    render(
+      <TestComposer
+        draftSavedAt={Date.now()}
+        onRestoreDraft={onRestoreDraft}
+        onDiscardDraft={onDiscardDraft}
+      />
+    );
 
     expect(screen.getByText(/an unsent capture/)).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Restore them" }));

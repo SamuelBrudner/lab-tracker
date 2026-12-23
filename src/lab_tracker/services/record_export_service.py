@@ -387,18 +387,10 @@ class RecordExportService(BaseService):
                 for claim_id in visualization.related_claim_ids:
                     changed |= self._put_if_missing(claims, claim_id, self._get_claim)
             for exploration_node in list(exploration_nodes.values()):
-                changed |= self._put_entity_ref_if_missing(
-                    exploration_node.target,
-                    questions=questions,
-                    datasets=datasets,
-                    analyses=analyses,
-                    claims=claims,
-                    notes=notes,
-                    visualizations=visualizations,
-                )
-                for evidence_ref in exploration_node.evidence_refs:
+                for ref in (exploration_node.target, *exploration_node.evidence_refs):
                     changed |= self._put_entity_ref_if_missing(
-                        evidence_ref,
+                        ref,
+                        sessions=sessions,
                         questions=questions,
                         datasets=datasets,
                         analyses=analyses,
@@ -602,6 +594,7 @@ class RecordExportService(BaseService):
         self,
         ref: EntityRef,
         *,
+        sessions: dict[UUID, Session],
         questions: dict[UUID, Question],
         datasets: dict[UUID, Dataset],
         analyses: dict[UUID, Analysis],
@@ -611,6 +604,8 @@ class RecordExportService(BaseService):
     ) -> bool:
         if ref.entity_type == EntityType.QUESTION:
             return self._put_if_missing(questions, ref.entity_id, self._get_question)
+        if ref.entity_type == EntityType.SESSION:
+            return self._put_if_missing(sessions, ref.entity_id, self._get_session)
         if ref.entity_type == EntityType.DATASET:
             return self._put_if_missing(datasets, ref.entity_id, self._get_dataset)
         if ref.entity_type == EntityType.ANALYSIS:

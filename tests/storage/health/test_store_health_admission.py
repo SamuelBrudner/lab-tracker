@@ -361,6 +361,7 @@ def test_admitted_malformed_store_id_remains_422_and_releases_capacity(
     assert response.json()["error"]["code"] == "request_validation_error"
 
 
+@pytest.mark.usefixtures("store_grant")
 def test_fail_closed_health_bypasses_singleflight_for_concurrent_callers(
     client: TestClient,
     admin_auth_headers: dict[str, str],

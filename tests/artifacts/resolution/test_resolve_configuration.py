@@ -1,40 +1,50 @@
 import pytest
 
 from lab_tracker.artifact_resolution import (
-    GitResolver,
-    HttpResolver,
-    LocalFilesystemResolver,
-    RcloneResolver,
+    GitCacheSettings,
+    RecoveryPolicy,
     ResolutionStatus,
+    default_registry,
     outbound_http_policy_from_env,
     registry_from_env,
 )
-from lab_tracker.git_remote_policy import (
-    GitRemotePolicy,
-)
-from lab_tracker.local_filesystem_operations import (
-    BoundedLocalFilesystemOperations,
-)
+from lab_tracker.bounded_subprocess import BoundedSubprocessExecutor, ProcessDeadline
+from lab_tracker.local_filesystem_ports import LocalRegularFileReadOutcome
 from lab_tracker.local_path_policy import LocalPathPolicy
 from lab_tracker.local_resolution_budget import (
     LocalResolutionLimits,
 )
+from lab_tracker.models import StoreKind
 from lab_tracker.outbound_http import (
     ApprovedSocketAddress,
+    OutboundHttpDeadline,
     OutboundHttpPolicy,
 )
-from lab_tracker.rclone_remote_policy import RcloneRemotePolicy
-from tests.support.artifact_resolution import (
+from tests.artifacts.resolution.helpers import (
+    _GIT_REMOTE,
+    _PUBLIC_HTTP_IP,
     _CallbackLocalFileReader,
-    _direct_recovery_result,
+    _clean_local_read,
+    _complete_local_read,
+    _FakeProcessExecutor,
     _FalseyLocalPathPolicy,
-    _local_ref,
+    _forbid_real_processes,
+    _git_policy,
+    _git_store_target,
+    _local_store_target,
+    _rclone_policy,
+    _rclone_store_target,
+    _registered_http_target,
+    _registered_recovery_result,
     _sha256,
     _StaticLocalRecoveryEnumerator,
+    _store_proof,
     _write,
 )
 from tests.support.http import (
     FakeAddressResolver,
+    FakeClock,
+    FakeHttpResponse,
     FakeSafeHttpClient,
 )
 
@@ -53,108 +63,137 @@ def test_registry_from_env_rejects_conflicting_injected_local_byte_limits(
         )
 
 
-def test_registry_from_env_explicit_local_policy_overrides_environment_without_parsing(
-    tmp_path,
-    monkeypatch,
+@pytest.fixture
+def forbid_local_policy_parse(monkeypatch):
+    def unexpected_environment_parse(_cls, _raw):
+        raise AssertionError("explicit local settings still parsed a path policy")
+
+    monkeypatch.setattr(LocalPathPolicy, "from_config", classmethod(unexpected_environment_parse))
+
+
+@pytest.mark.parametrize("policy_type", [LocalPathPolicy, _FalseyLocalPathPolicy])
+def test_registry_from_env_only_reads_and_recovers_in_explicit_root(
+    tmp_path, monkeypatch, policy_type, forbid_local_policy_parse
 ):
+    selected = tmp_path / "selected"
+    sibling = tmp_path / "sibling"
+    selected.mkdir()
+    sibling.mkdir()
     data = b"settings-selected local authority"
-    inside = _write(tmp_path, "selected.txt", data)
-    policy = _FalseyLocalPathPolicy([tmp_path])
-    monkeypatch.setenv(
-        "LAB_TRACKER_RESOLVER_ALLOWED_ROOTS",
-        "//environment.example/secret-untrusted-root",
-    )
-
-    def unexpected_environment_parse(_cls, _raw):
-        raise AssertionError("explicit local policy still parsed the environment")
-
-    monkeypatch.setattr(
-        LocalPathPolicy,
-        "from_config",
-        classmethod(unexpected_environment_parse),
-    )
-
+    inside = _write(selected, "selected.txt", data)
+    outside = _write(sibling, "other.txt", b"sibling")
+    monkeypatch.setenv("LAB_TRACKER_RESOLVER_ALLOWED_ROOTS", str(sibling))
     registry = registry_from_env(
-        local_path_policy=policy,
-        http_policy=OutboundHttpPolicy(),
-        rclone_remote_policy=RcloneRemotePolicy.deny_all(),
-        git_remote_policy=GitRemotePolicy.deny_all(),
+        local_path_policy=policy_type([selected]),
+        recovery=RecoveryPolicy(enabled=True),
     )
-    resolver = next(
-        candidate
-        for candidate in registry._resolvers
-        if isinstance(candidate, LocalFilesystemResolver)
+    target = _local_store_target(
+        _store_proof(StoreKind.LOCAL_FS, str(selected)), inside.name, _sha256(data)
     )
-    result = resolver.resolve(_local_ref(inside, _sha256(data)))
+    refused = registry.resolve_local_store(
+        _local_store_target(
+            _store_proof(StoreKind.LOCAL_FS, str(sibling)), outside.name, _sha256(b"sibling")
+        )
+    )
+    assert refused.status is ResolutionStatus.UNRESOLVED
+    assert refused.content is None
 
-    assert not policy
-    assert isinstance(resolver._file_reader, BoundedLocalFilesystemOperations)
-    assert resolver._recovery_enumerator is resolver._file_reader
-    assert resolver._file_reader.authority.legacy_roots == (str(tmp_path),)
-    assert not hasattr(resolver, "_operator_policy")
-    assert result.status is ResolutionStatus.VERIFIED
+    direct = registry.resolve_local_store(target)
+    assert direct.status is ResolutionStatus.VERIFIED
+    assert direct.content == data
+    inside.rename(selected / "moved.txt")
+    recovered = registry.resolve_local_store(target)
+    assert recovered.status is ResolutionStatus.VERIFIED
+    assert recovered.content == data
 
 
-def test_registry_from_env_shared_local_roles_do_not_construct_transitional_policy(
-    monkeypatch,
+def test_registry_from_env_uses_supplied_reader_and_recovery_enumerator(
+    tmp_path, forbid_local_policy_parse
 ):
-    def unexpected_environment_parse(_cls, _raw):
-        raise AssertionError("shared local roles still parsed a path policy")
+    data = b"from injected reader"
 
-    def unexpected_read(_target, _budget, _stdout_consumer):
-        raise AssertionError("composition test unexpectedly read a file")
+    def read(target, budget, stdout_consumer):
+        if target.locator == ("missing.txt",):
+            return _clean_local_read(LocalRegularFileReadOutcome.MISSING, budget)
+        assert target.locator == ("moved.txt",)
+        return _complete_local_read(data, budget, stdout_consumer)
 
-    monkeypatch.setenv(
-        "LAB_TRACKER_RESOLVER_ALLOWED_ROOTS",
-        "//environment.example/untrusted-root",
+    reader = _CallbackLocalFileReader(read)
+    enumerator = _StaticLocalRecoveryEnumerator(
+        _registered_recovery_result(str(tmp_path), ("moved.txt",))
     )
-    monkeypatch.setattr(
-        LocalPathPolicy,
-        "from_config",
-        classmethod(unexpected_environment_parse),
-    )
-    reader = _CallbackLocalFileReader(unexpected_read)
-    enumerator = _StaticLocalRecoveryEnumerator(_direct_recovery_result())
-
     registry = registry_from_env(
         local_file_reader=reader,
         local_recovery_enumerator=enumerator,
-        http_policy=OutboundHttpPolicy(),
-        rclone_remote_policy=RcloneRemotePolicy.deny_all(),
-        git_remote_policy=GitRemotePolicy.deny_all(),
+        recovery=RecoveryPolicy(enabled=True),
     )
-    resolver = next(
-        candidate
-        for candidate in registry._resolvers
-        if isinstance(candidate, LocalFilesystemResolver)
+    target = _local_store_target(
+        _store_proof(StoreKind.LOCAL_FS, str(tmp_path)), "missing.txt", _sha256(data)
     )
+    result = registry.resolve_local_store(target)
+    assert result.status is ResolutionStatus.VERIFIED
+    assert result.content == data
+    assert [call.locator for call in reader.calls] == [("missing.txt",), ("moved.txt",)]
+    assert [call["scope"].store_root for call in enumerator.calls] == [str(tmp_path)]
 
-    assert resolver._file_reader is reader
-    assert resolver._recovery_enumerator is enumerator
-    assert not hasattr(resolver, "_operator_policy")
 
+def test_default_registry_reads_local_file_through_falsey_process_executor(tmp_path):
+    class FalseyExecutor(BoundedSubprocessExecutor):
+        calls = 0
 
-def test_registry_from_env_honors_http_deadline_without_runtime_settings(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setenv(
-        "LAB_TRACKER_RESOLVER_HTTP_DEADLINE_SECONDS",
-        "2.5",
+        def __bool__(self):
+            return False
+
+        def run(self, *args, **kwargs):
+            self.calls += 1
+            return super().run(*args, **kwargs)
+
+    executor = FalseyExecutor()
+    registry = default_registry(allowed_roots=[tmp_path], process_executor=executor)
+    path = _write(tmp_path, "artifact.txt", b"local data")
+    target = _local_store_target(
+        _store_proof(StoreKind.LOCAL_FS, str(tmp_path)), path.name, _sha256(b"local data")
     )
+    result = registry.resolve_local_store(target)
+    assert result.status is ResolutionStatus.VERIFIED
+    assert result.content == b"local data"
+    assert executor.calls > 0
 
-    http_client = FakeSafeHttpClient(())
+
+def _control_deadline_clock(monkeypatch, deadline_type):
+    # Keep real budget checks while replacing only the source of elapsed time.
+    fake_clock = FakeClock()
+    after = deadline_type.after
+    monkeypatch.setattr(
+        deadline_type,
+        "after",
+        staticmethod(lambda seconds, **kwargs: after(seconds, clock=fake_clock)),
+    )
+    return fake_clock
+
+
+@pytest.mark.parametrize("elapsed", [2.49, 2.51])
+def test_registry_from_env_honors_http_deadline_without_runtime_settings(monkeypatch, elapsed):
+    monkeypatch.setenv("LAB_TRACKER_RESOLVER_HTTP_DEADLINE_SECONDS", "2.5")
+    clock = _control_deadline_clock(monkeypatch, OutboundHttpDeadline)
+    response = FakeHttpResponse(
+        chunks=(b"art", b"ifact"), on_chunk=lambda _: clock.advance(elapsed / 2)
+    )
     registry = registry_from_env(
         http_policy=OutboundHttpPolicy(
-            address_resolver=FakeAddressResolver(),
+            address_resolver=FakeAddressResolver({"store.example": [_PUBLIC_HTTP_IP]}),
         ),
-        http_client=http_client,
+        http_client=FakeSafeHttpClient([response]),
     )
-
-    http_resolver = next(
-        resolver for resolver in registry._resolvers if isinstance(resolver, HttpResolver)
-    )
-    assert http_resolver._deadline_seconds == 2.5
-    assert http_resolver._client is http_client
+    result = registry.resolve_http_store(_registered_http_target())
+    assert response.closed
+    assert clock.now == pytest.approx(elapsed)
+    if elapsed < 2.5:
+        assert result.status is ResolutionStatus.VERIFIED
+        assert result.content == b"artifact"
+    else:
+        assert result.status is ResolutionStatus.UNRESOLVED
+        assert result.content is None
 
 
 @pytest.mark.parametrize("value", ("0", "-1", "nan", "inf", "not-a-number"))
@@ -189,23 +228,43 @@ def test_registry_from_env_rejects_http_deadline_above_one_day(
         registry_from_env()
 
 
+@pytest.mark.parametrize("backend", ["git", "rclone"])
+@pytest.mark.parametrize("elapsed", [2.49, 2.51])
 def test_registry_from_env_honors_subprocess_deadline_without_runtime_settings(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setenv(
-        "LAB_TRACKER_RESOLVER_SUBPROCESS_DEADLINE_SECONDS",
-        "2.5",
+    tmp_path, monkeypatch, backend, elapsed
+):
+    _forbid_real_processes(monkeypatch)
+    monkeypatch.setenv("LAB_TRACKER_RESOLVER_SUBPROCESS_DEADLINE_SECONDS", "2.5")
+    clock = _control_deadline_clock(monkeypatch, ProcessDeadline)
+    steps = (
+        [(0, (), b""), (0, (), b""), (0, (b"1\n",), b""), (0, (b"x",), b"")]
+        if backend == "git"
+        else [(0, (b'{"bytes":1}',), b""), (0, (b"x",), b"")]
     )
 
-    registry = registry_from_env()
+    def delay_two_commands(index, _deadline):
+        if index < 2:
+            clock.advance(elapsed / 2)
 
-    process_resolvers = [
-        resolver
-        for resolver in registry._resolvers
-        if isinstance(resolver, (RcloneResolver, GitResolver))
-    ]
-    assert len(process_resolvers) == 2
-    assert all(resolver._deadline_seconds == 2.5 for resolver in process_resolvers)
+    executor = _FakeProcessExecutor(steps, on_run=delay_two_commands)
+    registry = registry_from_env(
+        git_cache=GitCacheSettings(root=str(tmp_path)),
+        git_remote_policy=_git_policy(_GIT_REMOTE),
+        rclone_remote_policy=_rclone_policy("lab-onedrive"),
+        process_executor=executor,
+    )
+    if backend == "git":
+        result = registry.resolve_git_store(_git_store_target(content_hash=_sha256(b"x")))
+    else:
+        result = registry.resolve_rclone_store(_rclone_store_target())
+    assert clock.now == pytest.approx(elapsed)
+    if elapsed < 2.5:
+        assert result.status is ResolutionStatus.VERIFIED
+        assert result.content == b"x"
+    else:
+        assert result.status is ResolutionStatus.UNRESOLVED
+        assert result.content is None
+        assert len(executor.calls) == 2
 
 
 @pytest.mark.parametrize("value", ("0", "-1", "nan", "inf", "not-a-number"))

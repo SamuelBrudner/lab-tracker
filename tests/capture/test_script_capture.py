@@ -215,6 +215,7 @@ def test_scripts_pth_waits_for_matplotlib_then_captures_saves_and_shows(
     )
 
 
+@pytest.mark.slow
 def test_scripts_pth_capture_follows_the_bound_project_rule(tmp_path: Path, site_dir: Path) -> None:
     """End to end with no patches: an unbound folder is skipped with one
     notice and nothing is written; a bound checkout without a configured

@@ -65,16 +65,16 @@ function readCaptureLaunchContext(search = window.location.search) {
 // The question and session a person last captured against, per project, kept
 // on this device so the next bench capture starts from the same context. It
 // lives under the local-draft prefix so signing out drops it with the drafts.
-function rememberedContextKey(projectId) {
-  return `${DRAFT_KEY_PREFIX}capture-context:${projectId}`;
+function rememberedContextKey(projectId, ownerId) {
+  return `${DRAFT_KEY_PREFIX}capture-context:${ownerId}:${projectId}`;
 }
 
-function readRememberedCaptureContext(projectId) {
-  if (!projectId) {
+function readRememberedCaptureContext(projectId, ownerId) {
+  if (!projectId || !ownerId) {
     return { questionId: "", sessionId: "" };
   }
   try {
-    const raw = globalThis.localStorage?.getItem(rememberedContextKey(projectId));
+    const raw = globalThis.localStorage?.getItem(rememberedContextKey(projectId, ownerId));
     const parsed = raw ? JSON.parse(raw) : null;
     return {
       questionId: typeof parsed?.questionId === "string" ? parsed.questionId : "",
@@ -85,8 +85,8 @@ function readRememberedCaptureContext(projectId) {
   }
 }
 
-function writeRememberedCaptureContext(projectId, { questionId = "", sessionId = "" }) {
-  if (!projectId) {
+function writeRememberedCaptureContext(projectId, ownerId, { questionId = "", sessionId = "" }) {
+  if (!projectId || !ownerId) {
     return;
   }
   try {
@@ -95,10 +95,10 @@ function writeRememberedCaptureContext(projectId, { questionId = "", sessionId =
       return;
     }
     if (!questionId && !sessionId) {
-      storage.removeItem(rememberedContextKey(projectId));
+      storage.removeItem(rememberedContextKey(projectId, ownerId));
       return;
     }
-    storage.setItem(rememberedContextKey(projectId), JSON.stringify({ questionId, sessionId }));
+    storage.setItem(rememberedContextKey(projectId, ownerId), JSON.stringify({ questionId, sessionId }));
   } catch {
     // Storage may be unavailable (private mode, quota); the capture still saved.
   }

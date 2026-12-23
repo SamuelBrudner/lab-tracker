@@ -1,16 +1,8 @@
 import { expect, test } from "@playwright/test";
 
 import { authEnabledBaseURL } from "../playwright.config.mjs";
-import { responseData, waitForPost } from "./auth.mjs";
-import { loseReply, manualQueue, workspace } from "./workspace.mjs";
-
-async function submit(page, path, button) {
-  const saved = waitForPost(page, path);
-  await button.click();
-  const response = await saved;
-  expect(response.ok()).toBeTruthy();
-  return responseData(response);
-}
+import { responseData } from "./auth.mjs";
+import { loseReply, manualQueue, submit, workspace } from "./workspace.mjs";
 
 // The server saves the record, but the browser never sees the first reply.
 // A retry must find that same record. A new entry can repeat the same values.
@@ -430,4 +422,27 @@ test("a slow transcript save prevents a duplicate submit and allows a later corr
   await page.reload();
   await expect(editor).toHaveValue("Fifteen minutes");
   expect((await api.get(path)).transcribed_text).toBe("Fifteen minutes");
+});
+
+test("leaving a note during drafting keeps the chosen project open and saves one review", async ({
+  page, request,
+}, testInfo) => {
+  const { api, open, project_id } = await workspace(page, request, testInfo, "Slow draft");
+  const { note_id } = await api.create("/notes", {
+    project_id, raw_content: "Does the protocol improve yield? When should we repeat the trial?",
+  });
+  await open();
+  await page.goto(authEnabledBaseURL + "/app/notes/" + note_id);
+  await page.getByLabel(/I consent to send this note/).check();
+  const draft = page.getByRole("button", { name: "Draft graph update" });
+  const result = await saveWhileEditing(page, `/notes/${note_id}/graph-drafts`, draft, async () => {
+    await expect(draft).toBeDisabled();
+    await page.getByRole("button", { name: "Set active project" }).click();
+    await expect(page.getByLabel("Active project")).toHaveValue(project_id);
+  });
+  const reviews = await api.get(`/graph-drafts?source_note_id=${note_id}`);
+  expect(reviews.map(review => review.change_set_id)).toEqual([result.change_set_id]);
+  await expect(page.getByLabel("Active project")).toHaveValue(project_id);
+  await page.reload();
+  await expect(page.getByLabel("Active project")).toBeVisible();
 });

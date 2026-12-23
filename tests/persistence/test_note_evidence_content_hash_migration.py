@@ -10,9 +10,9 @@ from __future__ import annotations
 import pytest
 from alembic import command
 from alembic.script import ScriptDirectory
-from sqlalchemy import create_engine, inspect, text
+from sqlalchemy import inspect, text
 
-from tests.support.database import alembic_config
+from tests.support.database import alembic_config, create_test_engine
 
 _PREVIOUS_REVISION = "0064_orm_schema_parity"
 _REVISION = "0065_note_hash_and_external_context_policy"
@@ -41,7 +41,7 @@ _EXPECTED_BACKFILL = ["h1", None, None]
 
 
 def _columns(database_url: str, table_name: str) -> set[str]:
-    engine = create_engine(database_url, future=True)
+    engine = create_test_engine(database_url, future=True)
     try:
         return {column["name"] for column in inspect(engine).get_columns(table_name)}
     finally:
@@ -49,7 +49,7 @@ def _columns(database_url: str, table_name: str) -> set[str]:
 
 
 def _index_names(database_url: str, table_name: str) -> set[str]:
-    engine = create_engine(database_url, future=True)
+    engine = create_test_engine(database_url, future=True)
     try:
         return {index["name"] for index in inspect(engine).get_indexes(table_name)}
     finally:
@@ -65,7 +65,7 @@ def _metadata_parameter(database_url: str) -> str:
 
 
 def _seed_at_previous_revision(database_url: str, metadata_values: tuple[str, ...]) -> None:
-    engine = create_engine(database_url, future=True)
+    engine = create_test_engine(database_url, future=True)
     try:
         with engine.begin() as connection:
             connection.execute(
@@ -101,7 +101,7 @@ def _seed_at_previous_revision(database_url: str, metadata_values: tuple[str, ..
 
 
 def _hash_values_in_note_order(database_url: str) -> list[str | None]:
-    engine = create_engine(database_url, future=True)
+    engine = create_test_engine(database_url, future=True)
     try:
         with engine.connect() as connection:
             return list(
@@ -114,7 +114,7 @@ def _hash_values_in_note_order(database_url: str) -> list[str | None]:
 
 
 def _metadata_in_note_order(database_url: str) -> list[str]:
-    engine = create_engine(database_url, future=True)
+    engine = create_test_engine(database_url, future=True)
     try:
         with engine.connect() as connection:
             return [
@@ -128,7 +128,7 @@ def _metadata_in_note_order(database_url: str) -> list[str]:
 
 
 def _current_revision(database_url: str) -> str | None:
-    engine = create_engine(database_url, future=True)
+    engine = create_test_engine(database_url, future=True)
     try:
         with engine.connect() as connection:
             return connection.scalar(text("SELECT version_num FROM alembic_version"))
@@ -140,7 +140,7 @@ def _assert_upgraded_schema_and_backfill(database_url: str) -> None:
     assert _hash_values_in_note_order(database_url) == _EXPECTED_BACKFILL
     assert _HASH_INDEX in _index_names(database_url, "notes")
     assert _columns(database_url, "graph_draft_batch_settings") >= _SETTINGS_COLUMNS
-    engine = create_engine(database_url, future=True)
+    engine = create_test_engine(database_url, future=True)
     try:
         with engine.connect() as connection:
             settings_row = connection.execute(
@@ -185,7 +185,7 @@ def test_note_hash_migration_backfills_from_metadata_and_indexes(monkeypatch, tm
     assert _HASH_COLUMN not in _columns(database_url, "notes")
     assert _HASH_INDEX not in _index_names(database_url, "notes")
     assert not _SETTINGS_COLUMNS & _columns(database_url, "graph_draft_batch_settings")
-    engine = create_engine(database_url, future=True)
+    engine = create_test_engine(database_url, future=True)
     try:
         with engine.connect() as connection:
             # The SQLite downgrade rebuilds both tables; their rows must survive.

@@ -52,7 +52,6 @@ function MobileCaptureCard({
     launchCaptureChannel: launchContext.captureChannel,
     returnPath: launchContext.returnPath,
   });
-  const [debriefOpen, setDebriefOpen] = React.useState(false);
   const selectedSession =
     sessions.find((session) => session.session_id === capture.sessionId) || null;
 
@@ -163,26 +162,14 @@ function MobileCaptureCard({
                 session={selectedSession}
                 canWrite={canWrite}
               />
-              {debriefOpen ? (
-                <SessionDebrief
-                  token={token}
-                  ownerId={ownerId}
-                  projectId={selectedProjectId}
-                  session={selectedSession}
-                  canWrite={canWrite}
-                  onDone={() => setDebriefOpen(false)}
-                />
-              ) : (
-                <div className="inline">
-                  <button
-                    type="button"
-                    className="btn-secondary"
-                    onClick={() => setDebriefOpen(true)}
-                  >
-                    Debrief
-                  </button>
-                </div>
-              )}
+              <CaptureDebrief
+                key={selectedSession.session_id}
+                token={token}
+                ownerId={ownerId}
+                projectId={selectedProjectId}
+                session={selectedSession}
+                canWrite={canWrite}
+              />
             </section>
           ) : null}
         </div>
@@ -200,6 +187,21 @@ function MobileCaptureCard({
         />
       </div>
     </article>
+  );
+}
+
+// Switching sessions closes an unfinished debrief and releases its microphone.
+// Only "Stop and save" submits a recording.
+function CaptureDebrief(props) {
+  const [open, setOpen] = React.useState(false);
+  return open ? (
+    <SessionDebrief {...props} onDone={() => setOpen(false)} />
+  ) : (
+    <div className="inline">
+      <button type="button" className="btn-secondary" onClick={() => setOpen(true)}>
+        Debrief
+      </button>
+    </div>
   );
 }
 

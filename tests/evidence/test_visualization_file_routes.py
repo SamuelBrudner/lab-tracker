@@ -5,6 +5,8 @@ from pathlib import Path
 
 from fastapi.testclient import TestClient
 
+from tests.support.visualizations import create_visualization_context
+
 
 def _auth_headers(token: str) -> dict[str, str]:
     return {"Authorization": f"Bearer {token}"}
@@ -16,59 +18,8 @@ def _count_suffix(root: Path, suffix: str) -> int:
     return sum(1 for _ in root.rglob(f"*{suffix}"))
 
 
-def _create_visualization_context(
-    client: TestClient,
-    headers: dict[str, str],
-) -> dict[str, str]:
-    project_id = client.post(
-        "/projects",
-        json={"name": "Visualization asset project"},
-        headers=headers,
-    ).json()["data"]["project_id"]
-    question_id = client.post(
-        "/questions",
-        json={
-            "project_id": project_id,
-            "text": "Can visualizations carry managed files?",
-            "question_type": "descriptive",
-        },
-        headers=headers,
-    ).json()["data"]["question_id"]
-    dataset_id = client.post(
-        "/datasets",
-        json={"project_id": project_id, "primary_question_id": question_id},
-        headers=headers,
-    ).json()["data"]["dataset_id"]
-    analysis_id = client.post(
-        "/analyses",
-        json={
-            "project_id": project_id,
-            "dataset_ids": [dataset_id],
-            "method_hash": "method-1",
-            "code_version": "v1",
-        },
-        headers=headers,
-    ).json()["data"]["analysis_id"]
-    response = client.post(
-        "/visualizations",
-        json={
-            "analysis_id": analysis_id,
-            "viz_type": "figure",
-            "file_path": "local/path/figure.png",
-            "caption": "Managed figure asset",
-        },
-        headers=headers,
-    )
-    assert response.status_code == 201
-    return {
-        "project_id": project_id,
-        "analysis_id": analysis_id,
-        "viz_id": response.json()["data"]["viz_id"],
-    }
-
-
 def _create_visualization(client: TestClient, headers: dict[str, str]) -> str:
-    return _create_visualization_context(client, headers)["viz_id"]
+    return create_visualization_context(client, headers)["viz_id"]
 
 
 def _conditional_asset_form(
@@ -386,7 +337,7 @@ def test_analysis_delete_removes_visualization_managed_files_from_storage(
     client: TestClient,
     admin_auth_headers: dict[str, str],
 ):
-    context = _create_visualization_context(client, admin_auth_headers)
+    context = create_visualization_context(client, admin_auth_headers)
     storage_root = Path(client.app.state.file_storage_backend.base_path)
     upload = client.post(
         f"/visualizations/{context['viz_id']}/file",
@@ -411,7 +362,7 @@ def test_project_delete_removes_only_its_own_visualization_files(
     admin_auth_headers: dict[str, str],
 ):
     headers = admin_auth_headers
-    context = _create_visualization_context(client, headers)
+    context = create_visualization_context(client, headers)
     other_id = _create_visualization(client, headers)
     other_path = f"/visualizations/{other_id}/file"
     kept = b"figure from another project"

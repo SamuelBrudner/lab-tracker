@@ -157,6 +157,7 @@ function NavLink({ active, label, onClick }) {
   return (
     <button
       type="button"
+      aria-current={active ? "page" : undefined}
       className={`app-nav-link${active ? " active" : ""}`}
       onClick={onClick}
     >
@@ -430,6 +431,22 @@ function ProjectContextCard({ selectedProject }) {
   );
 }
 
+function CommandSnippet({ title, command, onCopy }) {
+  return (
+    <div className="command-snippet" role="group" aria-label={`Setup command: ${title}`}>
+      <div className="row-between">
+        <strong>{title}</strong>
+        <button type="button" className="btn-secondary" onClick={onCopy}>
+          Copy
+        </button>
+      </div>
+      <pre className="command-block">
+        <code>{command}</code>
+      </pre>
+    </div>
+  );
+}
+
 function UnknownRouteCard({ pathname, navigate }) {
   return (
     <article className="card span-8">
@@ -446,6 +463,7 @@ export {
   AppNavigation,
   AppHeader,
   AuthForm,
+  CommandSnippet,
   DraftRecoveryNotice,
   ErrorBoundary,
   FlashMessages,

@@ -72,6 +72,9 @@ export LAB_TRACKER_ACCESS_TOKEN="smoke-noauth"  # ignored by the auth-disabled s
 # than erroring), so we must inspect result.action explicitly.
 export LAB_TRACKER_SMOKE_EXAMPLE="$EXAMPLE"
 cat > "$WORKDIR/check_capture.m" <<'MATLAB'
+% The server runs in Python. The client must also work on a separate
+% machine without Python on PATH or an active MATLAB Python bridge.
+setenv('PATH', getenv('LAB_TRACKER_SMOKE_DIR'));
 try
     run(getenv('LAB_TRACKER_SMOKE_EXAMPLE'));
 catch err
@@ -92,6 +95,8 @@ assert(strcmp(limited.action, 'imported'), 'Limited upload did not create a sepa
 fid = fopen(fullfile(getenv('LAB_TRACKER_SMOKE_DIR'), 'limited-note-id'), 'w');
 fprintf(fid, '%s', limited.note.note_id);
 fclose(fid);
+environment = pyenv;
+assert(~strcmp(char(environment.Status), 'Loaded'), 'The client loaded the Python bridge');
 MATLAB
 matlab -batch "run(fullfile(getenv('LAB_TRACKER_SMOKE_DIR'), 'check_capture.m'))"
 

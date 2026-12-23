@@ -94,7 +94,7 @@ function StagedDatasetItem({
 
             <div className="stack">
               {attachedFiles.map((file) => (
-                <div className="item" key={file.file_id || file.path}>
+                <div className="item" role="group" aria-label={file.path} key={file.file_id || file.path}>
                   <div className="item-head">
                     <span className="mono">{file.path}</span>
                     <span className="subtle">{formatBytes(file.size_bytes)}</span>

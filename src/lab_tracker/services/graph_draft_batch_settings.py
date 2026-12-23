@@ -6,7 +6,7 @@ from typing import TypeVar
 from uuid import UUID
 
 from lab_tracker.auth import AuthContext
-from lab_tracker.errors import ValidationError
+from lab_tracker.errors import ConflictError, ValidationError
 from lab_tracker.models import (
     DelegatedCurationPolicy,
     ExternalContextPolicy,
@@ -178,6 +178,8 @@ class BatchSettingsCoordinator(BaseService):
             project_id,
             user_id=resolved_user_id,
         )
+        creating = settings is None
+        default = None
         if settings is None:
             default = self.scheduling_repository.get_graph_draft_batch_settings_by_project(
                 project_id
@@ -213,6 +215,8 @@ class BatchSettingsCoordinator(BaseService):
         if is_provided(cadence_minutes):
             if cadence_minutes < 60:
                 raise ValidationError("cadence_minutes must be at least 60.")
+            if cadence_minutes > 2**31 - 1:
+                raise ValidationError("cadence_minutes must be at most 2147483647.")
             settings.cadence_minutes = cadence_minutes
         if is_provided(run_at_local_time):
             batch_policy.validate_run_at_local_time(run_at_local_time)
@@ -284,7 +288,36 @@ class BatchSettingsCoordinator(BaseService):
         settings.updated_at = utc_now()
         settings.updated_by = actor_user_id(actor)
         with self.unit_of_work():
-            self.scheduling_repository.graph_draft_batch_settings.save(settings)
+            repository = self.scheduling_repository
+            store = repository.graph_draft_batch_settings
+            conflict = "Daily Review settings changed. Refresh before editing."
+            if creating:
+                # The scheduler may also create settings while reserving a run.
+                repository.lock_graph_draft_batch_settings(project_id)
+                current = repository.get_graph_draft_batch_settings_by_project(
+                    project_id, user_id=resolved_user_id
+                )
+                if current is not None:
+                    raise ConflictError(conflict)
+                store.save(settings)
+                # Check the inherited settings after the insert and before commit.
+                # PostgreSQL can change the project default while a personal row
+                # is being written. A conflict rolls the new row back.
+                if resolved_user_id is not None:
+                    latest = repository.get_graph_draft_batch_settings_by_project(project_id)
+                    if latest != default:
+                        raise ConflictError(conflict)
+            elif not store.update_if_current(settings, expected_updated_at=before.updated_at):
+                raise ConflictError(conflict)
+            # Roles can change while the write is waiting, independently
+            # of the settings version. Check again before committing.
+            if editing_other_user or (
+                settings.delegated_curation != before.delegated_curation
+                and settings.delegated_curation is not DelegatedCurationPolicy.OFF
+            ):
+                self.authorization.require_owner(project_id, actor=actor)
+            else:
+                self.authorization.require_contributor(project_id, actor=actor)
         return settings
 
     def _apply_delegated_curation(

@@ -3,48 +3,18 @@ import * as React from "react";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 
+import { onboarding, PROJECT_ID } from "../test/member-onboarding.js";
 import { apiResponse, errorResponse, installFetchMock } from "../test/utils.js";
 import { pendingNotesPath } from "../test/fixtures.js";
 import { buildApiPath } from "../shared/api.js";
 import { MobileCaptureCard } from "./mobile-capture.jsx";
 import { MemberOnboardingPage, OwnerOnboardingQueueBanner } from "./member-onboarding.jsx";
 
-const PROJECT_ID = "0d637c19-0060-4dc7-8304-ef7c8c940d85";
 const CHECKPOINT_ID = "9da35840-1b2c-49ef-ac7d-d9d1428dedb1";
 const DRAFT_ID = "078b4b8a-9d17-4440-bbed-ec08b2be8f95";
 const OPERATION_ID = "2fd31084-338f-4aca-9eb9-0c54d7942f9c";
 const SHARED_QUESTION_ID = "69e9b439-2a33-47d5-8021-4e80cc41bceb";
 const PATH = `/projects/${PROJECT_ID}/member-onboarding`;
-
-function onboarding(overrides = {}) {
-  return {
-    alignment: { draft: null, mode: "none", question_resolutions: [], resolved_at: null },
-    brief_markdown: "",
-    capabilities: {
-      can_align: true,
-      can_capture: true,
-      can_commit: false,
-      can_create_checkpoint: true,
-      can_read: true,
-    },
-    checkpoint: null,
-    first_capture: null,
-    guided_fields: {
-      current_output_or_decision: "",
-      live_questions: [],
-      next_move: "",
-      source_text_present: false,
-      strongest_recent_context: "",
-    },
-    map_items: [],
-    member_complete: false,
-    owner_commit_pending: false,
-    project_id: PROJECT_ID,
-    role: "contributor",
-    state: "not_started",
-    ...overrides,
-  };
-}
 
 function savedOnboarding(overrides = {}) {
   return onboarding({

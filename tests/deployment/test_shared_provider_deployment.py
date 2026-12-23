@@ -2,12 +2,12 @@ from __future__ import annotations
 
 import json
 import os
-import shutil
 import subprocess
 from pathlib import Path
 
 import pytest
 
+from tests.deployment.compose_helpers import compose_command
 from tests.support.paths import REPO_ROOT
 
 OVERLAY = REPO_ROOT / "deployments" / "shared-provider" / "docker-compose.yml"
@@ -39,10 +39,6 @@ def test_pinned_overlay_documentation_has_fail_closed_preflight() -> None:
 
 @pytest.mark.docker
 def test_compose_merge_has_pinned_images_and_no_builds(tmp_path: Path) -> None:
-    docker = shutil.which("docker")
-    if docker is None:
-        pytest.skip("Docker Compose is required for the merge regression test")
-
     provider_env = tmp_path / "provider.env"
     provider_env.write_text("LAB_TRACKER_OPENAI_API_KEY=test-only\n", encoding="utf-8")
     runtime_env = tmp_path / "runtime.env"
@@ -70,8 +66,7 @@ def test_compose_merge_has_pinned_images_and_no_builds(tmp_path: Path) -> None:
     empty_dotenv.write_text("", encoding="utf-8")
     result = subprocess.run(
         [
-            docker,
-            "compose",
+            *compose_command(),
             "--env-file",
             str(empty_dotenv),
             "-f",

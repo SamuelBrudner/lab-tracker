@@ -317,7 +317,7 @@ const GRAPH_DRAFT = {
   ],
   context_packet: {
     // What the server records after the drafter picks a capture-setup tip.
-    // tests/architecture/test_docs_drift.py checks the fixture equals the server's result.
+    // tests/graph_drafts/test_demo_capture_setup.py checks the fixture equals the server's result.
     capture_setup: DEMO_CAPTURE_SETUP,
   },
   created_at: "2026-06-05T21:00:00Z",

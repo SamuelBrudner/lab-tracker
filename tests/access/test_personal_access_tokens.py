@@ -2,12 +2,11 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator
 from datetime import timedelta
 from uuid import UUID, uuid4
 
 import pytest
-from sqlalchemy import create_engine, select, text
+from sqlalchemy import select, text
 from sqlalchemy.orm import Session, sessionmaker
 
 from lab_tracker.auth import (
@@ -27,20 +26,6 @@ from lab_tracker.auth import (
 )
 from lab_tracker.db_models import PersonalAccessTokenModel
 from lab_tracker.errors import NotFoundError, ValidationError
-
-
-@pytest.fixture()
-def session_factory(migrated_sqlite_database_url: str) -> Iterator[sessionmaker[Session]]:
-    engine = create_engine(
-        migrated_sqlite_database_url,
-        future=True,
-        connect_args={"check_same_thread": False},
-    )
-    factory = sessionmaker(bind=engine, expire_on_commit=False, future=True)
-    try:
-        yield factory
-    finally:
-        engine.dispose()
 
 
 def _services(

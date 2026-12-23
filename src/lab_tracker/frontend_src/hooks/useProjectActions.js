@@ -19,7 +19,7 @@ function useProjectActions({
   const [creatingProject, setCreatingProject] = useState(false);
   const [draft, setDraft] = useState(EMPTY_PROJECT);
 
-  async function handleCreateProject(event) {
+  async function handleCreateProject(event, draftId) {
     event.preventDefault();
     if (!canWrite || creatingProject) {
       return;
@@ -35,7 +35,7 @@ function useProjectActions({
     setBusy(true);
     setFlash("", "");
     try {
-      const created = await createProject({ name, description });
+      const created = await createProject({ name, description }, draftId);
       setDraft((current) => current === draft ? EMPTY_PROJECT : current);
       await flashAfterRefresh({
         refresh: async () => {

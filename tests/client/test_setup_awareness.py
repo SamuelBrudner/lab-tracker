@@ -305,6 +305,7 @@ def test_default_install_skills_dry_run_reports_both_targets(
     assert all(not path.exists() for path in expected)
 
 
+@pytest.mark.slow
 def test_setup_status_exposes_and_checks_each_default_skill_target(
     default_agent_home,
     monkeypatch,
@@ -385,6 +386,7 @@ def _assert_skills_only_suggestion(suggestion: str) -> None:
     assert "lt setup init" not in suggestion
 
 
+@pytest.mark.slow
 def test_skill_suggestions_name_the_skills_only_command(
     default_agent_home,
     monkeypatch,
@@ -416,6 +418,7 @@ def test_skill_suggestions_name_the_skills_only_command(
 
 
 @pytest.mark.parametrize("state", ["stale", "missing"])
+@pytest.mark.slow
 def test_suggested_skill_fix_command_runs_verbatim_and_leaves_cwd_untouched(
     default_agent_home,
     monkeypatch,
@@ -598,6 +601,7 @@ def test_scaffolded_settings_include_session_start_status_hook(tmp_path) -> None
     assert prompt_submit == "lt prime --if-research-facing --fail-silent --limit 5"
 
 
+@pytest.mark.slow
 def test_status_suggestions_and_brief(isolated_homes, monkeypatch, capsys) -> None:
     repo = isolated_homes / "consumer"
     repo.mkdir()
@@ -618,6 +622,7 @@ def test_status_suggestions_and_brief(isolated_homes, monkeypatch, capsys) -> No
     assert "suggestion(s)" in brief["brief"]
 
 
+@pytest.mark.slow
 def test_status_brief_healthy_is_one_line(isolated_homes, monkeypatch, capsys) -> None:
     repo = isolated_homes / "consumer-healthy"
     init_consumer_repo(repo, yes=True, install_skills=True)
@@ -919,6 +924,7 @@ def test_status_suggests_reinstalling_a_broken_lt_mcp_first(
     assert "ModuleNotFoundError" in brief["brief"]
 
 
+@pytest.mark.slow
 def test_status_names_a_client_behind_the_server_release(
     isolated_homes, monkeypatch, capsys
 ) -> None:

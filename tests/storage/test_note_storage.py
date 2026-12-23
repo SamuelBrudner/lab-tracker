@@ -266,7 +266,12 @@ def test_local_note_storage_iter_chunks_streams_bounded_chunks(tmp_path):
     storage = LocalNoteStorage(tmp_path)
     asset = storage.store(b"abcdefghij", filename="capture.bin", content_type="image/png")
 
-    assert list(storage.iter_chunks(asset.storage_id, chunk_size=4)) == [b"abcd", b"efgh", b"ij"]
+    pieces = list(storage.iter_chunks(asset.storage_id, chunk_size=4))
+    assert b"".join(pieces) == b"abcdefghij"
+    assert all(0 < len(piece) <= 4 for piece in pieces)
+    for invalid_size in (0, -1):
+        with pytest.raises(ValueError):
+            list(storage.iter_chunks(asset.storage_id, chunk_size=invalid_size))
 
 
 def test_local_note_storage_iter_chunks_missing_asset_raises_before_iteration(tmp_path):

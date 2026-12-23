@@ -16,6 +16,7 @@ import { useCaptureSession } from "./useCaptureSession.js";
 import { useAudioRecorder } from "./useAudioRecorder.js";
 import { flashAfterRefresh } from "./flashAfterRefresh.js";
 import { useLocalDraft } from "./useLocalDraft.js";
+import { useProjectValue } from "./useProjectWorkspaceForms.js";
 import { useProjectNoteData } from "./useProjectNoteData.js";
 import {
   SHARE_INBOX_UPDATED_MESSAGE,
@@ -113,20 +114,21 @@ function useMobileCapture({
   returnPath = "",
   now = Date.now,
 }) {
-  const [captureMode, setCaptureMode] = useState("text");
+  // Keep file objects in memory, scoped to this project just like the caption.
+  const [captureMode, setCaptureMode] = useProjectValue(selectedProjectId, "text");
   const [attachmentMenuOpen, setAttachmentMenuOpen] = useState(false);
-  const [photoFile, setPhotoFile] = useState(null);
-  const [audioFile, setAudioFile] = useState(null);
-  const [textNote, setTextNote] = useState("");
-  const [hint, setHint] = useState("");
-  const [voiceNoteType, setVoiceNoteType] = useState("Observation");
-  const [questionId, setQuestionId] = useState("");
-  const { sessionId, setSessionId, needsSession, rememberedSession } =
-    useCaptureSession(selectedProjectId, sessions, launchSessionId);
-  const [datasetId, setDatasetId] = useState("");
-  const [analysisId, setAnalysisId] = useState("");
-  const [claimId, setClaimId] = useState("");
-  const pendingUpload = useRef(null);
+  const [photoFile, setPhotoFile] = useProjectValue(selectedProjectId, null);
+  const [audioFile, setAudioFile] = useProjectValue(selectedProjectId, null);
+  const [textNote, setTextNote] = useProjectValue(selectedProjectId, "");
+  const [hint, setHint] = useProjectValue(selectedProjectId, "");
+  const [voiceNoteType, setVoiceNoteType] = useProjectValue(selectedProjectId, "Observation");
+  const [questionChoice, setQuestionId] = useProjectValue(selectedProjectId, null);
+  const { sessionId, selectedSessionId, setSessionId, needsSession, rememberedSession } =
+    useCaptureSession(selectedProjectId, sessions, launchSessionId, ownerId);
+  const [datasetId, setDatasetId] = useProjectValue(selectedProjectId, "");
+  const [analysisId, setAnalysisId] = useProjectValue(selectedProjectId, "");
+  const [claimId, setClaimId] = useProjectValue(selectedProjectId, "");
+  const pendingUploads = useRef(new Map());
   const [pendingDrafts, setPendingDrafts] = useState([]);
   const {
     error: noteError,
@@ -170,59 +172,37 @@ function useMobileCapture({
   const autoImportSharesRef = useRef(null);
   // Page details a desktop bookmarklet put in the URL fragment; they prefill
   // the composer and ride along as pointer metadata if the person saves.
-  const [clip, setClip] = useState(null);
+  const [clip, setClip] = useProjectValue(selectedProjectId, null);
   const activeQuestions = useMemo(
     () => questions.filter((question) => question.status === "active"),
     [questions]
   );
+  // The remembered choice is only a default. Clearing it or restoring
+  // a draft takes priority even if the question list arrives later.
+  const preferredQuestion = useMemo(
+    () => readRememberedCaptureContext(selectedProjectId, ownerId).questionId,
+    [selectedProjectId, ownerId]
+  );
+  const rememberedQuestion = questionChoice === null &&
+    activeQuestions.some(question => question.question_id === preferredQuestion);
+  const questionId = questionChoice ?? (rememberedQuestion ? preferredQuestion : "");
+  const [contextConfirmed, setContextConfirmed] = useProjectValue(selectedProjectId, false);
+  const contextCarriedOver = !contextConfirmed && (rememberedQuestion || rememberedSession);
+
   // Keep the typed capture text on the device until it is saved: a phone
   // backgrounding the browser mid-sentence, or a failed save, must not lose
   // the note. Recovery is offered, never applied (see useLocalDraft).
   const composerDraft = useLocalDraft({
     key: selectedProjectId ? `capture-composer:${selectedProjectId}` : "",
     value: photoFile || audioFile ? hint : textNote,
+    // Every field that changes a text submission also starts a new revision.
+    // Keep the original time and ID when restoring an unconfirmed revision.
+    fields: textNote && !photoFile && !audioFile ? {
+      questionId, sessionId: selectedSessionId, datasetId, analysisId, claimId,
+      hint, clip, launchCaptureChannel, lockedCheckpointNoteId,
+    } : null,
     baseline: "",
   });
-  // Entity links belong to one project. On a project switch drop them, then
-  // start from the context this device last captured against for the new
-  // project (or the session a capture link named), once those lists confirm
-  // the ids still exist. Each is applied once, so clearing a field sticks.
-  const [contextCarriedOver, setContextCarriedOver] = useState(false);
-  const rememberedContextRef = useRef({
-    projectId: null,
-    questionId: "",
-    questionApplied: false,
-  });
-  useEffect(() => {
-    const remembered = rememberedContextRef.current;
-    if (remembered.projectId !== selectedProjectId) {
-      const stored = readRememberedCaptureContext(selectedProjectId);
-      rememberedContextRef.current = {
-        projectId: selectedProjectId,
-        questionId: stored.questionId,
-        questionApplied: !stored.questionId,
-      };
-      setQuestionId("");
-      setDatasetId("");
-      setAnalysisId("");
-      setClaimId("");
-      setContextCarriedOver(false);
-    }
-    const current = rememberedContextRef.current;
-    if (
-      !current.questionApplied &&
-      activeQuestions.some((question) => question.question_id === current.questionId)
-    ) {
-      current.questionApplied = true;
-      setQuestionId(current.questionId);
-      setContextCarriedOver(true);
-    }
-  }, [activeQuestions, selectedProjectId]);
-  useEffect(() => {
-    if (rememberedSession) {
-      setContextCarriedOver(true);
-    }
-  }, [rememberedSession, selectedProjectId]);
 
   useEffect(() => {
     let canceled = false;
@@ -305,6 +285,7 @@ function useMobileCapture({
 
   useEffect(() => {
     // Opened by the "Save to Lab Tracker" bookmarklet: prefill, never save.
+    if (!selectedProjectId) return;
     const found = readBookmarkletClip();
     if (!found) {
       return;
@@ -312,7 +293,7 @@ function useMobileCapture({
     clearBookmarkletFragment();
     setClip(found);
     setTextNote(clipComposerText(found));
-  }, []);
+  }, [selectedProjectId, setClip, setTextNote]);
 
   const refreshShareTrust = useCallback(() => {
     setShareTrustState({
@@ -694,7 +675,7 @@ function useMobileCapture({
     });
   }
 
-  function captureMetadata({ kind, bundleId = "", file = null }) {
+  function captureMetadata({ kind, bundleId = "", file = null, savedAt }) {
     // The checkpoint relationship is a retained note target, not client-authored
     // onboarding metadata. `member_onboarding_*` keys are server-reserved.
     const fromClip = kind === "text" && clip;
@@ -705,13 +686,14 @@ function useMobileCapture({
       file,
       hint,
       voiceNoteType,
+      now: Number.isFinite(savedAt) ? () => savedAt : Date.now,
       captureChannel: fromClip ? CAPTURE_CHANNEL.BOOKMARKLET : launchCaptureChannel,
     });
     return fromClip ? { ...metadata, ...clipMetadata(clip) } : metadata;
   }
 
   function clearUploadProgress() {
-    pendingUpload.current = null;
+    pendingUploads.current.delete(selectedProjectId);
   }
 
   function chooseCaptureMode(mode) {
@@ -755,6 +737,23 @@ function useMobileCapture({
     const value = composerDraft.restore();
     if (value !== null) {
       setComposerText(value);
+      const fields = composerDraft.recoveredFields;
+      if (!fields || photoFile || audioFile) return;
+      // A deliberate restore takes precedence over a remembered default.
+      setContextConfirmed(true);
+      const field = name => typeof fields[name] === "string" ? fields[name] : "";
+      setQuestionId(field("questionId"));
+      setSessionId(field("sessionId"));
+      setDatasetId(field("datasetId"));
+      setAnalysisId(field("analysisId"));
+      setClaimId(field("claimId"));
+      setHint(field("hint"));
+      const savedClip = fields.clip;
+      if (savedClip && typeof savedClip.title === "string" && typeof savedClip.url === "string") {
+        setClip(savedClip);
+      } else {
+        setClip(null);
+      }
     }
   }
 
@@ -769,6 +768,7 @@ function useMobileCapture({
 
   function handlePhotoFileChange(event) {
     const file = event.target.files?.[0] || null;
+    event.target.value = "";
     clearUploadProgress();
     setPhotoFile(file);
     if (file) {
@@ -789,7 +789,9 @@ function useMobileCapture({
   }
 
   function handleAudioFileChange(event) {
-    applyAudioFile(event.target.files?.[0] || null);
+    const file = event.target.files?.[0] || null;
+    event.target.value = "";
+    applyAudioFile(file);
   }
 
   // In-page voice notes: record with the browser microphone and treat the
@@ -797,6 +799,7 @@ function useMobileCapture({
   // keep the OS-recorder file input instead.
   const recorder = useAudioRecorder({
     enabled: canWrite,
+    recordingKey: selectedProjectId,
     filenameBase: "voice-note",
     onRecorded: (file) => applyAudioFile(file),
     setFlash,
@@ -918,21 +921,20 @@ function useMobileCapture({
 
   // The server compares both metadata and content on replay. Keep each
   // unsent part, including its original timestamp and ID, until confirmed.
-  function prepareUpload() {
+  function prepareUpload(draftId, savedAt) {
     const targets = currentTargets();
     const context = JSON.stringify([ownerId, selectedProjectId, targets, hint, voiceNoteType]);
-    if (pendingUpload.current?.context === context) {
-      return pendingUpload.current;
-    }
+    const pending = pendingUploads.current.get(selectedProjectId);
+    if (pending?.context === context) return pending;
     const bundleId = captureMode === "bundle" ? newCaptureId() : "";
     const parts = [];
     function addPart(kind, file = null) {
       parts.push({
-        clientCaptureId: newCaptureId(),
+        clientCaptureId: kind === "text" && draftId ? draftId : newCaptureId(),
         projectId: selectedProjectId,
         ownerId,
         targets,
-        metadata: captureMetadata({ kind, bundleId, file }),
+        metadata: captureMetadata({ kind, bundleId, file, savedAt: kind === "text" ? savedAt : null }),
         ...(file ? { fileToUpload: file } : { rawContent: textNote.trim() }),
       });
     }
@@ -945,11 +947,12 @@ function useMobileCapture({
     if (needsText()) {
       addPart("text");
     }
-    pendingUpload.current = { context, parts, queued: false };
-    return pendingUpload.current;
+    const upload = { context, parts, queued: false };
+    pendingUploads.current.set(selectedProjectId, upload);
+    return upload;
   }
 
-  async function uploadCapture() {
+  async function uploadCapture(_event, draftId, savedAt) {
     if (uploadInFlightRef.current || !canWrite) {
       return;
     }
@@ -966,7 +969,7 @@ function useMobileCapture({
     setBusy(true);
     setFlash("", "");
     try {
-      const upload = prepareUpload();
+      const upload = prepareUpload(draftId, savedAt);
       while (upload.parts.length) {
         const [part] = upload.parts;
         if (upload.queued) {
@@ -981,12 +984,12 @@ function useMobileCapture({
         upload.parts.shift();
       }
 
-      writeRememberedCaptureContext(selectedProjectId, { questionId, sessionId });
+      writeRememberedCaptureContext(selectedProjectId, ownerId, { questionId, sessionId });
       // Typing or choosing another attachment starts a new draft. A late
       // response must not erase that draft or navigate away from it.
-      if (pendingUpload.current === upload) {
+      if (pendingUploads.current.get(selectedProjectId) === upload) {
         clearUploadProgress();
-        setContextCarriedOver(false);
+        setContextConfirmed(true);
         setClip(null);
         setPhotoFile(null);
         setAudioFile(null);

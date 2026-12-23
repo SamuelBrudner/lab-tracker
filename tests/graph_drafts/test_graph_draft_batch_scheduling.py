@@ -4,6 +4,7 @@ from datetime import datetime, time, timedelta, timezone
 from typing import Any
 from uuid import UUID, uuid4
 
+import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import select
 
@@ -12,10 +13,12 @@ from lab_tracker.auth import Role
 from lab_tracker.db_models import (
     GraphDraftBatchSettingsModel,
 )
+from lab_tracker.services import graph_draft_batch_policy, graph_draft_scheduling
 from lab_tracker.sqlalchemy_repository_parts.repository import SQLAlchemyLabTrackerRepository
+from tests.graph_drafts.context_helpers import api_datetime
 from tests.support.accounts import register_test_user
-from tests.support.drafts import create_project, stage_note
-from tests.support.drafts_context import api_datetime, process_next_background_run
+from tests.support.concurrent_edits import pending_update
+from tests.support.drafts import create_project, process_next_background_run, stage_note
 from tests.support.drafts_patches import batch_patch
 from tests.support.drafts_providers import FakeBatchDraftClient
 
@@ -184,6 +187,182 @@ def test_batch_cadence_settings_are_user_visible_and_rescheduled(
     assert payload["cadence_minutes"] == 720
     assert payload["run_at_local_time"] == "07:30"
     assert payload["next_run_at"]
+
+
+@pytest.mark.parametrize(
+    "start, zone",
+    [
+        pytest.param("2027-01-04T23:15+00:00", "UTC", id="across-midnight"),
+        pytest.param("2027-11-07T05:15+00:00", "America/New_York", id="repeated-hour"),
+    ],
+)
+def test_hourly_review_keeps_one_hour_between_runs(
+    client, admin_auth_headers, monkeypatch, start, zone
+):
+    project = create_project(client, admin_auth_headers)
+    path = f"/projects/{project}/graph-draft-batch-settings"
+    client.headers.update(admin_auth_headers)
+    now = datetime.fromisoformat(start)
+    monkeypatch.setattr(graph_draft_batch_policy, "utc_now", lambda: now)
+    monkeypatch.setattr(graph_draft_scheduling, "utc_now", lambda: now)
+    client.app.state.graph_draft_client_factory = lambda _: FakeBatchDraftClient(
+        batch_patch(project)
+    )
+    settings = client.patch(
+        path,
+        json={
+            "enabled": True,
+            "cadence_minutes": 60,
+            "run_at_local_time": "18:15",
+            "timezone_name": zone,
+        },
+    )
+    assert settings.status_code == 200, settings.text
+    for _ in range(2):
+        now += timedelta(hours=1)
+        saved = client.get(path).json()["data"]
+        assert api_datetime(saved["next_run_at"]) == now
+        due = client.post("/batches/run-due")
+        assert due.status_code == 200, due.text
+        next_run = client.get(path).json()["data"]["next_run_at"]
+        assert api_datetime(next_run) == now + timedelta(hours=1)
+
+
+@pytest.mark.parametrize(
+    "cadence, local_time, first_due, poll, next_due",
+    [
+        # A Monday poll should keep the weekly Sunday slot across spring forward.
+        (10080, "18:00", "2027-03-07T23:00", "2027-03-08T10:00", "2027-03-14T22:00"),
+        # Skip missed weeks, even when polling after the local start time.
+        (10080, "18:00", "2027-03-07T23:00", "2027-03-23T23:00", "2027-03-28T22:00"),
+        # Polling during the repeated hour must not schedule a second daily review.
+        (1440, "01:30", "2027-11-07T05:30", "2027-11-07T06:00", "2027-11-08T06:30"),
+    ],
+)
+def test_late_poll_preserves_local_review_days(
+    client, admin_auth_headers, monkeypatch, cadence, local_time, first_due, poll, next_due
+):
+    project = create_project(client, admin_auth_headers)
+    path = f"/projects/{project}/graph-draft-batch-settings"
+    client.headers.update(admin_auth_headers)
+    now = datetime.fromisoformat(first_due + "+00:00") - timedelta(minutes=30)
+    monkeypatch.setattr(graph_draft_batch_policy, "utc_now", lambda: now)
+    monkeypatch.setattr(graph_draft_scheduling, "utc_now", lambda: now)
+    client.app.state.graph_draft_client_factory = lambda _: FakeBatchDraftClient(
+        batch_patch(project)
+    )
+    settings = client.patch(
+        path,
+        json={
+            "enabled": True,
+            "cadence_minutes": cadence,
+            "run_at_local_time": local_time,
+            "timezone_name": "America/New_York",
+        },
+    )
+    assert settings.status_code == 200, settings.text
+    assert api_datetime(settings.json()["data"]["next_run_at"]) == datetime.fromisoformat(
+        first_due + "+00:00"
+    )
+    now = datetime.fromisoformat(poll + "+00:00")
+    due = client.post("/batches/run-due")
+    assert due.status_code == 200, due.text
+    saved = client.get(path).json()["data"]
+    assert api_datetime(saved["next_run_at"]) == datetime.fromisoformat(next_due + "+00:00")
+
+
+@pytest.mark.parametrize(
+    "invalid",
+    [
+        {"cadence_minutes": 10**20},
+        {"timezone_name": ""},
+        {"timezone_name": "America//New_York"},
+        {"timezone_name": "Unknown/Zone"},
+        {"run_at_local_time": "1:5"},
+        {"run_at_local_time": "0007:30"},
+        {"run_at_local_time": "24:00"},
+        {"run_at_local_time": "12:60"},
+    ],
+)
+def test_invalid_schedule_keeps_the_previous_settings(client, admin_auth_headers, invalid):
+    project = create_project(client, admin_auth_headers)
+    path = f"/projects/{project}/graph-draft-batch-settings"
+    client.headers.update(admin_auth_headers)
+    saved = client.patch(
+        path, json={"enabled": True, "timezone_name": "UTC", "run_at_local_time": "07:30"}
+    )
+    assert saved.status_code == 200, saved.text
+    response = client.patch(path, json={"cadence_minutes": 60, **invalid})
+    assert response.status_code == 422, response.text
+    assert client.get(path).json()["data"] == saved.json()["data"]
+
+
+@pytest.mark.parametrize(
+    "initial, delayed, revoke",
+    [
+        ({"enabled": True}, {"run_at_local_time": "02:45"}, {"enabled": False}),
+        (
+            {"notification_email": "me@example.org"},
+            {"email_notifications_enabled": True},
+            {"notification_email": None},
+        ),
+    ],
+)
+def test_pending_review_edit_preserves_a_newer_opt_out(
+    client, admin_auth_headers, initial, delayed, revoke
+):
+    project = create_project(client, admin_auth_headers)
+    path = f"/projects/{project}/graph-draft-batch-settings"
+    client.app.state.settings.review_email_enabled = True
+    client.headers.update(admin_auth_headers)
+    assert client.patch(path, json=initial).status_code == 200
+
+    def edit():
+        return client.patch(path, json=delayed)
+
+    with pending_update(client.app.state.db_engine, "graph_draft_batch_settings", edit) as pending:
+        stopped = client.patch(path, json=revoke)
+        assert stopped.status_code == 200, stopped.text
+
+    assert client.get(path).json()["data"] == stopped.json()["data"]
+    assert pending.result().status_code == 409
+
+
+def test_first_notification_save_cannot_restore_a_disabled_project_schedule(
+    client, admin_auth_headers
+):
+    _check_first_notification_save(client, admin_auth_headers)
+
+
+@pytest.mark.postgres
+def test_postgres_project_opt_out_during_first_notification_save(
+    postgres_client, postgres_admin_auth_headers
+):
+    _check_first_notification_save(postgres_client, postgres_admin_auth_headers)
+
+
+def _check_first_notification_save(client, admin_auth_headers):
+    project = create_project(client, admin_auth_headers)
+    path = f"/projects/{project}/graph-draft-batch-settings"
+    default = f"{path}/project-default"
+    client.headers.update(admin_auth_headers)
+    assert client.patch(default, json={"enabled": True}).status_code == 200
+
+    def save_address():
+        return client.patch(path, json={"notification_email": "me@example.org"})
+
+    with pending_update(client.app.state.db_engine, None, save_address) as pending:
+        assert client.patch(default, json={"enabled": False}).status_code == 200
+
+    assert pending.result().status_code == 409
+    settings = client.get(path).json()["data"]
+    assert settings["enabled"] is False
+    assert settings["notification_email"] is None
+    assert save_address().status_code == 200
+    saved = client.get(path).json()["data"]
+    assert saved["notification_email"] == "me@example.org"
+    assert saved["enabled"] is False
+    assert saved["next_run_at"] is None
 
 
 def test_empty_batch_settings_patch_does_not_materialize_default_row(

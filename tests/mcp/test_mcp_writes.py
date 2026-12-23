@@ -7,35 +7,14 @@ import httpx
 import pytest
 
 from lab_tracker import mcp_server
-from lab_tracker.mcp_tools import write
 from tests.support.mcp import (
     GOAL_ID,
     _json_response,
+    call_tool,
     in_process_mcp,
-    mcp_client,
 )
-from tests.support.project_graph import create_project_graph, two_results
-
-
-def test_write_tool_appends_structured_next_action(monkeypatch) -> None:
-    from lab_tracker.mcp_tools import write as write_tools
-
-    class FakeClient:
-        def create_dataset(self, **_kwargs):
-            return {"data": {"dataset_id": "dataset-1"}}
-
-        def close(self) -> None:
-            return None
-
-    monkeypatch.setattr(write_tools, "client_from_env", lambda: FakeClient())
-
-    payload = write_tools.lab_tracker_create_dataset(
-        project_id="project-1",
-        primary_question_id="question-1",
-    )
-
-    assert payload["data"]["dataset_id"] == "dataset-1"
-    assert payload["next_action"]["tool"] == "lab_tracker_create_analysis"
+from tests.support.project_graph import create_project, two_results
+from tests.support.visualizations import create_visualization_context
 
 
 def test_write_tool_returns_structured_api_errors(monkeypatch) -> None:
@@ -146,9 +125,8 @@ def test_create_note_rejects_invalid_status_before_api_request() -> None:
 
 
 @pytest.fixture
-def evidence(client, admin_auth_headers, monkeypatch):
+def evidence(client, admin_auth_headers):
     client.headers.update(admin_auth_headers)
-    monkeypatch.setattr(write, "client_from_env", lambda: mcp_client(client, admin_auth_headers))
     return two_results(client, admin_auth_headers)
 
 
@@ -159,21 +137,28 @@ def _saved(client, response, path, id_key):
     return saved.json()["data"]
 
 
-def test_note_keeps_its_targets_and_scalar_metadata(client, evidence):
+@pytest.mark.feature_reads
+def test_note_keeps_its_targets_and_scalar_metadata(client, evidence, ask):
     project, east, west = evidence
     targets = [
         {"entity_type": "claim", "entity_id": east["claim_id"]},
         {"entity_type": "visualization", "entity_id": west["viz_id"]},
     ]
-    result = write.lab_tracker_create_note(
+    result = ask(
+        "lab_tracker_create_note",
         project_id=project,
         raw_content="Capture",
+        origin="ai_executed",
+        transcribed_text="Incubate at ten degrees",
         status="STAGED",
         targets=targets,
         metadata={"source": "mcp", "trial": 7, "verified": True, "score": 1.5, "rack": "007"},
     )
     note = _saved(client, result, "notes", "note_id")
+    assert note["origin"] == "ai_executed"
     assert note["status"] == "staged"
+    assert note["raw_content"] == "Capture"
+    assert note["transcribed_text"] == "Incubate at ten degrees"
     assert sorted(note["targets"], key=lambda target: target["entity_type"]) == targets
     assert note["metadata"]["rack"] == "007"
     assert note["metadata"]["source"] == "mcp"
@@ -182,17 +167,26 @@ def test_note_keeps_its_targets_and_scalar_metadata(client, evidence):
     assert str(note["metadata"]["verified"]).lower() == "true"
 
 
-def test_new_question_and_dataset_keep_their_distinct_question_links(client, evidence):
+@pytest.mark.feature_reads
+def test_new_question_and_dataset_keep_their_distinct_question_links(
+    client, evidence, ask, admin_auth_headers
+):
     project, east, west = evidence
     parents = [east["question_id"], west["question_id"]]
-    result = write.lab_tracker_create_question(
+    result = ask(
+        "lab_tracker_create_question",
         project_id=project,
         text="What do the results share?",
-        question_type="descriptive",
+        question_type="hypothesis_driven",
+        hypothesis="They share a temperature response.",
         parent_question_ids=parents,
+        origin="user",
         status="active",
     )
     child = _saved(client, result, "questions", "question_id")
+    assert child["origin"] == "user"
+    assert child["text"] == "What do the results share?"
+    assert child["hypothesis"] == "They share a temperature response."
     assert sorted(child["parent_question_ids"]) == sorted(parents)
 
     fields = dict(
@@ -200,12 +194,17 @@ def test_new_question_and_dataset_keep_their_distinct_question_links(client, evi
         primary_question_id=child["question_id"],
         secondary_question_ids=parents,
         status="STAGED",
+        origin="ai_executed",
         commit_manifest={"metadata": {"source": "paper"}},
     )
-    rejected = write.lab_tracker_create_dataset(**fields, commit_hash="wrong")
+    rejected = call_tool(
+        client, admin_auth_headers, "lab_tracker_create_dataset", **fields, commit_hash="wrong"
+    )
     assert "commit_hash" in rejected["error"]["message"]
-    result = write.lab_tracker_create_dataset(**fields)
+    result = ask("lab_tracker_create_dataset", **fields)
+    assert result["next_action"]["tool"] == "lab_tracker_create_analysis"
     dataset = _saved(client, result, "datasets", "dataset_id")
+    assert dataset["origin"] == "ai_executed"
     assert dataset["commit_manifest"]["metadata"]["source"] == "paper"
     assert dataset["commit_hash"]
     assert dataset["status"] == "staged"
@@ -214,61 +213,86 @@ def test_new_question_and_dataset_keep_their_distinct_question_links(client, evi
     )
 
 
-def test_analysis_and_figure_keep_both_links(client, evidence):
+@pytest.mark.feature_reads
+def test_analysis_and_figure_keep_both_links(client, evidence, ask):
     project, east, west = evidence
     datasets = [east["dataset_id"], west["dataset_id"]]
-    result = write.lab_tracker_create_analysis(
+    result = ask(
+        "lab_tracker_create_analysis",
         project_id=project,
         dataset_ids=datasets,
         method_hash="publication:method",
         code_version="v1",
         environment_hash="env-1",
+        origin="ai_executed",
     )
     analysis = _saved(client, result, "analyses", "analysis_id")
+    assert analysis["origin"] == "ai_executed"
     assert sorted(analysis["dataset_ids"]) == sorted(datasets)
     assert analysis["environment_hash"] == "env-1"
     assert analysis["method_hash"] == "publication:method"
     assert analysis["code_version"] == "v1"
 
     claims = [east["claim_id"], west["claim_id"]]
-    result = write.lab_tracker_create_visualization(
+    result = ask(
+        "lab_tracker_create_visualization",
         analysis_id=east["analysis_id"],
         viz_type="figure",
         file_path="plot.png",
         caption="Both results",
         related_claim_ids=claims,
+        origin="ai_executed",
     )
     figure = _saved(client, result, "visualizations", "viz_id")
+    assert figure["origin"] == "ai_executed"
     assert figure["analysis_id"] == east["analysis_id"]
     assert figure["caption"] == "Both results"
     assert figure["file_path"] == "plot.png"
     assert sorted(figure["related_claim_ids"]) == sorted(claims)
 
 
-def test_claim_support_and_the_direction_of_a_claim_link(client, evidence):
+@pytest.mark.feature_reads
+def test_claim_support_and_the_direction_of_a_claim_link(client, evidence, ask):
     project, east, west = evidence
     analyses = [east["analysis_id"], west["analysis_id"]]
-    result = write.lab_tracker_create_claim(
+    result = ask(
+        "lab_tracker_create_claim",
         project_id=project,
         statement="Combined effect",
+        verification_plan="Repeat in a fresh cohort",
+        refuting_outcome="No effect in either group",
+        falsification_criteria="Both estimates below threshold",
         confidence=82.5,
         status="SUPPORTED",
         supported_by_analysis_ids=analyses,
+        answers_question_ids=[east["question_id"]],
+        supported_by_dataset_ids=[west["dataset_id"]],
+        origin="ai_executed",
     )
     claim = _saved(client, result, "claims", "claim_id")
+    assert claim["origin"] == "ai_executed"
+    assert claim["answers_question_ids"] == [east["question_id"]]
+    assert claim["supported_by_dataset_ids"] == [west["dataset_id"]]
     assert claim["status"] == "supported"
     assert claim["confidence"] == 82.5
+    assert claim["verification_plan"] == "Repeat in a fresh cohort"
+    assert claim["refuting_outcome"] == "No effect in either group"
+    assert claim["falsification_criteria"] == "Both estimates below threshold"
     assert sorted(claim["supported_by_analysis_ids"]) == sorted(analyses)
-    result = write.lab_tracker_create_claim(
+    result = ask(
+        "lab_tracker_create_claim",
         project_id=project,
         statement="Interpretation only",
         confidence=55,
     )
     extension = _saved(client, result, "claims", "claim_id")
+    assert extension["origin"] == "user"
     assert extension["status"] == "proposed"
 
     source, target = extension["claim_id"], claim["claim_id"]
-    write.lab_tracker_create_claim_edge(claim_id=source, target_claim_id=target, relation="extends")
+    ask(
+        "lab_tracker_create_claim_edge", claim_id=source, target_claim_id=target, relation="extends"
+    )
     (link,) = client.get(f"/claims/{source}/edges").json()["data"]
     assert (link["claim_id"], link["target_claim_id"], link["relation"]) == (
         source,
@@ -278,20 +302,26 @@ def test_claim_support_and_the_direction_of_a_claim_link(client, evidence):
     assert client.get(f"/claims/{target}/edges").json()["data"] == []
 
 
-def test_goal_keeps_its_reference_and_slots_until_explicitly_changed(client, evidence):
+@pytest.mark.feature_reads
+def test_goal_keeps_its_reference_and_slots_until_explicitly_changed(client, evidence, ask):
     project, east, _ = evidence
     reference = "https://example.invalid/plan"
-    created = write.lab_tracker_create_goal(
+    created = ask(
+        "lab_tracker_create_goal",
         project_id=project,
         goal_type="paper",
         title="Original",
+        origin="ai_executed",
+        attributes={"target_venue": "Journal of Methods"},
         target_date="2030-04-01",
         external_ref=reference,
     )
     goal_id = created["data"]["goal_id"]
     url = "/goals/" + goal_id
+    assert client.get(url).json()["data"]["attributes"] == {"target_venue": "Journal of Methods"}
     for slot in ["Table 1", "Table 2"]:
-        result = write.lab_tracker_link_node_to_goal(
+        result = ask(
+            "lab_tracker_link_node_to_goal",
             goal_id=goal_id,
             entity_type="claim",
             entity_id=east["claim_id"],
@@ -299,14 +329,16 @@ def test_goal_keeps_its_reference_and_slots_until_explicitly_changed(client, evi
             slot=slot,
         )
         assert result.get("data"), result
-    write.lab_tracker_update_goal(goal_id=goal_id, title="Renamed")
+    ask("lab_tracker_update_goal", goal_id=goal_id, title="Renamed")
     saved = client.get(url).json()["data"]
+    assert saved["origin"] == "ai_executed"
     assert saved["title"] == "Renamed"
+    assert saved["attributes"] == {"target_venue": "Journal of Methods"}
     assert saved["target_date"] == "2030-04-01"
     assert saved["external_ref"] == reference
     assert sorted(link["slot"] for link in saved["links"]) == ["Table 1", "Table 2"]
 
-    write.lab_tracker_update_goal(goal_id=goal_id, clear_target_date=True, clear_external_ref=True)
+    ask("lab_tracker_update_goal", goal_id=goal_id, clear_target_date=True, clear_external_ref=True)
     cleared = client.get(url).json()["data"]
     assert cleared["external_ref"] is None
     assert cleared["target_date"] is None
@@ -317,27 +349,28 @@ def test_goal_keeps_its_reference_and_slots_until_explicitly_changed(client, evi
 
 
 @pytest.mark.parametrize("decision", ["committed", "dropped"])
-def test_repeating_a_goal_link_keeps_the_reviewers_decision(client, evidence, decision):
+@pytest.mark.feature_reads
+def test_repeating_a_goal_link_keeps_the_reviewers_decision(client, evidence, ask, decision):
     project, east, _ = evidence
-    goal = write.lab_tracker_create_goal(project_id=project, goal_type="talk", title="Results")
+    goal = ask("lab_tracker_create_goal", project_id=project, goal_type="talk", title="Results")
     goal_id = goal["data"]["goal_id"]
     url = "/goals/" + goal_id
     link = dict(
         goal_id=goal_id, entity_type="question", entity_id=east["question_id"], relation="addresses"
     )
-    initial = write.lab_tracker_link_node_to_goal(**link)["data"]
+    initial = ask("lab_tracker_link_node_to_goal", **link)["data"]
     assert initial["link_status"] == "candidate"
     client.patch(
         url + "/links/" + initial["link_id"], json={"link_status": decision}
     ).raise_for_status()
 
-    replay = write.lab_tracker_link_node_to_goal(**link)
+    replay = ask("lab_tracker_link_node_to_goal", **link)
     assert replay["data"]["link_status"] == decision
     (saved,) = client.get(url).json()["data"]["links"]
     assert saved["link_id"] == initial["link_id"]
     assert saved["link_status"] == decision
 
-    write.lab_tracker_link_node_to_goal(**link, link_status="candidate")
+    ask("lab_tracker_link_node_to_goal", **link, link_status="candidate")
     (changed,) = client.get(url).json()["data"]["links"]
     assert changed["link_status"] == "candidate"
 
@@ -404,8 +437,9 @@ def test_client_update_goal_rejects_value_and_clear_conflicts(
     assert field in str(exc_info.value)
 
 
+@pytest.mark.feature_reads
 def test_visualization_upload_survives_download_and_retry(tmp_path, client, admin_auth_headers):
-    viz_id = create_project_graph(client, admin_auth_headers)["viz_id"]
+    viz_id = create_visualization_context(client, admin_auth_headers)["viz_id"]
     path = tmp_path / "figure.png"
     image = b"\x89PNG\r\n\x1a\n\x00figure-contents\xff"
     path.write_bytes(image)
@@ -522,3 +556,18 @@ def test_create_note_rejects_nested_metadata_before_api_request() -> None:
         client.close()
 
     assert requests == []
+
+
+@pytest.mark.feature_reads
+def test_direct_note_cannot_claim_review_without_a_draft(client, admin_auth_headers, ask):
+    project = create_project(client, admin_auth_headers)
+    result = call_tool(
+        client,
+        admin_auth_headers,
+        "lab_tracker_create_note",
+        project_id=project,
+        raw_content="Not reviewed",
+        origin="ai_suggested",
+    )
+    assert "Allowed origin" in result["error"]["message"]
+    assert ask("lab_tracker_list_notes", project_id=project)["data"] == []

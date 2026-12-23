@@ -90,3 +90,98 @@ test("refactoring a question keeps the chosen parents and moves only the selecte
     expect(note.targets).toEqual([{ entity_type: "question", entity_id: parent }]);
   }
 });
+
+test("a question between two revisions links to both neighbors and explains each change", async ({
+  page, request,
+}, testInfo) => {
+  const { api, question_id } = await workspace(page, request, testInfo, "Question history");
+  async function revise(id, text, reason) {
+    const result = await api.create(`/questions/${id}/refactor`, {
+      reason, replacement: { text, status: "active", question_type: "descriptive" },
+    });
+    return result.replacement_question;
+  }
+  const original = await api.get("/questions/" + question_id);
+  const middle = await revise(question_id, "Was it stable?", "Clarify the conditions.");
+  const latest = await revise(middle.question_id, "What was the change?", "Choose a measure.");
+  const path = authEnabledBaseURL + "/app/questions/";
+  await page.goto(path + middle.question_id);
+  await signIn(page, OWNER);
+  await page.getByText("Refactor history", { exact: true }).click();
+  for (const reason of ["Clarify the conditions.", "Choose a measure."]) {
+    await expect(page.getByText(reason, { exact: true })).toBeVisible();
+  }
+  for (const neighbor of [original, latest]) {
+    await page.getByRole("button", { name: neighbor.text, exact: true }).click();
+    await expect(page).toHaveURL(path + neighbor.question_id);
+    await expect(page.getByText(neighbor.text, { exact: true })).toBeVisible();
+    await page.goBack();
+    await expect(page).toHaveURL(path + middle.question_id);
+  }
+});
+
+test("each recent note opens its own saved text", async ({ page, request }, testInfo) => {
+  const { api, open, project_id } = await workspace(page, request, testInfo, "Recent notes");
+  const notes = [];
+  for (const raw_content of ["Morning readout", "Evening readout"]) {
+    notes.push(await api.create("/notes", { project_id, raw_content }));
+  }
+  await open();
+  for (const note of notes) {
+    const card = page.getByRole("article", { name: note.raw_content, exact: true });
+    await card.getByRole("button", { name: "Open note" }).click();
+    await expect(page).toHaveURL(authEnabledBaseURL + "/app/notes/" + note.note_id);
+    await expect(page.getByText(note.raw_content, { exact: true })).toBeVisible();
+    await page.goBack();
+    await page.getByLabel("Active project").selectOption(project_id);
+  }
+});
+
+test("a late Apply keeps the other day's suggestion out of an empty project", async ({
+  page, request,
+}, testInfo) => {
+  const { api, project_id, open } = await workspace(page, request, testInfo, "Two capture days");
+  const other = await api.create("/projects", { name: "Empty destination" });
+  for (const daysAgo of [1, 2]) {
+    const date = new Date(Date.now() - daysAgo * 86_400_000);
+    for (const minute of [5, 10, 15]) {
+      date.setUTCHours(12, minute, 0, 0);
+      await api.create("/notes", {
+        project_id, raw_content: `Day ${daysAgo}, minute ${minute}`,
+        metadata: { captured_at: date.toISOString() },
+      });
+    }
+  }
+  await open();
+  const apply = page.getByRole("button", { name: "Apply", exact: true });
+  await expect(apply).toHaveCount(2);
+  const created = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  await page.route(authEnabledBaseURL + "/sessions", async route => {
+    const response = await route.fetch();
+    created.resolve(await responseData(response));
+    await release.promise;
+    await route.fulfill({ response });
+  }, { times: 1 });
+  await apply.first().click();
+  const { session_id } = await created.promise;
+  const selected = page.getByLabel("Active project");
+  const empty = page.waitForResponse(authEnabledBaseURL + "/projects/" + other.project_id + "/session-suggestions");
+  const closed = page.waitForResponse(response =>
+    response.url() === authEnabledBaseURL + "/sessions/" + session_id && response.request().method() === "PATCH"
+  );
+  try {
+    await selected.selectOption(other.project_id);
+    expect((await empty).ok()).toBeTruthy();
+    await expect(apply).toHaveCount(0);
+  } finally {
+    release.resolve();
+  }
+  expect((await closed).ok()).toBeTruthy();
+  expect(await api.get("/sessions?project_id=" + project_id)).toMatchObject([{ session_id, status: "closed" }]);
+  expect(await api.get("/sessions?project_id=" + other.project_id)).toEqual([]);
+  await expect(selected).toHaveValue(other.project_id);
+  await expect(page.getByRole("article", { name: "Session suggestions" })).toHaveCount(0);
+  await selected.selectOption(project_id);
+  await expect(apply).toHaveCount(1);
+});

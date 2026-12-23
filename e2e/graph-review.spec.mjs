@@ -23,7 +23,7 @@ test("keeping a corrected decision accepts its evidence and leaves another decis
   const review = page.getByRole("region", { name: "Review triage" });
   await expect(review.getByText("2 decisions need your input")).toBeVisible();
   await review.getByRole("button", { name: "Correct", exact: true }).click();
-  const question = review.locator(".review-proposal").filter({ hasText: "Proposed new question" });
+  const question = review.getByRole("group", { name: /^Proposed new question/ });
   await question.getByText("Edit this proposal", { exact: true }).click();
   const edited = "Does the revised protocol improve yield?";
   await question.getByRole("textbox", { name: "Text", exact: true }).fill(edited);

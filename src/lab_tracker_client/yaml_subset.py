@@ -2,7 +2,7 @@
 
 PyYAML is not a Lab Tracker dependency (not even a transitive one), yet two
 capture paths read YAML: ``lt pipeline dvc`` reads ``dvc.lock`` and the tests
-read the GitHub Action metadata. :func:`load_yaml` uses PyYAML's ``safe_load``
+read the GitHub Action metadata. :func:`load_yaml` uses PyYAML's ``SafeLoader``
 when it happens to be installed and otherwise falls back to
 :func:`parse_yaml_subset`, which reads the block-style subset those files use:
 
@@ -69,7 +69,17 @@ def load_yaml(text: str) -> Any:
     except ImportError:
         return parse_yaml_subset(text)
     try:
-        return module.safe_load(text)
+        loader = module.SafeLoader(text)
+        try:
+            # PyYAML treats on/off and yes/no as booleans, even in mapping
+            # keys. Match the subset reader without changing other loaders.
+            loader.yaml_constructors = {
+                **loader.yaml_constructors,
+                "tag:yaml.org,2002:bool": lambda _loader, node: _resolve_plain(node.value),
+            }
+            return loader.get_single_data()
+        finally:
+            loader.dispose()
     except Exception as exc:  # noqa: BLE001 - PyYAML errors surface as ours.
         raise YamlSubsetError(str(exc)) from exc
 

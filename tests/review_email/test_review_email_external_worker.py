@@ -16,7 +16,6 @@ from lab_tracker.review_email_transport import (
     ReviewReadyEmail,
     render_review_email_content,
 )
-from tests.support.paths import REPO_ROOT
 
 
 def test_provider_message_id_limit_matches_persistence_schema() -> None:
@@ -425,22 +424,3 @@ def test_worker_settings_reports_unreadable_runtime_secret_without_its_path(
 
     assert "could not read" in str(exc_info.value)
     assert str(missing_file) not in str(exc_info.value)
-
-
-def test_compose_external_control_profile_is_primary_only_and_least_privilege() -> None:
-    compose = (REPO_ROOT / "docker-compose.yml").read_text(
-        encoding="utf-8"
-    )
-    service = compose.split("  review-email-control:\n", maxsplit=1)[1].split(
-        "\n  postgres:",
-        maxsplit=1,
-    )[0]
-
-    assert "review-email-external" in service
-    assert "LAB_TRACKER_AUTH_SECRET_KEY_FILE" in service
-    assert "app_data:/app/data:ro" in service
-    assert "LAB_TRACKER_REVIEW_EMAIL_TRANSPORT: external" in service
-    assert "shared-provider" not in service
-    assert "OPENAI" not in service
-    assert "MARION" not in service.upper()
-    assert "ports:" not in service

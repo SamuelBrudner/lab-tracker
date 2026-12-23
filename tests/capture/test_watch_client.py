@@ -22,6 +22,9 @@ from lab_tracker_client.watch import (
     sync_outbox,
     sync_outbox_path,
 )
+from tests.support.capture import download_note, in_process_tracker
+from tests.support.multipart import multipart_fields
+from tests.support.project_graph import two_results
 
 
 def _scan_metadata(event: dict) -> dict:
@@ -650,7 +653,9 @@ def test_draft_retry_on_synced_event_ignores_later_source_changes(tmp_path, monk
 # --- declared targets --------------------------------------------------------
 
 
-def _upload_recorder(uploads: list[bytes], note_id: str):
+def _sync_uploads(config) -> list[dict[str, str]]:
+    uploads = []
+
     def handler(request: httpx.Request) -> httpx.Response:
         if request.method == "GET" and request.url.path == "/notes":
             return _json_response(
@@ -658,16 +663,26 @@ def _upload_recorder(uploads: list[bytes], note_id: str):
                 {"data": [], "meta": {"limit": 200, "offset": 0, "total": 0}},
             )
         if request.method == "POST" and request.url.path == "/notes/upload-file":
-            uploads.append(request.content)
-            return _json_response(201, {"data": {"note_id": note_id}})
+            uploads.append(multipart_fields(request))
+            return _json_response(201, {"data": {"note_id": f"note-{len(uploads)}"}})
         return _json_response(500, {"error": {"message": "unexpected request"}})
 
-    return handler
+    with LabTracker(base_url="http://testserver", transport=httpx.MockTransport(handler)) as lt:
+        assert sync_outbox(lt, config)["errors"] == []
+    return uploads
 
 
-def test_sync_file_event_passes_declared_context_as_targets(tmp_path, monkeypatch) -> None:
+def test_sync_file_event_saves_all_declared_targets(
+    tmp_path, monkeypatch, client, admin_auth_headers
+) -> None:
     monkeypatch.chdir(tmp_path)
-    config = init_config(project_id="project-1")
+    project, chosen, _ = two_results(client, admin_auth_headers)
+    session = client.post(
+        "/sessions",
+        headers=admin_auth_headers,
+        json={"project_id": project, "session_type": "operational"},
+    ).json()["data"]["session_id"]
+    config = init_config(project_id=project)
     inbox = tmp_path / "inbox"
     inbox.mkdir()
     (inbox / "capture.md").write_text("capture text", encoding="utf-8")
@@ -675,56 +690,19 @@ def test_sync_file_event_passes_declared_context_as_targets(tmp_path, monkeypatc
         config,
         mode="files",
         root=inbox,
-        question_id="q-1",
-        session_id="s-1",
-        dataset_ids=["d-1"],
+        question_id=chosen["question_id"],
+        session_id=session,
+        dataset_ids=[chosen["dataset_id"]],
     )
-    uploads: list[bytes] = []
-
-    with LabTracker(
-        base_url="http://testserver",
-        transport=httpx.MockTransport(_upload_recorder(uploads, "note-watch")),
-    ) as lt:
-        summary = sync_outbox(lt, config)
-
-    assert summary["errors"] == []
-    assert len(uploads) == 1
-    body = uploads[0]
-    assert b'name="targets"' in body
-    assert b'"entity_type": "question"' in body
-    assert b'"entity_id": "q-1"' in body
-    assert b'"entity_type": "session"' in body
-    assert b'"entity_id": "s-1"' in body
-    assert b'"entity_type": "dataset"' in body
-    assert b"declared_target_source" in body
-    assert b"explicit" in body
-
-
-def test_manifest_event_passes_declared_targets(tmp_path, monkeypatch) -> None:
-    monkeypatch.chdir(tmp_path)
-    config = init_config(project_id="project-1")
-    run_dir = tmp_path / "outputs" / "run-1"
-    run_dir.mkdir(parents=True)
-    (run_dir / "lab-tracker-evidence.json").write_text(
-        json.dumps({"capture_id": "run-1", "summary": "Decoded held-out trials."}),
-        encoding="utf-8",
-    )
-    scan_watch(config, mode="manifest", root=tmp_path / "outputs", session_id="s-1")
-    uploads: list[bytes] = []
-
-    with LabTracker(
-        base_url="http://testserver",
-        transport=httpx.MockTransport(_upload_recorder(uploads, "note-manifest")),
-    ) as lt:
-        summary = sync_outbox(lt, config)
-
-    assert summary["errors"] == []
-    assert len(uploads) == 1
-    body = uploads[0]
-    assert b'name="targets"' in body
-    assert b'"entity_type": "session"' in body
-    assert b'"entity_id": "s-1"' in body
-    assert b"declared_target_source" in body
+    with in_process_tracker(client, admin_auth_headers) as lt:
+        assert sync_outbox(lt, config)["errors"] == []
+        [saved] = lt.list_notes(project_id=project)
+    assert saved["metadata"]["declared_target_source"] == "explicit"
+    assert sorted((t["entity_type"], t["entity_id"]) for t in saved["targets"]) == [
+        ("dataset", chosen["dataset_id"]),
+        ("question", chosen["question_id"]),
+        ("session", session),
+    ]
 
 
 def test_event_metadata_omits_declared_target_source_without_context(
@@ -734,23 +712,11 @@ def test_event_metadata_omits_declared_target_source_without_context(
     config = init_config(project_id="project-1")
     inbox = tmp_path / "inbox"
     inbox.mkdir()
-    (inbox / "capture.md").write_text("capture text", encoding="utf-8")
+    (inbox / "capture.md").write_text('name="targets" declared_target_source', encoding="utf-8")
     scan_watch(config, mode="files", root=inbox)
-    event = read_event(next(iter(config.outbox_path().glob("*.json"))))
-    uploads: list[bytes] = []
-
-    assert "declared_target_source" not in _scan_metadata(event)
-
-    with LabTracker(
-        base_url="http://testserver",
-        transport=httpx.MockTransport(_upload_recorder(uploads, "note-watch")),
-    ) as lt:
-        summary = sync_outbox(lt, config)
-
-    assert summary["errors"] == []
-    assert len(uploads) == 1
-    assert b'name="targets"' not in uploads[0]
-    assert b"declared_target_source" not in uploads[0]
+    [upload] = _sync_uploads(config)
+    assert "targets" not in upload
+    assert "declared_target_source" not in json.loads(upload["metadata"])
 
 
 def test_sync_outbox_path_drains_an_outbox_without_a_config(tmp_path, monkeypatch) -> None:
@@ -820,60 +786,39 @@ def test_sync_outbox_path_fills_the_project_from_the_checkout_lt_ids(
     assert summary["results"][0]["note_id"] == "note-bound-late"
 
 
-def test_scan_attaches_session_from_link_code_in_path_and_sync_sends_target(
-    tmp_path, monkeypatch
+def test_scan_links_only_the_file_under_the_session_folder(
+    tmp_path, monkeypatch, client, admin_auth_headers
 ) -> None:
     from lab_tracker_client.session_context import encode_session_link_code
 
     monkeypatch.delenv("LAB_TRACKER_SESSION_ID", raising=False)
     monkeypatch.chdir(tmp_path)
-    config = init_config(project_id="project-1")
-    session_id = "3d4f6a1e-9c2b-4a8e-8f01-2b3c4d5e6f70"
-    code = encode_session_link_code(session_id)
-    inbox = tmp_path / "rig2"
-    session_dir = inbox / f"session001_LT-{code}"
-    session_dir.mkdir(parents=True)
-    (session_dir / "trace.md").write_text("bench note", encoding="utf-8")
-    (inbox / "loose.md").write_text("no session here", encoding="utf-8")
-
-    scan_watch(config, mode="files", root=inbox)
-    events = {read_event(path)["source"]["relative_path"]: read_event(path)
-              for path in config.outbox_path().glob("*.json")}
-    linked = events[f"session001_LT-{code}/trace.md"]
-    loose = events["loose.md"]
-    assert linked["context"]["session_id"] == session_id
-    assert linked["source"]["session_source"] == "path"
-    assert loose["context"]["session_id"] is None
-    assert "session_source" not in loose["source"]
-    assert _scan_metadata(linked)["watch_session_id"] == session_id
-    assert _scan_metadata(linked)["watch_session_source"] == "path"
-    # A folder named for the session is a per-capture choice.
-    assert _scan_metadata(linked)["declared_target_source"] == "explicit"
-    assert "declared_target_source" not in _scan_metadata(loose)
-
-    uploads: list[dict] = []
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        if request.method == "GET" and request.url.path == "/notes":
-            return _json_response(
-                200, {"data": [], "meta": {"limit": 200, "offset": 0, "total": 0}}
-            )
-        if request.method == "POST" and request.url.path == "/notes/upload-file":
-            body = request.content.decode("utf-8", errors="replace")
-            uploads.append({"has_targets": 'name="targets"' in body, "body": body})
-            return _json_response(201, {"data": {"note_id": f"note-{len(uploads)}"}})
-        return _json_response(500, {"error": {"message": "unexpected request"}})
-
-    with LabTracker(base_url="http://testserver", transport=httpx.MockTransport(handler)) as lt:
-        summary = sync_outbox(lt, config)
-
-    assert summary["errors"] == []
-    linked_upload = next(item for item in uploads if "bench note" in item["body"])
-    loose_upload = next(item for item in uploads if "no session here" in item["body"])
-    assert linked_upload["has_targets"] is True
-    assert f'"entity_id": "{session_id}"' in linked_upload["body"]
-    assert '"entity_type": "session"' in linked_upload["body"]
-    assert loose_upload["has_targets"] is False
+    with in_process_tracker(client, admin_auth_headers) as lt:
+        project = lt.get_or_create_project(name="Session folders").id
+        session_id = client.post(
+            "/sessions",
+            headers=admin_auth_headers,
+            json={"project_id": project, "session_type": "operational"},
+        ).json()["data"]["session_id"]
+        config = init_config(project_id=project)
+        inbox = tmp_path / "rig2"
+        session_dir = inbox / f"session001_LT-{encode_session_link_code(session_id)}"
+        session_dir.mkdir(parents=True)
+        (session_dir / "trace.md").write_text("bench note", encoding="utf-8")
+        (inbox / "loose.md").write_text("no session here", encoding="utf-8")
+        assert scan_watch(config, mode="files", root=inbox)["errors"] == []
+        assert sync_outbox(lt, config)["errors"] == []
+        notes = {
+            download_note(client, admin_auth_headers, note): note
+            for note in lt.list_notes(project_id=project)
+        }
+    linked, loose = notes[b"bench note"], notes[b"no session here"]
+    assert linked["targets"] == [{"entity_type": "session", "entity_id": session_id}]
+    assert linked["metadata"]["watch_session_id"] == session_id
+    assert linked["metadata"]["watch_session_source"] == "path"
+    assert linked["metadata"]["declared_target_source"] == "explicit"
+    assert loose["targets"] == []
+    assert "declared_target_source" not in loose["metadata"]
 
 
 def test_scan_uses_the_checkout_active_session_when_the_path_names_none(
@@ -922,28 +867,6 @@ class _SessionServer:
         return {"session_id": session_id, "project_id": self.project_id}
 
 
-def _session_uploads(config) -> list[str]:
-    """Sync the outbox and return each upload's targets field ('' when none)."""
-
-    targets: list[str] = []
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        if request.method == "GET" and request.url.path == "/notes":
-            return _json_response(
-                200, {"data": [], "meta": {"limit": 200, "offset": 0, "total": 0}}
-            )
-        if request.method == "POST" and request.url.path == "/notes/upload-file":
-            body = request.content.decode("utf-8", errors="replace")
-            targets.append(body.split('name="targets"', 1)[1] if 'name="targets"' in body else "")
-            return _json_response(201, {"data": {"note_id": f"note-{len(targets)}"}})
-        return _json_response(500, {"error": {"message": "unexpected request"}})
-
-    with LabTracker(base_url="http://testserver", transport=httpx.MockTransport(handler)) as lt:
-        summary = sync_outbox(lt, config)
-    assert summary["errors"] == []
-    return targets
-
-
 def test_an_all_letter_26_character_folder_names_no_session(tmp_path, monkeypatch) -> None:
     """Any 26 base32 letters decode to a UUID; without the LT- prefix such a
     folder must neither override the active session nor claim a session."""
@@ -963,7 +886,8 @@ def test_an_all_letter_26_character_folder_names_no_session(tmp_path, monkeypatc
     event = read_event(next(config.outbox_path().glob("*.json")))
     assert event["context"]["session_id"] is None
     assert "session_source" not in event["source"]
-    assert _session_uploads(config) == [""]
+    [upload] = _sync_uploads(config)
+    assert "targets" not in upload
 
     active_session = "3d4f6a1e-9c2b-4a8e-8f01-2b3c4d5e6f70"
     set_active_session(active_session, client=_SessionServer("project-1"), start=tmp_path)
@@ -996,7 +920,8 @@ def test_active_session_from_another_project_stays_metadata_only(
     metadata = _event_metadata(event, project_id="project-b")
     assert metadata["watch_session_id"] == session_id
     assert "declared_target_source" not in metadata
-    assert _session_uploads(config) == [""]
+    [upload] = _sync_uploads(config)
+    assert "targets" not in upload
 
 
 def test_active_session_without_a_recorded_project_is_unverified(
@@ -1022,7 +947,8 @@ def test_active_session_without_a_recorded_project_is_unverified(
 
     scan_watch(config, mode="files", root=inbox)
 
-    assert _session_uploads(config) == [""]
+    [upload] = _sync_uploads(config)
+    assert "targets" not in upload
     err = capsys.readouterr().err
     assert err.count("recorded without its project") == 1
     assert "lt session use" in err

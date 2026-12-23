@@ -911,6 +911,19 @@ class EvidenceBundleService(BaseService):
             if intent is None:
                 continue
             reused = isinstance(intent, existing_types)
+            if (
+                isinstance(intent, (CreateVisualizationIntent, ExistingVisualizationIntent))
+                and intent.upload_intent is not None
+                and details is not None
+            ):
+                # Persist the file version the command may replace. Replays use
+                # this original plan, even if someone has since edited the figure.
+                asset = None
+                if isinstance(intent, ExistingVisualizationIntent):
+                    asset = self.visualizations.get_visualization(intent.visualization_id).asset
+                details["expected_current_storage_id"] = (
+                    str(asset.storage_id) if asset else "absent"
+                )
             steps.append(
                 EvidenceBundlePlanStep(
                     action="reuse" if reused else "create",

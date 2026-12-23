@@ -3,12 +3,12 @@ from __future__ import annotations
 from typing import cast
 from uuid import UUID
 
-from sqlalchemy import create_engine
 from sqlalchemy.orm import Session
 from sqlalchemy.sql.elements import TextClause
 
 from lab_tracker.sqlalchemy_repository import SQLAlchemyLabTrackerRepository
 from lab_tracker.sqlalchemy_repository_parts import repository as repository_module
+from tests.support.database import create_test_engine
 
 
 class _PostgresDialect:
@@ -213,7 +213,7 @@ def test_project_deletion_guard_uses_the_shared_project_scope() -> None:
 
 
 def test_sqlite_dataset_file_locks_are_no_ops() -> None:
-    engine = create_engine("sqlite+pysqlite:///:memory:", future=True)
+    engine = create_test_engine("sqlite+pysqlite:///:memory:", future=True)
     try:
         with Session(engine) as session:
             repository = SQLAlchemyLabTrackerRepository(session)

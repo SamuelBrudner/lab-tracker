@@ -177,6 +177,36 @@ def test_forced_restore_rejects_unusable_snapshot_and_keeps_data(tmp_path, conte
     assert _read_values(target) == ["keep this"]
 
 
+def test_damaged_live_database_preserves_the_last_backup_and_can_restore_elsewhere(
+    tmp_path, capsys
+):
+    live = tmp_path / "live.db"
+    snapshots = tmp_path / "backups"
+    _write_example_database(live, "last good row")
+    saved = create_sqlite_backup(_sqlite_url(live), backup_dir=snapshots, keep=1).backup_path
+    assert saved is not None
+    damaged = b"unreadable database" * 32
+    live.write_bytes(damaged)
+
+    for command in (
+        ["backup", "--to", str(snapshots), "--keep", "1"],
+        ["restore", str(saved), "--force"],
+    ):
+        with pytest.raises(SystemExit) as error:
+            main([*command, "--database-url", _sqlite_url(live)])
+        assert error.value.code == 1
+        message = capsys.readouterr().err
+        assert str(live.resolve()) in message
+        if command[0] == "restore":
+            assert "--database-url" in message
+        assert live.read_bytes() == damaged
+        assert list(snapshots.iterdir()) == [saved]
+
+    recovered = tmp_path / "recovered.db"
+    main(["restore", str(saved), "--database-url", _sqlite_url(recovered)])
+    assert _read_values(recovered) == ["last good row"]
+
+
 def test_restore_refuses_existing_database_without_force(tmp_path: Path) -> None:
     backup_path = tmp_path / "backup.sqlite3"
     target_path = tmp_path / "target.db"
@@ -353,3 +383,95 @@ def test_backup_and_restore_cli_round_trip(tmp_path: Path, capsys) -> None:
     assert restore_output["restored_path"] == str(restored_path.resolve())
     assert _read_values(restored_path) == ["from-cli"]
     assert _read_values(db_path) == ["from-cli"]
+
+
+@pytest.mark.parametrize("location", ["file:current.db", "file:current%20one.db", "absolute"])
+def test_restore_reopens_the_same_file_as_the_app(tmp_path, monkeypatch, location):
+    from lab_tracker.config import Settings
+    from lab_tracker.db import get_engine
+
+    monkeypatch.chdir(tmp_path)
+    if location == "absolute":
+        location = (tmp_path / "test #1.db").as_uri()
+    url = f"sqlite+pysqlite:///{location}?uri=true&mode=rwc"
+    engine = get_engine(Settings(database_url=url))
+    try:
+        with engine.begin() as conn:
+            conn.exec_driver_sql("CREATE TABLE example (value TEXT)")
+            conn.exec_driver_sql("INSERT INTO example VALUES ('before')")
+            path = Path(conn.exec_driver_sql("PRAGMA database_list").one()[2])
+        saved = create_sqlite_backup(url, backup_dir=tmp_path / "backups", skip_missing=True)
+        assert saved.backup_path and _read_values(saved.backup_path) == ["before"]
+        with engine.begin() as conn:
+            conn.exec_driver_sql("UPDATE example SET value = 'after'")
+        engine.dispose()
+        lock = ProcessLock(database_lock_path(_sqlite_url(path)))
+        assert lock.acquire()
+        try:
+            with pytest.raises(BackupError, match="lock"):
+                restore_sqlite_backup(saved.backup_path, url, force=True)
+        finally:
+            lock.release()
+        assert _read_values(path) == ["after"]
+        restore_sqlite_backup(saved.backup_path, url, force=True)
+        with engine.connect() as conn:
+            assert conn.exec_driver_sql("SELECT value FROM example").scalar_one() == "before"
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.parametrize(
+    "name",
+    ["file::memory:?uri=true", "file:%3Amemory:?uri=true", "file:shared?mode=memory&uri=true"],
+)
+def test_memory_uri_has_no_disk_backup_or_lock(tmp_path, monkeypatch, name):
+    monkeypatch.chdir(tmp_path)
+    url = f"sqlite:///{name}"
+    assert database_lock_path(url) is None
+    with pytest.raises(BackupError, match="file-backed"):
+        create_sqlite_backup(url, backup_dir=tmp_path)
+    assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.parametrize("command", ["backup", "restore"])
+def test_recovery_reports_a_blocked_directory_without_touching_data(tmp_path, capsys, command):
+    source = tmp_path / "live.db"
+    _write_example_database(source, "keep")
+    saved = create_sqlite_backup(_sqlite_url(source), backup_dir=tmp_path / "good").backup_path
+    blocked = tmp_path / "occupied"
+    blocked.write_bytes(b"existing file")
+    args = (
+        ["backup", "--database-url", _sqlite_url(source), "--to", str(blocked)]
+        if command == "backup"
+        else ["restore", str(saved), "--database-url", _sqlite_url(blocked / "target.db")]
+    )
+    with pytest.raises(SystemExit) as error:
+        main(args)
+    assert error.value.code == 1
+    message = capsys.readouterr().err
+    assert f"{command.title()} failed" in message and str(blocked) in message
+    assert "Traceback" not in message
+    assert _read_values(source) == _read_values(saved) == ["keep"]
+    assert blocked.read_bytes() == b"existing file"
+
+
+@pytest.mark.parametrize(
+    "location",
+    [
+        "file://remote/test.db?uri=true",
+        "file:test.db?uri=true&vfs=custom",
+        "file:test.db?uri=maybe",
+        "file:test.db#different?uri=true",
+    ],
+)
+def test_restore_refuses_an_ambiguous_destination_before_writing(tmp_path, monkeypatch, location):
+    monkeypatch.chdir(tmp_path)
+    source = tmp_path / "saved.db"
+    target = tmp_path / "test.db"
+    _write_example_database(source, "backup")
+    _write_example_database(target, "live")
+    with pytest.raises(BackupError):
+        restore_sqlite_backup(source, f"sqlite+pysqlite:///{location}", force=True)
+    assert _read_values(target) == ["live"]
+    assert _read_values(source) == ["backup"]
+    assert set(tmp_path.iterdir()) == {source, target}

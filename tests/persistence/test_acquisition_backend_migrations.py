@@ -3,9 +3,9 @@ from __future__ import annotations
 import pytest
 from alembic import command
 from alembic.script import ScriptDirectory
-from sqlalchemy import create_engine, inspect, text
+from sqlalchemy import inspect, text
 
-from tests.support.database import alembic_config
+from tests.support.database import alembic_config, create_test_engine
 
 _PREVIOUS_REVISION = "0058_data_store_authority_bindings"
 _EXPERIMENT_REVISION = "0059_experiments"
@@ -29,7 +29,7 @@ def _set_database_url(monkeypatch, database_url: str) -> None:
 
 
 def _assert_acquisition_schema(database_url: str) -> None:
-    engine = create_engine(database_url, future=True)
+    engine = create_test_engine(database_url, future=True)
     try:
         inspector = inspect(engine)
         table_names = set(inspector.get_table_names())
@@ -165,7 +165,7 @@ def test_sqlite_acquisition_migrations_round_trip(
     _set_database_url(monkeypatch, database_url)
 
     command.upgrade(config, _PREVIOUS_REVISION)
-    engine = create_engine(database_url, future=True)
+    engine = create_test_engine(database_url, future=True)
     try:
         assert _ACQUISITION_TABLES.isdisjoint(inspect(engine).get_table_names())
     finally:
@@ -174,7 +174,7 @@ def test_sqlite_acquisition_migrations_round_trip(
     command.upgrade(config, _COLLECTION_REVISION)
     _assert_acquisition_schema(database_url)
 
-    engine = create_engine(database_url, future=True)
+    engine = create_test_engine(database_url, future=True)
     try:
         with engine.connect() as connection:
             assert (
@@ -185,7 +185,7 @@ def test_sqlite_acquisition_migrations_round_trip(
         engine.dispose()
 
     command.downgrade(config, _PREVIOUS_REVISION)
-    engine = create_engine(database_url, future=True)
+    engine = create_test_engine(database_url, future=True)
     try:
         assert _ACQUISITION_TABLES.isdisjoint(inspect(engine).get_table_names())
     finally:

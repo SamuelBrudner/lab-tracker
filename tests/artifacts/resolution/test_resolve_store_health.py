@@ -12,7 +12,7 @@ from lab_tracker.git_remote_policy import (
     GitRemotePolicy,
 )
 from lab_tracker.models import StoreKind
-from tests.support.artifact_resolution import (
+from tests.artifacts.resolution.helpers import (
     _GIT_REMOTE,
     _data_store,
 )

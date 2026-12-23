@@ -204,9 +204,10 @@ exit "$status"
 
 `lt pipeline nextflow` reads the full tab-separated trace (any column order; it
 needs `name` and `status`), groups attempts by process and task name, uses
-each task's **last** attempt (a retried
-failure counts as its retry's outcome), counts completed, cached, failed and
-aborted tasks per process, names the failed tasks, and takes the first
+each task's **last** attempt and counts completed, cached, failed and
+aborted tasks per process. The highest numbered `attempt` wins even if the
+rows are out of order. Without attempt numbers, the last row wins.
+The report names the failed tasks and takes the first
 `submit` and last `complete` times when those columns exist. It accounts for
 UTC offsets when a run crosses a clock change. Without
 `--status` the status is `error` if any task's last attempt failed; a
@@ -248,7 +249,8 @@ dvc repro && lt pipeline dvc --status success --fail-silent
 ```
 
 `lt pipeline dvc [--lock dvc.lock]` records each stage's command (bounded and
-credential-scrubbed), params, dependencies and outputs. Pointers carry DVC's
+credential-scrubbed), params, dependencies and outputs. Unquoted stage names
+such as `on` and `off` keep their original spelling. Pointers carry DVC's
 own hash — `md5:<hex>` (a directory's hash ends in `.dir`), or `etag:` /
 `checksum:` for cloud entries — and size; nothing is re-hashed. Outputs are
 every stage's `outs`; declared inputs are the `deps` no stage produces. The

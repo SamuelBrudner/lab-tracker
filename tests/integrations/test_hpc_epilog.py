@@ -117,6 +117,27 @@ def test_failed_submission_writes_no_manifest(tmp_path) -> None:
     assert not (checkout / ".lab-tracker" / "hpc-runs").exists()
 
 
+def test_numeric_banner_does_not_redirect_a_cluster_job(
+    tmp_path, monkeypatch, client, admin_auth_headers
+):
+    with in_process_tracker(client, admin_auth_headers) as tracker:
+        project = tracker.get_or_create_project(name="Cluster jobs").id
+        config, folder, submitted = _submit(
+            tmp_path, project_id=project, job_output="2026\n4242;west"
+        )
+        _enter_job(monkeypatch, folder, SLURM_CLUSTER_NAME="west")
+        epilog_finish(exit_code=0)
+        assert not sync_outbox(tracker, config)["errors"]
+        notes = tracker.list_notes(project_id=project)
+
+    assert sorted(n["metadata"]["hpc_event_type"] for n in notes) == ["finish", "submit"]
+    for note in notes:
+        metadata = note["metadata"]
+        assert metadata["hpc_run_id"] == submitted["run_id"]
+        assert metadata["hpc_job_id"] == "4242"
+        assert metadata["hpc_cluster"] == "west"
+
+
 def test_export_none_job_finds_its_run_and_config_through_the_manifest(
     tmp_path, monkeypatch, capsys
 ) -> None:

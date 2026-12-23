@@ -250,6 +250,7 @@ def _create_batch_graph_draft(
 
 @pytest.fixture()
 def workflow_registry_records(
+    store_grant,
     client: TestClient,
     admin_auth_headers: dict[str, str],
     scoped_project_member,
@@ -453,6 +454,7 @@ def test_store_health_authorizes_before_live_checker(
     assert checked == []
 
 
+@pytest.mark.usefixtures("store_grant")
 def test_store_health_cache_and_admission_preserve_browser_device_and_lpat_scope(
     client: TestClient,
     admin_auth_headers: dict[str, str],
@@ -609,6 +611,7 @@ def test_store_health_cache_and_admission_preserve_browser_device_and_lpat_scope
     assert all(response.headers["Retry-After"] == "1" for response in saturated)
 
 
+@pytest.mark.usefixtures("store_grant")
 def test_project_and_group_inherited_readers_can_use_all_four_variants(
     client: TestClient,
     admin_auth_headers: dict[str, str],
@@ -668,6 +671,7 @@ def test_project_and_group_inherited_readers_can_use_all_four_variants(
         )
 
 
+@pytest.mark.usefixtures("store_grant")
 def test_plain_group_membership_reads_group_store_but_not_project_records(
     client: TestClient,
     admin_auth_headers: dict[str, str],
@@ -798,6 +802,7 @@ def test_exact_variants_preserve_malformed_identifier_statuses(
     assert client.get(path, headers=admin_auth_headers).status_code == expected_status
 
 
+@pytest.mark.usefixtures("store_grant")
 def test_group_store_health_authorizes_before_live_checker(
     client: TestClient,
     admin_auth_headers: dict[str, str],

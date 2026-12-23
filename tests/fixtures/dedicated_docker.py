@@ -1,6 +1,7 @@
 """File-backed Docker stand-in for the dedicated deployment shell scripts.
 
-The database volume uses SQLite so a restore must actually reproduce the data.
+Fast fault tests use SQLite. When the test provides a private PGHOST, run
+the actual PostgreSQL commands with only the network and mounts translated.
 The fixture runs no containers and never contacts a Docker daemon.
 """
 
@@ -18,6 +19,7 @@ image = state / "image"
 paused = state / "paused"
 fault = os.getenv("FAULT")
 args = sys.argv[1:]
+pg_socket = os.getenv("PGHOST")
 
 
 def option(key):
@@ -51,6 +53,9 @@ def compose():
         paused.unlink()
     elif "exec" in args and "pg_dump" in args[-1]:
         assert paused.exists()
+        if pg_socket:
+            subprocess.run(args[args.index("sh"):], check=True)
+            return
         if fault == "dump":
             sys.exit("Dump failed")
         sys.stdout.buffer.write((state / "source.db").read_bytes())
@@ -75,13 +80,25 @@ def restore():
 def run():
     if "--detach" in args:
         (scratch / ("container-" + option("--name"))).touch()
+        if pg_socket:
+            settings = dict(arg.split("=", 1) for arg in args if arg.startswith("POSTGRES_"))
+            user, database = settings["POSTGRES_USER"], settings["POSTGRES_DB"]
+            subprocess.run(["createuser", user], check=True)
+            subprocess.run(["createdb", "-O", user, database], check=True)
+            (state / "restored-name").write_text(database)
     elif "pg_isready" in args:
         if "--host" in args or "-h" in args:
             if bump("tcp_probes") < int(os.getenv("READY_AFTER", "1")):
                 sys.exit(2)
             (state / "ready").touch()
     elif "pg_restore" in args:
-        if "--list" not in args:
+        if pg_socket:
+            command = args[args.index("pg_restore"):]
+            command[-1] = str(mount("/backup") / Path(command[-1]).name)
+            if "--host" in command:
+                command[command.index("--host") + 1] = pg_socket
+            subprocess.run(command, check=True)
+        elif "--list" not in args:
             restore()
     elif "tar" in args and "-czf" in args:
         assert paused.exists() and mount("/data") == scratch / "app-data"
@@ -122,6 +139,9 @@ def docker():
     elif args[0] == "run":
         run()
     elif "psql" in args:
+        if pg_socket:
+            subprocess.run(args[args.index("psql"):], check=True)
+            return
         with closing(sqlite3.connect(scratch / "db")) as db:
             for flag, sql in zip(args, args[1:], strict=False):
                 if flag == "--command":

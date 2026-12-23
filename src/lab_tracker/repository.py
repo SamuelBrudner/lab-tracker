@@ -95,6 +95,12 @@ class EntityRepository(Protocol, Generic[EntityT]):
         """Delete one entity by ID and return the removed value."""
 
 
+class EditableRepository(EntityRepository[EntityT], Protocol):
+    """Modify an existing record only while its saved version still matches."""
+
+    def update_if_current(self, entity: EntityT, *, expected_updated_at: datetime) -> bool: ...
+
+
 class EntityVersionRepository(EntityRepository[EntityVersion], Protocol):
     def claim_statement_times(self, project_id: UUID) -> dict[UUID, datetime]: ...
 
@@ -527,6 +533,9 @@ class ReviewEmailOutboxRepository(Protocol):
     def save(self, entity: ReviewEmailDelivery) -> None:
         """Persist a delivery create/update operation."""
 
+    def finish_claim(self, delivery: ReviewEmailDelivery, *, claim_token: UUID) -> bool:
+        """Record a result only if this worker still owns the delivery."""
+
     def get_by_idempotency_key(
         self,
         idempotency_key: str,
@@ -564,10 +573,10 @@ class LabTrackerRepository(Protocol):
     # focused SQLAlchemy repository can satisfy an ``EntityRepository`` role
     # structurally without inheriting this broad protocol nominally.
     @property
-    def projects(self) -> EntityRepository[Project]: ...
+    def projects(self) -> EditableRepository[Project]: ...
 
     @property
-    def project_groups(self) -> EntityRepository[ProjectGroup]: ...
+    def project_groups(self) -> EditableRepository[ProjectGroup]: ...
 
     @property
     def project_memberships(self) -> EntityRepository[ProjectMembership]: ...
@@ -606,7 +615,7 @@ class LabTrackerRepository(Protocol):
     def notes(self) -> NoteRepository: ...
 
     @property
-    def sessions(self) -> EntityRepository[Session]: ...
+    def sessions(self) -> EditableRepository[Session]: ...
 
     @property
     def acquisition_outputs(self) -> EntityRepository[AcquisitionOutput]: ...
@@ -648,7 +657,7 @@ class LabTrackerRepository(Protocol):
     def graph_change_sets(self) -> GraphChangeSetRepository: ...
 
     @property
-    def graph_draft_batch_settings(self) -> EntityRepository[GraphDraftBatchSettings]: ...
+    def graph_draft_batch_settings(self) -> EditableRepository[GraphDraftBatchSettings]: ...
 
     @property
     def graph_draft_batch_runs(self) -> EntityRepository[GraphDraftBatchRun]: ...

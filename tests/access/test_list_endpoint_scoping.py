@@ -250,20 +250,25 @@ def _create_entity_for_endpoint(
     raise AssertionError(f"Unhandled endpoint case: {endpoint}")
 
 
+PAGED_PROJECT_LISTS = [
+    ("/sessions", "session_id"),
+    ("/datasets", "dataset_id"),
+    ("/analyses", "analysis_id"),
+    ("/claims", "claim_id"),
+    ("/visualizations", "viz_id"),
+    ("/exploration-nodes", "node_id"),
+]
+
+
 @pytest.mark.parametrize(
     ("endpoint", "id_field"),
     [
-        ("/sessions", "session_id"),
-        ("/datasets", "dataset_id"),
-        ("/analyses", "analysis_id"),
-        ("/claims", "claim_id"),
+        *PAGED_PROJECT_LISTS,
         ("/notes", "note_id"),
-        ("/visualizations", "viz_id"),
         ("/goals", "goal_id"),
         ("/batches", "change_set_id"),
         ("/questions", "question_id"),
         ("/experiments", "experiment_id"),
-        ("/exploration-nodes", "node_id"),
         ("/provenance-links", "link_id"),
     ],
 )
@@ -297,3 +302,34 @@ def test_project_scoped_list_endpoints_hide_non_member_project_rows(
     assert returned_ids == [visible_id]
     assert hidden_id not in returned_ids
     assert payload["meta"]["total"] == 1
+
+
+@pytest.mark.parametrize(("endpoint", "id_field"), PAGED_PROJECT_LISTS)
+def test_hidden_rows_neither_take_a_page_nor_count_toward_the_total(
+    client: TestClient,
+    admin_auth_headers: dict[str, str],
+    scoped_project_member,
+    endpoint: str,
+    id_field: str,
+) -> None:
+    def create(project_id: str, label: str) -> str:
+        return _create_entity_for_endpoint(client, admin_auth_headers, project_id, endpoint, label)
+
+    first = create(scoped_project_member.visible_project_id, "first")
+    create(scoped_project_member.hidden_project_id, "private")
+    second = create(scoped_project_member.visible_project_id, "second")
+
+    seen = []
+    for offset, size in enumerate((1, 1, 0)):
+        response = client.get(
+            endpoint,
+            params={"limit": 1, "offset": offset},
+            headers=scoped_project_member.member_headers,
+        )
+        assert response.status_code == 200, response.text
+        page = response.json()
+        assert page["meta"]["total"] == 2
+        assert len(page["data"]) == size
+        seen.extend(row[id_field] for row in page["data"])
+    assert set(seen) == {first, second}
+    assert len(set(seen)) == 2

@@ -3,6 +3,10 @@
 from __future__ import annotations
 
 import ast
+from importlib import import_module
+from inspect import getmembers, isclass
+
+from typing_extensions import get_protocol_members, is_protocol
 
 from tests.support.paths import REPO_ROOT as ROOT
 
@@ -62,19 +66,11 @@ def test_application_consumers_do_not_import_broad_or_concrete_boundaries() -> N
 
 
 def test_local_protocols_do_not_expose_a_repository_escape_hatch() -> None:
-    violations: list[str] = []
-    for relative_path in PORT_MODULES:
-        tree = _tree(relative_path)
-        for class_node in (node for node in tree.body if isinstance(node, ast.ClassDef)):
-            if not any(_base_name(base) == "Protocol" for base in class_node.bases):
-                continue
-            for member in class_node.body:
-                name = getattr(member, "name", None)
-                if name == "repository":
-                    violations.append(
-                        f"{relative_path}:{member.lineno}:{class_node.name}.repository"
-                    )
-    assert violations == []
+    for path in PORT_MODULES:
+        module = import_module(path.removeprefix("src/").removesuffix(".py").replace("/", "."))
+        for name, port in getmembers(module, isclass):
+            if port.__module__ == module.__name__ and is_protocol(port):
+                assert "repository" not in get_protocol_members(port), f"{module.__name__}.{name}"
 
 
 def test_graph_coordinators_do_not_recover_the_broad_base_repository() -> None:

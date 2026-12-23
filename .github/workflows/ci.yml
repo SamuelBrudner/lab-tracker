@@ -68,7 +68,42 @@ jobs:
       - name: Check skill API reference is current
         run: uv run --frozen python scripts/generate_lab_tracker_skill_reference.py --check
       - name: Test
-        run: uv run --frozen pytest -q
+        shell: bash
+        run: |
+          # Only the temporary checkout changes owner. Git and pytest run as the runner.
+          export LAB_TRACKER_TEST_FOREIGN_REPO="$(mktemp -d "$RUNNER_TEMP/git-owner.XXXXXX")"
+          git init -q "$LAB_TRACKER_TEST_FOREIGN_REPO"
+          chmod 755 "$LAB_TRACKER_TEST_FOREIGN_REPO"
+          sudo chown nobody "$LAB_TRACKER_TEST_FOREIGN_REPO"
+          uv run --frozen pytest -q
+
+  sqlite-driver:
+    name: SQLite transaction control
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      - uses: astral-sh/setup-uv@v7
+        with:
+          version: "0.12.18"
+      - run: uv lock --check
+      - run: uv sync --python 3.13 --frozen --extra test
+      - name: Test modern SQLite connections and migrations
+        run: |
+          uv run --frozen pytest -n 0 --no-cov -q tests/persistence -k sqlite --junitxml=sqlite.xml
+          python - <<'PYTHON'
+          from xml.etree import ElementTree
+          required = {
+              "test_sqlite_connection_configuration_allows_a_write_after_a_read",
+              "test_alembic_sqlite_engine_overrides_modern_transaction_mode",
+          }
+          ran = {t.get("name") for t in ElementTree.parse("sqlite.xml").iter("testcase")
+                 if t.find("skipped") is None}
+          if required - ran:
+              raise SystemExit(f"Missing SQLite checks: {sorted(required - ran)}")
+          PYTHON
 
   capture-runtimes:
     name: Plot capture with Matplotlib, R and Octave
@@ -100,6 +135,7 @@ jobs:
           octave-cli --quiet --eval "assert(usejava('jvm'))"
           suites=(tests/capture/test_{display_capture,script_capture,r_autotrack,matlab_offline_queue}.py)
           suites+=(tests/deployment/test_packaging.py::test_wheel_sets_up_r_autotrack_outside_the_checkout)
+          suites+=(tests/deployment/test_packaging.py::test_r_starts_with_autotrack_from_installed_wheel)
           if command -v matlab >/dev/null; then
             suites+=(tests/capture/test_matlab_client_package.py)
           fi
@@ -156,10 +192,16 @@ jobs:
           uv venv "${RUNNER_TEMP}/unlocked"
           uv pip install --python "${RUNNER_TEMP}/unlocked/bin/python" .
       - name: Smoke-test the MCP server and CLI entry points
+        env:
+          LAB_TRACKER_CONFIG_DIR: ${{ runner.temp }}/smoke-profile
+          LAB_TRACKER_BASE_URL: http://127.0.0.1:9
         working-directory: ${{ runner.temp }}
         run: |
           "${RUNNER_TEMP}/unlocked/bin/python" -c "import lab_tracker.mcp_server, lab_tracker.cli, lab_tracker_client.cli"
-          test -x "${RUNNER_TEMP}/unlocked/bin/lt-mcp"
+          "${RUNNER_TEMP}/unlocked/bin/lt" --version
+          "${RUNNER_TEMP}/unlocked/bin/lab-tracker" --version
+          "${RUNNER_TEMP}/unlocked/bin/lab_tracker" --version
+          "${RUNNER_TEMP}/unlocked/bin/python" -I "${GITHUB_WORKSPACE}/scripts/check_mcp_launch.py" "${RUNNER_TEMP}/unlocked/bin/lt-mcp"
 
   docker-image:
     name: Docker image boots under compose
@@ -167,18 +209,27 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
-      - name: Validate the dedicated-instance compose file
-        env:
-          DEDICATED_IMAGE: lab-tracker-dedicated:ci
-        run: >-
-          docker compose
-          --project-directory deployments/dedicated-instance
-          --env-file deployments/dedicated-instance/.env.example
-          --env-file deployments/dedicated-instance/provider/.env.example
-          -f deployments/dedicated-instance/docker-compose.yml
-          config --quiet
       - name: Build the image and start the app with Postgres
         run: docker compose up --build --detach --wait --wait-timeout 300 app
+      - name: Reach the dedicated app through its published port
+        env:
+          DEDICATED_IMAGE: lab-tracker-dedicated:ci
+          DEDICATED_HOST_PORT: "18765"
+        run: |
+          set -euo pipefail
+          docker tag "$(docker compose images -q app)" "$DEDICATED_IMAGE"
+          cd deployments/dedicated-instance
+          dedicated() {
+            docker compose --env-file .env.example --env-file provider/.env.example \
+              -f docker-compose.yml "$@"
+          }
+          trap 'dedicated down --volumes' EXIT
+          dedicated up --detach --wait --wait-timeout 300 app || {
+            dedicated logs --no-color
+            exit 1
+          }
+          curl --fail --silent --show-error --max-time 15 "http://127.0.0.1:${DEDICATED_HOST_PORT}/health" |
+            python3 -c 'import json, sys; sys.exit(json.load(sys.stdin)["status"] != "ok")'
       - name: Check orphan cleanup without Compose init
         run: |
           set -euo pipefail
@@ -284,6 +335,13 @@ jobs:
         run: uv lock --check
       - name: Install Python dependencies
         run: uv sync --frozen --extra test
+      - name: Locate the PostgreSQL tools for the backup round trip
+        run: |
+          tools="$(pg_config --bindir)"
+          for executable in initdb pg_ctl pg_dump pg_restore createdb createuser psql; do
+            test -x "$tools/$executable"
+          done
+          echo "$tools" >> "$GITHUB_PATH"
       - name: Test Postgres integration subset
         env:
           LAB_TRACKER_POSTGRES_TEST_DATABASE_URL: postgresql+psycopg://postgres:postgres@127.0.0.1:5432/postgres
@@ -328,7 +386,7 @@ jobs:
           export LAB_TRACKER_TEST_ORDINARY_MOUNT_ROOT="${ordinary_mount}"
           export LAB_TRACKER_TEST_BIND_MOUNT_ROOT="${bind_mount}"
           # Native cases share this grant; parallel cleanup races enumeration.
-          uv run --frozen pytest -q -n 0 tests/storage/test_posix_pre_follow_local_store_health_helper.py
+          uv run --frozen pytest -q -n 0 tests/storage/posix_health
 
   windows-containment:
     name: Windows containment and registered artifacts
@@ -365,17 +423,22 @@ jobs:
           uv run --frozen pytest -q -n 0 --no-cov
           tests/persistence/test_sqlite_backup.py::test_backup_and_restore_cli_round_trip
           tests/persistence/test_sqlite_backup.py::test_backup_does_not_create_a_missing_database
+          tests/persistence/test_sqlite_backup.py::test_restore_reopens_the_same_file_as_the_app
+          tests/persistence/test_sqlite_backup.py::test_memory_uri_has_no_disk_backup_or_lock
+          tests/persistence/test_sqlite_backup.py::test_restore_refuses_an_ambiguous_destination_before_writing
+      - name: Test offline capture locks and atomic writes on Windows
+        run: uv run --frozen pytest -q -n 0 --no-cov tests/capture/test_outbox.py
       - name: Test Windows registered artifacts and store health
         run: >-
           uv run --frozen pytest -q
           tests/artifacts/resolution
           tests/artifacts/test_context_queries_prepared_resolution.py
-          tests/artifacts/test_external_artifacts_routes.py
+          tests/artifacts/routes
           tests/storage/health
           tests/storage/http
           tests/storage/locators
           tests/storage/windows_health
-          tests/storage/test_data_stores_routes.py
+          tests/storage/routes
           tests/storage/test_git_process.py
           tests/storage/test_local_filesystem_authority.py
           tests/storage/test_local_filesystem_operations.py
@@ -438,5 +501,5 @@ jobs:
           tests/storage/test_local_filesystem_authority.py
           tests/storage/test_local_filesystem_operations.py
           tests/storage/health/test_local_store_health.py
-          tests/storage/test_posix_pre_follow_local_store_health_helper.py
+          tests/storage/posix_health
           tests/deployment/test_packaging.py

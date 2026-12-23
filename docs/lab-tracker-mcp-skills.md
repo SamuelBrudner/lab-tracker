@@ -34,6 +34,10 @@ Restart the MCP connection in your assistant, then run the exact
 The verifier checks the protocol handshake as well as API health and project
 access. Installing MCP 1.x alone does not replace those connection checks.
 
+Restart the MCP server after changing accounts, signing out or switching
+servers. An open session blocks reads and writes if its connection changes.
+Confirm the active account and project before you retry.
+
 `python -m lab_tracker.mcp_server` remains supported for source checkouts and
 manual debugging.
 
@@ -251,9 +255,10 @@ path and rejected. Whatever the declared origin, every write made with an
 
 `lab_tracker_request_graph_draft` asks the server-side model to propose graph
 changes from a staged note (`POST /notes/{note_id}/graph-drafts`, mode
-`graph_context` or `image_only`, optional `user_hint`); the proposal lands in
-the Daily Review queue for a person, unless the project owner's
-delegated-curation grant lets the server apply it first.
+`graph_context` or `image_only`, optional `user_hint`). To check that proposal,
+pass its `change_set_id` to `lab_tracker_get_graph_draft`. The personal queue
+lists batches and omits single-note drafts. A person reviews the proposal
+unless the project owner's delegated-curation grant lets the server apply it first.
 `lab_tracker_run_graph_draft_batch` drafts a project's staged notes now (`POST
 /batches/run-now`) under the same rule. `lab_tracker_list_my_drafts` lists the
 personal queue (`GET /batches?mine=true`) and `lab_tracker_get_graph_draft`
@@ -298,7 +303,8 @@ file exists.
 one result. `dry_run` defaults to `true` and returns a reviewable plan with
 proposed creates, reused records, warnings, and idempotency behavior. Component
 objects use the existing flat MCP shape; an entity ID selects an existing record,
-while create fields request a new one. With `dry_run=false`, a non-blank
+while create fields request a new one. Use a single nonblank ID. If you
+send both names for an ID, they must agree. With `dry_run=false`, a non-blank
 `idempotency_key` is required and the graph records are committed through one
 strict atomic bundle endpoint. Repeating the same request as the same user
 returns the original IDs and keeps any later edits. If someone deleted a
@@ -308,8 +314,11 @@ key with different fields returns `409`. Provide concrete dataset manifest/hash,
 analysis `method_hash`/`code_version`, claim text/confidence, and visualization
 path or upload details. Local visualization files are snapshotted and
 fingerprinted before the atomic command, then uploaded as an explicit
-client-side follow-up; attachment failure cannot roll back an already committed
-graph bundle and is reported as such.
+client-side follow-up. To attach a file, set `upload_file` to the boolean
+`true` and supply `upload_file_path` or `file_path`. If the upload fails, the graph
+records remain saved. Retrying can finish an interrupted upload. If another
+file replaced the original, the tool reports a conflict and keeps the newer
+file. Review that file before requesting a separate replacement.
 
 ## Postgres Runtime
 

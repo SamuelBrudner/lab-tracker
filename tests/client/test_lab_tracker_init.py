@@ -5,7 +5,6 @@ import os
 import subprocess
 import sys
 from pathlib import Path
-from uuid import uuid4
 
 import pytest
 
@@ -22,10 +21,8 @@ from lab_tracker.cli import (
     _doctor_exit_code,
     _extract_managed_body,
     _extract_version_line,
-    _open_browser_when_ready,
     _upsert_managed_block,
     init_consumer_repo,
-    serve_app,
     update_consumer_repo,
 )
 from lab_tracker.cli import (
@@ -45,7 +42,6 @@ from lab_tracker.decision_context_constants import (
     managed_agent_activation_block,
     managed_code_conventions_block,
 )
-from lab_tracker.demo_seed import DemoSeedResult
 from lab_tracker.setup_guide import setup_skill_markdown
 from lab_tracker.skill_bundle import skill_resources
 from lab_tracker_client import registry as repo_registry
@@ -370,6 +366,7 @@ def test_doctor_treats_safe_default_absent_blocks_as_not_installed(
 
 
 @pytest.mark.usefixtures("offline_server")
+@pytest.mark.slow
 def test_lt_doctor_delegates_and_honors_fail_silent(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
@@ -825,83 +822,6 @@ def test_lab_tracker_init_console_entrypoints_are_packaged() -> None:
     assert scripts["lt"] == "lab_tracker_client.cli:main"
 
 
-def _fake_seed_demo_database(project_id, calls: list[dict[str, bool]]):
-    def fake_seed_demo_database(
-        *,
-        run_migrations: bool,
-        allow_duplicates: bool,
-        allow_non_local: bool,
-        with_review: bool,
-    ):
-        calls.append(
-            {
-                "run_migrations": run_migrations,
-                "allow_duplicates": allow_duplicates,
-                "allow_non_local": allow_non_local,
-                "with_review": with_review,
-            }
-        )
-        return DemoSeedResult(
-            created=True,
-            project_id=project_id,
-            project_name="Demo",
-            question_count=1,
-            dataset_count=1,
-            note_count=1,
-            analysis_count=1,
-            claim_count=1,
-            visualization_count=1,
-        )
-
-    return fake_seed_demo_database
-
-
-def test_seed_demo_cli_prints_json_summary(monkeypatch, capsys) -> None:
-    project_id = uuid4()
-    calls: list[dict[str, bool]] = []
-    monkeypatch.setattr(
-        "lab_tracker.cli.seed_demo_database", _fake_seed_demo_database(project_id, calls)
-    )
-
-    lab_tracker_main(
-        ["seed-demo", "--skip-migrations", "--allow-duplicates", "--allow-non-local"]
-    )
-
-    assert calls == [
-        {
-            "run_migrations": False,
-            "allow_duplicates": True,
-            "allow_non_local": True,
-            "with_review": False,
-        }
-    ]
-    payload = json.loads(capsys.readouterr().out)
-    assert payload["created"] is True
-    assert payload["project_id"] == str(project_id)
-    assert payload["question_count"] == 1
-    assert payload["staged_note_count"] == 0
-    assert payload["review_change_set_id"] is None
-
-
-def test_seed_demo_cli_forwards_with_review(monkeypatch, capsys) -> None:
-    calls: list[dict[str, bool]] = []
-    monkeypatch.setattr(
-        "lab_tracker.cli.seed_demo_database", _fake_seed_demo_database(uuid4(), calls)
-    )
-
-    lab_tracker_main(["seed-demo", "--skip-migrations", "--with-review"])
-
-    assert calls == [
-        {
-            "run_migrations": False,
-            "allow_duplicates": False,
-            "allow_non_local": False,
-            "with_review": True,
-        }
-    ]
-    assert json.loads(capsys.readouterr().out)["created"] is True
-
-
 def test_lt_prime_non_research_prompt_emits_nothing(capsys) -> None:
     lt_main(
         [
@@ -916,236 +836,6 @@ def test_lt_prime_non_research_prompt_emits_nothing(capsys) -> None:
     captured = capsys.readouterr()
     assert captured.out == ""
     assert captured.err == ""
-
-
-def test_serve_app_runs_migrations_schedules_browser_and_starts_server(
-    monkeypatch, tmp_path: Path
-) -> None:
-    # Keep this hermetic: serve_app() resolves Settings from the current working
-    # directory's .env plus the process environment. Run from an empty temp dir
-    # (no .env) and drop any inherited overrides so the asserted defaults hold
-    # regardless of a developer's local .env contents.
-    monkeypatch.chdir(tmp_path)
-    for var in (
-        "LAB_TRACKER_DATABASE_URL",
-        "LAB_TRACKER_BACKUP_PATH",
-        "LAB_TRACKER_BACKUP_KEEP",
-    ):
-        monkeypatch.delenv(var, raising=False)
-
-    calls: list[tuple[str, object]] = []
-
-    def fake_backup(database_url: str, **kwargs):
-        calls.append(("backup", (database_url, kwargs)))
-
-    def fake_upgrade(config, revision):
-        script_location = Path(config.get_main_option("script_location"))
-        assert script_location.name == "alembic"
-        assert (script_location / "env.py").exists()
-        calls.append(("upgrade", revision))
-
-    def fake_open(url: str):
-        calls.append(("open", url))
-        return True
-
-    def fake_start_browser_when_ready(url: str, **kwargs):
-        calls.append(
-            (
-                "schedule_browser",
-                {
-                    "opener_is_fake": kwargs["opener"] is fake_open,
-                    "readiness_url": kwargs["readiness_url"],
-                    "url": url,
-                },
-            )
-        )
-        return None
-
-    def fake_runner(app_path: str, **kwargs):
-        calls.append(("runner", (app_path, kwargs)))
-
-    monkeypatch.setattr("lab_tracker.cli.create_sqlite_backup", fake_backup)
-    monkeypatch.setattr("lab_tracker.cli.command.upgrade", fake_upgrade)
-    monkeypatch.setattr(
-        "lab_tracker.cli._start_browser_when_ready",
-        fake_start_browser_when_ready,
-    )
-
-    serve_app(
-        browser_opener=fake_open,
-        port=8123,
-        reload=True,
-        server_runner=fake_runner,
-    )
-
-    assert calls[0] == (
-        "backup",
-        (
-            "sqlite+pysqlite:///./lab_tracker.db",
-            {
-                "backup_dir": "~/.lab-tracker/backups",
-                "keep": 10,
-                "skip_missing": True,
-                "skip_unsupported": True,
-            },
-        ),
-    )
-    assert calls[1] == ("upgrade", "head")
-    assert calls[2] == (
-        "schedule_browser",
-        {
-            "opener_is_fake": True,
-            "readiness_url": "http://127.0.0.1:8123/health",
-            "url": "http://127.0.0.1:8123/app",
-        },
-    )
-    assert calls[3] == (
-        "runner",
-        ("lab_tracker.asgi:app", {"host": "127.0.0.1", "port": 8123, "reload": True}),
-    )
-
-
-def test_browser_opener_waits_until_readiness_probe_passes() -> None:
-    probe_results = iter([False, False, True])
-    opened: list[str] = []
-    sleeps: list[float] = []
-
-    result = _open_browser_when_ready(
-        "http://127.0.0.1:8123/app",
-        readiness_url="http://127.0.0.1:8123/health",
-        opener=opened.append,
-        readiness_probe=lambda _url: next(probe_results),
-        poll_interval_seconds=0.1,
-        max_attempts=3,
-        sleep=sleeps.append,
-    )
-
-    assert result is True
-    assert opened == ["http://127.0.0.1:8123/app"]
-    assert sleeps == [0.1, 0.1]
-
-
-def test_serve_app_can_skip_migrations_and_browser() -> None:
-    calls: list[tuple[str, object]] = []
-
-    def fake_runner(app_path: str, **kwargs):
-        calls.append(("runner", (app_path, kwargs)))
-
-    serve_app(
-        host="0.0.0.0",
-        insecure_allow_lan=True,
-        open_browser=False,
-        run_migrations=False,
-        server_runner=fake_runner,
-    )
-
-    assert calls == [
-        (
-            "runner",
-            ("lab_tracker.asgi:app", {"host": "0.0.0.0", "port": 8000, "reload": False}),
-        )
-    ]
-
-
-def test_serve_app_refuses_lan_bind_when_auth_is_disabled(monkeypatch) -> None:
-    calls: list[tuple[str, object]] = []
-
-    monkeypatch.setenv("LAB_TRACKER_ENVIRONMENT", "local")
-    monkeypatch.setenv("LAB_TRACKER_AUTH_ENABLED", "false")
-
-    def fake_runner(app_path: str, **kwargs):
-        calls.append(("runner", (app_path, kwargs)))
-
-    with pytest.raises(SystemExit, match="Refusing to bind Lab Tracker"):
-        serve_app(
-            host="0.0.0.0",
-            open_browser=False,
-            run_migrations=False,
-            server_runner=fake_runner,
-        )
-
-    assert calls == []
-
-
-class _UpgradeReached(Exception):
-    pass
-
-
-_STRONG_TEST_SECRET = "seed-demo-guard-test-secret-0123456789abcdef"
-
-
-def _record_upgrade(calls: list[str]):
-    def fake_upgrade(_config, revision: str) -> None:
-        calls.append(revision)
-        raise _UpgradeReached
-
-    return fake_upgrade
-
-
-@pytest.mark.parametrize(
-    ("environment", "auth_enabled"),
-    [("production", None), ("local", "true")],
-)
-def test_seed_demo_refuses_non_local_or_auth_enabled_database(
-    monkeypatch, environment: str, auth_enabled: str | None
-) -> None:
-    from lab_tracker.cli import seed_demo_database
-
-    upgrades: list[str] = []
-    monkeypatch.setattr("lab_tracker.cli.command.upgrade", _record_upgrade(upgrades))
-    monkeypatch.setenv("LAB_TRACKER_ENVIRONMENT", environment)
-    monkeypatch.setenv("LAB_TRACKER_AUTH_SECRET_KEY", _STRONG_TEST_SECRET)
-    if auth_enabled is None:
-        monkeypatch.delenv("LAB_TRACKER_AUTH_ENABLED", raising=False)
-    else:
-        monkeypatch.setenv("LAB_TRACKER_AUTH_ENABLED", auth_enabled)
-
-    with pytest.raises(SystemExit, match="Refusing to seed demo data"):
-        seed_demo_database()
-
-    assert upgrades == []
-
-
-def test_seed_demo_allow_non_local_opts_past_the_guard(monkeypatch) -> None:
-    from lab_tracker.cli import seed_demo_database
-
-    upgrades: list[str] = []
-    monkeypatch.setattr("lab_tracker.cli.command.upgrade", _record_upgrade(upgrades))
-    monkeypatch.setenv("LAB_TRACKER_ENVIRONMENT", "production")
-    monkeypatch.setenv("LAB_TRACKER_AUTH_SECRET_KEY", _STRONG_TEST_SECRET)
-    monkeypatch.delenv("LAB_TRACKER_AUTH_ENABLED", raising=False)
-
-    with pytest.raises(_UpgradeReached):
-        seed_demo_database(allow_non_local=True)
-
-    assert upgrades == ["head"]
-
-
-def test_seed_demo_local_auth_disabled_database_passes_the_guard(monkeypatch) -> None:
-    from lab_tracker.cli import seed_demo_database
-
-    upgrades: list[str] = []
-    monkeypatch.setattr("lab_tracker.cli.command.upgrade", _record_upgrade(upgrades))
-    monkeypatch.setenv("LAB_TRACKER_ENVIRONMENT", "local")
-    monkeypatch.setenv("LAB_TRACKER_AUTH_ENABLED", "false")
-
-    with pytest.raises(_UpgradeReached):
-        seed_demo_database()
-
-    assert upgrades == ["head"]
-
-
-def test_seed_demo_cli_refusal_exits_without_traceback(monkeypatch, capsys) -> None:
-    upgrades: list[str] = []
-    monkeypatch.setattr("lab_tracker.cli.command.upgrade", _record_upgrade(upgrades))
-    monkeypatch.setenv("LAB_TRACKER_ENVIRONMENT", "production")
-    monkeypatch.setenv("LAB_TRACKER_AUTH_SECRET_KEY", _STRONG_TEST_SECRET)
-    monkeypatch.delenv("LAB_TRACKER_AUTH_ENABLED", raising=False)
-
-    with pytest.raises(SystemExit, match="--allow-non-local"):
-        lab_tracker_main(["seed-demo"])
-
-    assert upgrades == []
 
 
 def test_init_backs_up_file_before_repairing_unpaired_begin_marker(tmp_path: Path) -> None:

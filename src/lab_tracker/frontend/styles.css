@@ -32,7 +32,7 @@
 
    This tier split is deliberately pixel-identical: every legacy variable below
    resolves to the exact value it held before, and no component rule changed.
-   design-tokens.test.js resolves the var() chains and asserts those values, so
+   design-tokens.spec.mjs checks rendered styles in the browser, so
    an accidental colour shift fails the build rather than the eye.
 
    Scales are derived from values already present in this file rather than

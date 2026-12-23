@@ -252,17 +252,17 @@ def test_decision_context_route_resolves_question_anchor_by_id(
     assert "anchor" in data["questions"][0]["relevance_reasons"]
 
 
-def test_decision_context_route_returns_newest_recent_activity(
+def test_recent_context_follows_the_last_question_edit_and_newest_note(
     client: TestClient,
     admin_auth_headers: dict[str, str],
 ) -> None:
-    project_id = client.post(
-        "/projects",
-        json={"name": "Recent Context Project", "description": ""},
-        headers=admin_auth_headers,
-    ).json()["data"]["project_id"]
-    for text in ["Older recent question", "Newer recent question"]:
-        client.post(
+    client.headers.update(admin_auth_headers)
+    project = client.post("/projects", json={"name": "Recent activity"})
+    assert project.status_code == 201, project.text
+    project_id = project.json()["data"]["project_id"]
+
+    def ask(text: str) -> str:
+        response = client.post(
             "/questions",
             json={
                 "project_id": project_id,
@@ -270,24 +270,39 @@ def test_decision_context_route_returns_newest_recent_activity(
                 "question_type": "descriptive",
                 "status": "active",
             },
-            headers=admin_auth_headers,
         )
+        assert response.status_code == 201, response.text
+        return response.json()["data"]["question_id"]
 
-    response = client.post(
-        "/assistant/decision-context",
-        json={
-            "task_kind": "summary",
-            "query": "unmatched phrase",
-            "project_id": project_id,
-            "limit": 1,
-        },
-        headers=admin_auth_headers,
-    )
+    first = ask("What changed?")
+    second = ask("How much?")
+    for content in ("First run", "Second run"):
+        note = client.post("/notes", json={"project_id": project_id, "raw_content": content})
+        assert note.status_code == 201, note.text
 
-    assert response.status_code == 200
-    questions = response.json()["data"]["questions"]
-    assert [item["text"] for item in questions] == ["Newer recent question"]
-    assert questions[0]["relevance_reasons"] == ["recent_activity"]
+    def recent_context() -> dict:
+        response = client.post(
+            "/assistant/decision-context",
+            json={
+                "task_kind": "summary",
+                "query": "unmatched phrase",
+                "project_id": project_id,
+                "limit": 1,
+            },
+        )
+        assert response.status_code == 200, response.text
+        return response.json()["data"]
+
+    before = recent_context()
+    assert [row["question_id"] for row in before["questions"]] == [second]
+    assert [row["raw_content"] for row in before["notes"]] == ["Second run"]
+
+    edited = client.patch(f"/questions/{first}", json={"text": "What changed after the run?"})
+    assert edited.status_code == 200, edited.text
+    after = recent_context()
+    assert [row["question_id"] for row in after["questions"]] == [first]
+    assert after["questions"][0]["text"] == "What changed after the run?"
+    assert after["questions"][0]["relevance_reasons"] == ["recent_activity"]
 
 
 def test_decision_context_route_returns_newest_search_match(

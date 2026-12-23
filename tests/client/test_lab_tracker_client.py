@@ -24,6 +24,7 @@ from lab_tracker_client.client import (
     validate_declared_target_source,
 )
 from tests.support.capture import download_note, in_process_tracker
+from tests.support.multipart import multipart_fields
 
 
 def _json_response(status_code: int, payload: dict) -> httpx.Response:
@@ -993,14 +994,14 @@ def test_validate_declared_target_source_rejects_unknown() -> None:
         validate_declared_target_source("bogus")
 
 
-def _evidence_upload_handler(seen: list[bytes]):
+def _evidence_upload_handler(seen: list[dict[str, str]]):
     def handler(request: httpx.Request) -> httpx.Response:
         if request.method == "GET" and request.url.path == "/notes":
             return _json_response(
                 200, {"data": [], "meta": {"limit": 200, "offset": 0, "total": 0}}
             )
         if request.method == "POST" and request.url.path == "/notes/upload-file":
-            seen.append(request.content)
+            seen.append(multipart_fields(request))
             return _json_response(
                 201, {"data": {"note_id": "note-targeted", "project_id": "project-1"}}
             )
@@ -1012,7 +1013,7 @@ def _evidence_upload_handler(seen: list[bytes]):
 def test_import_evidence_file_posts_declared_targets_as_multipart_field(tmp_path) -> None:
     evidence_path = tmp_path / "bench.md"
     evidence_path.write_text("bench observation", encoding="utf-8")
-    seen: list[bytes] = []
+    seen: list[dict[str, str]] = []
 
     with LabTracker(
         base_url="http://testserver", transport=httpx.MockTransport(_evidence_upload_handler(seen))
@@ -1025,18 +1026,17 @@ def test_import_evidence_file_posts_declared_targets_as_multipart_field(tmp_path
         )
 
     assert result.action == "imported"
-    assert len(seen) == 1
-    body = seen[0]
-    assert b'name="targets"' in body
-    assert b'"entity_type": "question"' in body
-    assert b'"entity_id": "q-1"' in body
-    assert b'"entity_type": "dataset"' in body
+    [form] = seen
+    assert json.loads(form["targets"]) == [
+        {"entity_type": "question", "entity_id": "q-1"},
+        {"entity_type": "dataset", "entity_id": "d-1"},
+    ]
 
 
 def test_import_evidence_file_without_targets_omits_the_field(tmp_path) -> None:
     evidence_path = tmp_path / "bench.md"
     evidence_path.write_text("bench observation", encoding="utf-8")
-    seen: list[bytes] = []
+    seen: list[dict[str, str]] = []
 
     with LabTracker(
         base_url="http://testserver", transport=httpx.MockTransport(_evidence_upload_handler(seen))
@@ -1048,5 +1048,5 @@ def test_import_evidence_file_without_targets_omits_the_field(tmp_path) -> None:
         )
 
     assert result.action == "imported"
-    assert len(seen) == 1
-    assert b'name="targets"' not in seen[0]
+    [form] = seen
+    assert "targets" not in form

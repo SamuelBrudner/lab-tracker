@@ -1,4 +1,5 @@
 import os
+import subprocess
 from types import SimpleNamespace
 
 import pytest
@@ -113,26 +114,29 @@ def test_build_git_environment_none_removes_ambient_protocol(
     assert "GIT_ALLOW_PROTOCOL" not in env
 
 
-def test_git_http_config_denies_redirects_generically_and_for_exact_https_url() -> None:
-    approved = parse_git_remote_address("https://example.com/org/repo.git")
+@pytest.mark.parametrize(
+    "remote", ["https://example.com/org/repo.git", "git@example.com:org/repo.git"]
+)
+def test_git_redirects_are_disabled_even_with_conflicting_defaults(tmp_path, remote):
+    approved = parse_git_remote_address(remote)
     assert approved is not None
+    config = ["-c", "http.followRedirects=true"]
+    if remote.startswith("https://"):
+        config.extend(["-c", f"http.{remote}.followRedirects=true"])
 
-    assert git_http_config_args(approved) == [
-        "-c",
-        "http.followRedirects=false",
-        "-c",
-        "http.https://example.com/org/repo.git.followRedirects=false",
-    ]
-
-
-def test_git_http_config_uses_only_generic_redirect_denial_for_ssh() -> None:
-    approved = parse_git_remote_address("git@example.com:org/repo.git")
-    assert approved is not None
-
-    assert git_http_config_args(approved) == [
-        "-c",
-        "http.followRedirects=false",
-    ]
+    for url in ("https://example.com/org/repo.git", "https://other.example.com/repo"):
+        # Ask Git for the effective value without contacting either remote.
+        result = subprocess.run(
+            [
+                "git", *config, *git_http_config_args(approved),
+                "config", "--get-urlmatch", "http.followRedirects", url,
+            ],
+            cwd=tmp_path,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        assert result.stdout.strip() == "false"
 
 
 def test_run_git_command_passes_shared_deadline_environment_and_bounds() -> None:

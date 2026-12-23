@@ -5,7 +5,6 @@ from uuid import uuid4
 
 from fastapi.testclient import TestClient
 
-from lab_tracker.auth import Role
 from lab_tracker.models import (
     ClaimRelation,
     EntityType,
@@ -28,7 +27,12 @@ from lab_tracker.project_graph import (
 )
 from lab_tracker.schemas import ProjectGraphEdge, ProjectGraphNode, ProjectGraphRead
 from lab_tracker.vocabulary import TERMS
-from tests.support.project_graph import create_project_graph
+from tests.support.project_graph import (
+    create_evidence_graph,
+    create_project_graph,
+    create_question_lineage,
+)
+from tests.support.visualizations import create_visualization_context
 
 
 def _ids(items: list[dict[str, object]]) -> set[str]:
@@ -74,19 +78,6 @@ class _QuestionsOnlyGraphRepository:
 
     def query_sessions(self, **_):
         raise AssertionError("questions view should not query sessions")
-
-
-def _auth_headers(client: TestClient, *, role: Role = Role.VIEWER) -> dict[str, str]:
-    username = f"graph-user-{uuid4().hex[:8]}"
-    password = "secret"
-    client.app.state.auth_service.register_user(
-        username=username,
-        password=password,
-        role=role,
-    )
-    login = client.post("/auth/login", json={"username": username, "password": password})
-    assert login.status_code == 200
-    return {"Authorization": f"Bearer {login.json()['data']['access_token']}"}
 
 
 def test_project_graph_questions_view_only_queries_questions():
@@ -270,7 +261,14 @@ def test_project_graph_questions_view_contains_question_edges(
     client: TestClient,
     admin_auth_headers: dict[str, str],
 ):
-    ids = create_project_graph(client, admin_auth_headers)
+    ids = create_question_lineage(client, admin_auth_headers)
+    # A linked dataset must stay out of the questions-only view.
+    dataset = client.post(
+        "/datasets",
+        json={"project_id": ids["project_id"], "primary_question_id": ids["child_question_id"]},
+        headers=admin_auth_headers,
+    )
+    assert dataset.status_code == 201, dataset.text
 
     response = client.get(
         f"/projects/{ids['project_id']}/graph?view=questions",
@@ -388,7 +386,7 @@ def test_project_graph_goal_link_edge_ids_preserve_slot_distinct_links(
     client: TestClient,
     admin_auth_headers: dict[str, str],
 ):
-    ids = create_project_graph(client, admin_auth_headers)
+    ids = create_evidence_graph(client, admin_auth_headers)
     second_slotted = client.post(
         f"/goals/{ids['goal_id']}/links",
         json={
@@ -631,7 +629,7 @@ def test_project_graph_mermaid_export_is_stable_and_escaped(
     client: TestClient,
     admin_auth_headers: dict[str, str],
 ):
-    ids = create_project_graph(client, admin_auth_headers)
+    ids = create_question_lineage(client, admin_auth_headers)
 
     response = client.get(
         f"/projects/{ids['project_id']}/graph/mermaid?view=questions",
@@ -687,9 +685,10 @@ def test_mermaid_labels_use_entity_codes_mermaid_understands():
 def test_project_graph_routes_are_opaque_to_outsiders_but_require_authentication(
     client: TestClient,
     admin_auth_headers: dict[str, str],
+    viewer_user,
 ):
-    ids = create_project_graph(client, admin_auth_headers)
-    viewer_headers = _auth_headers(client, role=Role.VIEWER)
+    ids = create_question_lineage(client, admin_auth_headers)
+    viewer_headers = viewer_user.headers
     missing_project_id = uuid4()
 
     graph_response = client.get(
@@ -750,30 +749,34 @@ def test_graph_overview_includes_coverage_block(
     client: TestClient,
     admin_auth_headers: dict[str, str],
 ):
-    ids = create_project_graph(client, admin_auth_headers)
-    extra = client.post(
-        "/notes",
-        json={"project_id": ids["project_id"], "raw_content": "Extra staged capture"},
-        headers=admin_auth_headers,
-    )
-    assert extra.status_code == 201
-    set_aside = client.post(
-        "/notes",
-        json={"project_id": ids["project_id"], "raw_content": "Set aside without review"},
-        headers=admin_auth_headers,
-    ).json()["data"]["note_id"]
+    project = client.post("/projects", headers=admin_auth_headers, json={"name": "Coverage"})
+    assert project.status_code == 201, project.text
+    project_id = project.json()["data"]["project_id"]
+
+    def capture(content: str) -> str:
+        note = client.post(
+            "/notes",
+            json={"project_id": project_id, "raw_content": content},
+            headers=admin_auth_headers,
+        )
+        assert note.status_code == 201, note.text
+        return note.json()["data"]["note_id"]
+
+    capture("First unreviewed note")
+    capture("Extra staged capture")
+    set_aside = capture("Set aside without review")
     archived = client.post(f"/notes/{set_aside}/archive", headers=admin_auth_headers)
     assert archived.status_code == 200
 
     response = client.get(
-        f"/projects/{ids['project_id']}/graph/overview",
+        f"/projects/{project_id}/graph/overview",
         headers=admin_auth_headers,
     )
 
     assert response.status_code == 200, response.text
     coverage = response.json()["data"]["coverage"]
-    assert coverage["project_id"] == ids["project_id"]
-    # The fixture's staged note plus the extra one; the archived note is set aside.
+    assert coverage["project_id"] == project_id
+    # The two staged notes count. The archived note is set aside.
     assert coverage["unreviewed_count"] == 2
     assert coverage["oldest_unreviewed_at"] is not None
     assert coverage["unplaced_count"] == 0
@@ -861,17 +864,35 @@ def test_graph_neighborhood_project_mismatch_is_opaque(
     client: TestClient,
     admin_auth_headers: dict[str, str],
 ):
-    ids = create_project_graph(client, admin_auth_headers)
-    other_project_id = client.post(
+    project = client.post("/projects", headers=admin_auth_headers, json={"name": "Original"})
+    assert project.status_code == 201, project.text
+    claim = client.post(
+        "/claims",
+        headers=admin_auth_headers,
+        json={
+            "project_id": project.json()["data"]["project_id"],
+            "statement": "Linked only to the original project",
+            "confidence": 60,
+        },
+    )
+    assert claim.status_code == 201, claim.text
+    claim_id = claim.json()["data"]["claim_id"]
+    neighborhood = f"/graph/neighborhood/claim/{claim_id}"
+    original = client.get(
+        f"/projects/{project.json()['data']['project_id']}{neighborhood}",
+        headers=admin_auth_headers,
+    )
+    assert original.status_code == 200, original.text
+    assert original.json()["data"]["anchor"]["id"] == f"claim:{claim_id}"
+    other = client.post(
         "/projects",
         json={"name": "Other graph"},
         headers=admin_auth_headers,
-    ).json()["data"]["project_id"]
-
-    response = client.get(
-        f"/projects/{other_project_id}/graph/neighborhood/claim/{ids['claim_id']}",
-        headers=admin_auth_headers,
     )
+    assert other.status_code == 201, other.text
+    other_project_id = other.json()["data"]["project_id"]
+
+    response = client.get(f"/projects/{other_project_id}{neighborhood}", headers=admin_auth_headers)
 
     assert response.status_code == 404
     assert response.json()["error"]["message"] == "Project does not exist."
@@ -1016,7 +1037,7 @@ def test_graph_search_covers_all_types_ranking_pagination_unicode_and_snippets(
     assert note.status_code == 201
     unicode_result = client.get(
         f"/projects/{ids['project_id']}/graph/search",
-        params={"q": "Δresponse", "entity_types": "note"},
+        params={"q": "δresponse", "entity_types": "note"},
         headers=admin_auth_headers,
     ).json()["data"]["items"][0]
     assert "Δresponse" in unicode_result["snippet"]
@@ -1216,7 +1237,7 @@ def test_graph_search_exact_hash_returns_every_carrier_in_project(
     client: TestClient,
     admin_auth_headers: dict[str, str],
 ):
-    ids = create_project_graph(client, admin_auth_headers)
+    ids = create_visualization_context(client, admin_auth_headers)
     content = b"\x89PNG\r\n\x1a\nshared-evidence-bytes"
     content_hash = hashlib.sha256(content).hexdigest()
     carriers = _carriers_of(

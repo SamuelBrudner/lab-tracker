@@ -1,8 +1,13 @@
 from __future__ import annotations
 
+import json
 import os
+import shutil
 import subprocess
 
+import pytest
+
+from tests.deployment.compose_helpers import compose_command
 from tests.support.paths import REPO_ROOT
 
 DEPLOYMENT_ROOT = REPO_ROOT / "deployments" / "dedicated-instance"
@@ -13,54 +18,90 @@ def _deployment_text(relative_path: str) -> str:
     return (DEPLOYMENT_ROOT / relative_path).read_text(encoding="utf-8")
 
 
-def test_dedicated_compose_is_parameterized_and_injects_one_provider() -> None:
-    compose = COMPOSE_PATH.read_text(encoding="utf-8")
-
-    assert "name: ${DEDICATED_COMPOSE_PROJECT_NAME:?" in compose
-    assert "image: ${DEDICATED_IMAGE:?" in compose
-    assert "\n    build:" not in compose
-    assert '"127.0.0.1:${DEDICATED_HOST_PORT:?' in compose
-    assert "LAB_TRACKER_APP_NAME: ${DEDICATED_APP_NAME:?" in compose
-    assert "LAB_TRACKER_PUBLIC_BASE_URL: ${DEDICATED_PUBLIC_BASE_URL:?" in compose
-    assert "${DEDICATED_POSTGRES_USER:?" in compose
-    assert "${DEDICATED_POSTGRES_DB:?" in compose
-    assert "${DEDICATED_POSTGRES_PASSWORD:?" in compose
-    assert "LAB_TRACKER_GRAPH_DRAFT_PROVIDER: openai" in compose
-    assert compose.count("LAB_TRACKER_OPENAI_API_KEY:") == 1
-    assert "LAB_TRACKER_OPENAI_API_KEY: ${DEDICATED_OPENAI_API_KEY:?" in compose
-    assert "LAB_TRACKER_OPENAI_MODEL: ${DEDICATED_OPENAI_MODEL:?" in compose
-    assert (
-        "LAB_TRACKER_OPENAI_REASONING_EFFORT: "
-        "${DEDICATED_OPENAI_REASONING_EFFORT:?"
-    ) in compose
-    assert (
-        "LAB_TRACKER_OPENAI_REASONING_MODE: "
-        "${DEDICATED_OPENAI_REASONING_MODE:?"
-    ) in compose
-    assert (
-        "LAB_TRACKER_OPENAI_TIMEOUT_SECONDS: "
-        "${DEDICATED_OPENAI_TIMEOUT_SECONDS:?"
-    ) in compose
-    assert "\n    env_file:" not in compose
-    assert "LAB_TRACKER_ANTHROPIC_API_KEY" not in compose
-    assert "LAB_TRACKER_GOOGLE_API_KEY" not in compose
-    assert "- app_data:/app/data" in compose
-    assert "- postgres_data:/var/lib/postgresql/data" in compose
+@pytest.mark.docker
+def test_dedicated_compose_is_parameterized_and_injects_one_provider(tmp_path) -> None:
+    # Resolve only copies of the public template and examples. Neither an
+    # operator's .env nor a shell override should reach this configuration.
+    template = tmp_path / COMPOSE_PATH.name
+    shutil.copyfile(COMPOSE_PATH, template)
+    deployment = tmp_path / "deployment.env"
+    provider = tmp_path / "provider.env"
+    deployment.write_text(_deployment_text(".env.example"))
+    provider.write_text(_deployment_text("provider/.env.example"))
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("DEDICATED_", "COMPOSE_"))}
+    env.update(
+        DEDICATED_IMAGE="trial:local",
+        DEDICATED_COMPOSE_PROJECT_NAME="trial-instance",
+        DEDICATED_HOST_PORT="18765",
+        DEDICATED_APP_NAME="Trial",
+        DEDICATED_PUBLIC_BASE_URL="https://trial.invalid",
+        DEDICATED_POSTGRES_USER="trialuser",
+        DEDICATED_POSTGRES_PASSWORD="test-only",
+        DEDICATED_POSTGRES_DB="trialdb",
+        DEDICATED_OPENAI_API_KEY="trial-key",
+        DEDICATED_OPENAI_MODEL="trial-model",
+        DEDICATED_OPENAI_REASONING_EFFORT="high",
+        DEDICATED_OPENAI_REASONING_MODE="standard",
+        DEDICATED_OPENAI_TIMEOUT_SECONDS="85",
+    )
+    result = subprocess.run(
+        [
+            *compose_command(),
+            "--env-file",
+            deployment,
+            "--env-file",
+            provider,
+            "-f",
+            template,
+            "config",
+            "--format",
+            "json",
+        ],
+        cwd=tmp_path,
+        env=env,
+        text=True,
+        capture_output=True,
+        timeout=30,
+    )
+    assert result.returncode == 0, result.stderr
+    config = json.loads(result.stdout)
+    assert config["name"] == "trial-instance"
+    app = config["services"]["app"]
+    database = config["services"]["postgres"]
+    assert app["image"] == "trial:local" and "build" not in app
+    assert app["init"] is True
+    [binding] = app["ports"]
+    assert binding["host_ip"] == "127.0.0.1"
+    assert int(binding["published"]) == 18765
+    assert binding["target"] == 8000 and binding["protocol"] == "tcp"
+    settings = app["environment"]
+    assert settings["LAB_TRACKER_APP_NAME"] == "Trial"
+    assert settings["LAB_TRACKER_PUBLIC_BASE_URL"] == "https://trial.invalid"
+    assert settings["LAB_TRACKER_GRAPH_DRAFT_PROVIDER"] == "openai"
+    assert {k: v for k, v in settings.items() if k.endswith("_API_KEY")} == {
+        "LAB_TRACKER_OPENAI_API_KEY": "trial-key"
+    }
+    for option in ("MODEL", "REASONING_EFFORT", "REASONING_MODE", "TIMEOUT_SECONDS"):
+        assert settings[f"LAB_TRACKER_OPENAI_{option}"] == env[f"DEDICATED_OPENAI_{option}"]
+    assert settings["LAB_TRACKER_DATABASE_URL"] == (
+        "postgresql+psycopg://trialuser:test-only@postgres:5432/trialdb"
+    )
+    for option in ("USER", "PASSWORD", "DB"):
+        assert database["environment"][f"POSTGRES_{option}"] == env[f"DEDICATED_POSTGRES_{option}"]
+    for service, target in ((app, "/app/data"), (database, "/var/lib/postgresql/data")):
+        [volume] = [v for v in service["volumes"] if v["target"] == target]
+        assert volume["type"] == "volume" and volume["source"] in config["volumes"]
 
 
 def test_examples_and_build_exclusions_are_generic() -> None:
-    dockerignore = set(
-        (REPO_ROOT / ".dockerignore").read_text(encoding="utf-8").splitlines()
-    )
+    dockerignore = set((REPO_ROOT / ".dockerignore").read_text(encoding="utf-8").splitlines())
     assert "/backups" in dockerignore
     assert "/deployments/dedicated-instance/.env" in dockerignore
     assert "/deployments/dedicated-instance/provider/.env" in dockerignore
 
     deployment_example = _deployment_text(".env.example")
     assert "DEDICATED_APP_NAME=dedicated-lab-tracker" in deployment_example
-    assert "DEDICATED_PUBLIC_BASE_URL=https://lab-tracker.example.org" in (
-        deployment_example
-    )
+    assert "DEDICATED_PUBLIC_BASE_URL=https://lab-tracker.example.org" in (deployment_example)
     assert "DEDICATED_POSTGRES_DB=example_lab_tracker" in deployment_example
     assert "replace-with-existing-url-safe-database-password" in deployment_example
     assert "DEDICATED_OPENAI_MODEL=" in deployment_example
@@ -95,10 +136,19 @@ def test_deployment_material_has_no_private_instance_identifiers() -> None:
     # operator credentials and private runtime configuration from this checkout.
     paths = subprocess.run(
         [
-            "git", "ls-files", "--cached", "--others", "--exclude-standard", "-z",
-            "--", str(DEPLOYMENT_ROOT.relative_to(REPO_ROOT)),
+            "git",
+            "ls-files",
+            "--cached",
+            "--others",
+            "--exclude-standard",
+            "-z",
+            "--",
+            str(DEPLOYMENT_ROOT.relative_to(REPO_ROOT)),
         ],
-        cwd=REPO_ROOT, check=True, capture_output=True, text=True,
+        cwd=REPO_ROOT,
+        check=True,
+        capture_output=True,
+        text=True,
     ).stdout.split("\0")
     deployment_material = "\n".join(
         path.read_text(encoding="utf-8")

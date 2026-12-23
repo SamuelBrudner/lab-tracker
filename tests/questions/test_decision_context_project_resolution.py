@@ -84,6 +84,43 @@ def test_search_resolves_single_match_outside_lookup_window(
     assert payload["data"]["scope"]["project"]["project_id"] == newer_project_id
 
 
+def test_unicode_matches_stay_ambiguous_across_hypotheses_and_transcripts(
+    client, admin_auth_headers
+):
+    client.headers.update(admin_auth_headers)
+    first = _create_project(client, admin_auth_headers, "First")
+    second = _create_project(client, admin_auth_headers, "Second")
+    question = client.post(
+        "/questions",
+        json={
+            "project_id": first,
+            "text": "Which site?",
+            "hypothesis": "CAFÉ",
+            "question_type": "descriptive",
+        },
+    )
+    note = client.post(
+        "/notes",
+        json={"project_id": second, "raw_content": "Site", "transcribed_text": "café"},
+    )
+    assert question.status_code == note.status_code == 201
+    expected_question = question.json()["data"]["question_id"]
+    expected_note = note.json()["data"]["note_id"]
+
+    for query in ("café", "CAFÉ"):
+        search = client.get("/search", params={"q": query})
+        assert search.status_code == 200, search.text
+        matches = search.json()["data"]
+        assert [q["question_id"] for q in matches["questions"]] == [expected_question]
+        assert [n["note_id"] for n in matches["notes"]] == [expected_note]
+        decision = client.post(
+            "/assistant/decision-context", json={"task_kind": "summary", "query": query}
+        )
+        error = decision.json()["error"]
+        assert error["code"] == "ambiguous_project"
+        assert {p["project_id"] for p in error["candidate_projects"]} == {first, second}
+
+
 def test_ambiguous_search_lists_matches_outside_lookup_window(
     client: TestClient,
     admin_auth_headers: dict[str, str],

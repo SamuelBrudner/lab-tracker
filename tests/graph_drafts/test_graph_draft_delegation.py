@@ -40,11 +40,11 @@ from lab_tracker.services.graph_draft_delegation import (
     is_delegable_principal,
     policy_admits,
 )
+from tests.graph_drafts.context_helpers import request_api
 from tests.support.accounts import register_test_user
 from tests.support.drafts import (
     create_project,
 )
-from tests.support.drafts_context import request_api
 from tests.support.drafts_delegation import grant_curation, settings_path
 
 _ID = "0f5b2c1e-3a4d-4b6c-8d7e-9f0a1b2c3d4e"

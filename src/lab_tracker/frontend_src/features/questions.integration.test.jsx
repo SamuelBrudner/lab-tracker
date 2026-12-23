@@ -1,7 +1,11 @@
 import * as React from "react";
+import {
+  button, change, click, field, fixtureId, openWorkspace, questionRoutes,
+} from "../test/workspace.jsx";
 import { emptyRoster, dashboardPanels, emptyWorkspace } from "../test/background.js";
 
 import {
+  act,
   fireEvent,
   render,
   screen,
@@ -238,7 +242,7 @@ describe("App", () => {
     });
   });
 
-  it("dims superseded questions in the map and keeps them out of active selectors", async () => {
+  it("identifies the replacement question and keeps superseded ones out of active selectors", async () => {
     localStorage.setItem(TOKEN_STORAGE_KEY, "token-question-supersession-map");
 
     const replacementQuestion = question({
@@ -295,16 +299,13 @@ describe("App", () => {
 
     render(<App />);
 
-    const questionMap = await screen.findByTestId("question-map");
-    const supersededNode = within(questionMap)
-      .getByText("Does lifecycle nuance explain the ATF4 phenotype?")
-      .closest(".question-node");
-    expect(supersededNode).toHaveClass("question-node-superseded");
-    expect(
-      within(supersededNode).getByRole("button", {
-        name: "superseded by Which ATF4 comparison is testable first?",
-      })
-    ).toBeInTheDocument();
+    const previous = within(await screen.findByRole("group", {
+      name: "Does lifecycle nuance explain the ATF4 phenotype?",
+    }));
+    expect(previous.getByText("superseded", { exact: true })).toBeVisible();
+    expect(previous.getByRole("button", {
+      name: "superseded by Which ATF4 comparison is testable first?",
+    })).toBeVisible();
 
     const activeSelectorLabels = ["Primary question", "Link to active question (optional)"];
     activeSelectorLabels.forEach((label) => {
@@ -513,4 +514,77 @@ describe("App", () => {
       },
     });
   });
+});
+
+it("keeps the next question and hypothesis entered while staging a question", async () => {
+  const reply = Promise.withResolvers();
+  const writes = [];
+  await openWorkspace([{
+    match: "/questions",
+    method: "POST",
+    response: ({ init }) => {
+      writes.push(JSON.parse(init.body));
+      return reply.promise;
+    },
+  }]);
+  change("Question text", "Original?");
+  change("Hypothesis (optional)", "First");
+  await waitFor(() => expect(button("Stage question")).toBeEnabled());
+  click("Stage question");
+  await waitFor(() => expect(writes[0]).toMatchObject({ text: "Original?", hypothesis: "First" }));
+  change("Question text", "Next?");
+  change("Hypothesis (optional)", "Second");
+  reply.resolve(apiResponse(question({ text: "Original?", hypothesis: "First", status: "staged" })));
+  await screen.findByText("Question staged.");
+  expect(field("Question text")).toHaveValue("Next?");
+  expect(field("Hypothesis (optional)")).toHaveValue("Second");
+});
+
+it("still offers recovery when the next entry reuses the saved question text", async () => {
+  const reply = Promise.withResolvers();
+  const view = await openWorkspace([{
+    match: "/questions", method: "POST", response: () => reply.promise,
+  }]);
+  change("Question text", "Does heat change the yield?");
+  change("Hypothesis (optional)", "Yes");
+  await waitFor(() => expect(button("Stage question")).toBeEnabled());
+  click("Stage question");
+  change("Hypothesis (optional)", "Only at high temperatures");
+  reply.resolve(apiResponse(question({ text: "Does heat change the yield?", status: "staged" })));
+  await screen.findByText("Question staged.");
+  expect(field("Hypothesis (optional)")).toHaveValue("Only at high temperatures");
+  view.unmount();
+
+  await openWorkspace([]);
+  fireEvent.click(await screen.findByRole("button", { name: "Restore them" }));
+  expect(field("Question text")).toHaveValue("Does heat change the yield?");
+});
+
+it("stays Home when a replacement question finishes after leaving the original", async () => {
+  const reply = Promise.withResolvers();
+  const writes = [];
+  await openWorkspace([
+    ...questionRoutes(fixtureId(10)),
+    { match: "/questions/" + fixtureId(10), response: apiResponse(question({ questionId: fixtureId(10) })) },
+    {
+      match: "/questions/" + fixtureId(10) + "/refactor",
+      method: "POST",
+      response: ({ init }) => {
+        writes.push(JSON.parse(init.body));
+        return reply.promise;
+      },
+    },
+  ], { path: "/app/questions/" + fixtureId(10) });
+  fireEvent.click(await screen.findByRole("button", { name: "Refactor question" }));
+  change("Replacement question text", "Updated question?");
+  change("Refactor reason", "Correct the title");
+  click("Create replacement");
+  await waitFor(() => expect(writes[0]?.replacement.text).toBe("Updated question?"));
+  click("Home");
+  await screen.findByLabelText("Question text");
+  await act(async () => reply.resolve(apiResponse({
+    replacement_question: question({ questionId: fixtureId(11), text: "Updated question?" }),
+  })));
+  expect(window.location.pathname).toBe("/app");
+  expect(field("Question text")).toBeVisible();
 });

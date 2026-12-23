@@ -31,12 +31,26 @@ test("the evidence graph separates connected records and opens the selected data
     )));
   }, { message: "Each record should be readable without covering another record" }).toBe(true);
 
+  await page.getByLabel("Edge labels").check();
+  await expect(page.getByText("used by", { exact: true }).first()).toBeVisible();
   await nodes[1].click();
   const detail = page.getByRole("complementary", { name: "Selected node details" });
   await expect(detail).toContainText("traces.csv");
   await detail.getByRole("button", { name: "Open Dataset" }).click();
   await expect(page.getByRole("heading", { name: "Dataset Detail" })).toBeVisible();
   await expect(page.getByText("demo/raw/session-2026-06-19/traces.csv", { exact: true })).toBeVisible();
+});
+
+test("the Questions graph can be reopened from its URL", async ({ page }) => {
+  await openEvidenceGraph(page);
+  const tab = page.getByRole("tab", { name: "Questions" });
+  await tab.click();
+  await expect(tab).toHaveAttribute("aria-selected", "true");
+  await page.reload();
+  await expect(tab).toHaveAttribute("aria-selected", "true");
+  await expect(page.getByText("How stable is decision-related cortical activity across sessions?", { exact: true }))
+    .toBeVisible();
+  await expect(page.getByText("traces.csv", { exact: true })).toHaveCount(0);
 });
 
 test("hiding datasets removes the selected dataset and its details but leaves analyses visible", async ({ page }) => {

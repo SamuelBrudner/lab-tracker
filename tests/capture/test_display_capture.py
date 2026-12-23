@@ -18,8 +18,7 @@ import pytest
 import lab_tracker_client.display_capture as display_module
 import lab_tracker_client.figure as figure_module
 from lab_tracker_client import LabTracker, autotrack
-from tests.support.multipart import multipart_fields
-from tests.support.notebook import (
+from tests.capture.notebook_helpers import (
     PNG_A,
     PNG_B,
     FakeDisplayFormatter,
@@ -27,6 +26,7 @@ from tests.support.notebook import (
     FakeShell,
     plotting_cell,
 )
+from tests.support.multipart import multipart_fields
 
 
 @pytest.fixture
@@ -249,6 +249,7 @@ def test_displays_upload_into_the_notebooks_bound_checkout_only(
     assert sorted(item.name for item in bound.iterdir()) == [".git", "lt_ids.json"]
 
 
+@pytest.mark.slow
 def test_real_matplotlib_figures_display_and_capture(
     captured: list[dict[str, Any]], monkeypatch, tmp_path: Path
 ) -> None:

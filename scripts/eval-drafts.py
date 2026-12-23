@@ -35,7 +35,7 @@ from sqlalchemy.pool import StaticPool
 from lab_tracker.api import LabTrackerAPI
 from lab_tracker.auth import LOCAL_AUTH_USER_ID, AuthContext, Role
 from lab_tracker.config import get_settings
-from lab_tracker.db import Base
+from lab_tracker.db import Base, configure_sqlite_engine
 from lab_tracker.golden_day import (
     GoldenDayScore,
     ScriptedGoldenDayDraftClient,
@@ -69,6 +69,7 @@ def _in_memory_api() -> Iterator[LabTrackerAPI]:
         poolclass=StaticPool,
     )
     try:
+        configure_sqlite_engine(engine)
         Base.metadata.create_all(bind=engine)
         with Session(engine, autoflush=False) as session:
             yield LabTrackerAPI(repository=SQLAlchemyLabTrackerRepository(session))

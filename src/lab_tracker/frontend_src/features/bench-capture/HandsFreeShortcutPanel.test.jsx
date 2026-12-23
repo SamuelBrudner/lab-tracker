@@ -65,6 +65,8 @@ describe("HandsFreeShortcutPanel", () => {
     renderPanel();
 
     const url = `${window.location.origin}/notes/voice-capture?project_id=project-2&session_id=latest`;
+    expect(screen.getByRole("heading", { name: "Hands-free shortcut" })).toBeVisible();
+    expect(screen.getByRole("button", { name: "Copy URL" })).toBeVisible();
     expect(shortcutUrl("project-2")).toBe(url);
     expect(screen.getByText(url)).toBeInTheDocument();
     expect(screen.getByText("POST")).toBeInTheDocument();

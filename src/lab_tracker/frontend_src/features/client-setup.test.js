@@ -10,8 +10,10 @@ describe("matchingClientSetup", () => {
 
     expect(setup).not.toBeNull();
     expect(setup.revision).toBe(REVISION);
-    expect(setup.toolInstallCommand).toContain(`@${REVISION}`);
-    expect(setup.projectInstallCommand).toContain(`@${REVISION}`);
+    const requirement =
+      `lab-tracker @ git+https://github.com/SamuelBrudner/lab-tracker.git@${REVISION}`;
+    expect(setup.toolInstallCommand).toBe(`uv tool install --force "${requirement}"`);
+    expect(setup.projectInstallCommand).toBe(`uv add "${requirement}"`);
     expect(setup.verifyClientCommand).toContain(
       `--expected-revision ${REVISION}`
     );

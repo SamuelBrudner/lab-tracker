@@ -3,9 +3,7 @@ from __future__ import annotations
 import pytest
 from fastapi.testclient import TestClient
 
-
-def _auth_headers(token: str) -> dict[str, str]:
-    return {"Authorization": f"Bearer {token}"}
+from tests.support.project_graph import create_project
 
 
 def test_search_returns_matching_questions_and_notes_only_in_the_selected_project(
@@ -47,39 +45,51 @@ def test_search_returns_matching_questions_and_notes_only_in_the_selected_projec
     assert [item["note_id"] for item in payload["notes"]] == [note_id]
 
 
+def test_note_search_pages_only_matching_notes_in_the_selected_project(client, admin_auth_headers):
+    project = create_project(client, admin_auth_headers, "Selected")
+    other = create_project(client, admin_auth_headers, "Another accessible project")
+
+    def add_note(project_id, text):
+        response = client.post(
+            "/notes",
+            headers=admin_auth_headers,
+            json={"project_id": project_id, "raw_content": text},
+        )
+        assert response.status_code == 201, response.text
+        return response.json()["data"]["note_id"]
+
+    first = add_note(project, "Pilot setup")
+    add_note(other, "Pilot elsewhere")
+    second = add_note(project, "Pilot measurements")
+    add_note(project, "Follow-up")
+    third = add_note(project, "Pilot results")
+
+    for offset, expected in enumerate(([first], [second], [third], [])):
+        result = client.get(
+            "/search",
+            params={
+                "q": "pilot",
+                "project_id": project,
+                "include": "notes",
+                "limit": 1,
+                "offset": offset,
+            },
+            headers=admin_auth_headers,
+        )
+        assert result.status_code == 200, result.text
+        page = result.json()
+        assert [note["note_id"] for note in page["data"]["notes"]] == expected
+        assert page["meta"]["notes_count"] == len(expected)
+
+
 def test_search_endpoint_applies_offset_after_project_access_scope(
     client: TestClient,
     admin_auth_headers: dict[str, str],
+    scoped_project_member,
 ):
-    viewer = client.post(
-        "/auth/register",
-        json={"username": "search-viewer", "password": "secret"},
-    )
-    assert viewer.status_code == 201
-    viewer_headers = _auth_headers(viewer.json()["data"]["access_token"])
-
-    project_response = client.post(
-        "/projects",
-        json={"name": "Scoped search project", "description": ""},
-        headers=admin_auth_headers,
-    )
-    assert project_response.status_code == 201
-    project_id = project_response.json()["data"]["project_id"]
-
-    hidden_project_response = client.post(
-        "/projects",
-        json={"name": "Hidden search project", "description": ""},
-        headers=admin_auth_headers,
-    )
-    assert hidden_project_response.status_code == 201
-    hidden_project_id = hidden_project_response.json()["data"]["project_id"]
-
-    add_viewer = client.post(
-        f"/projects/{project_id}/members",
-        json={"username": "search-viewer", "role": "viewer"},
-        headers=admin_auth_headers,
-    )
-    assert add_viewer.status_code == 201
+    viewer_headers = scoped_project_member.member_headers
+    project_id = scoped_project_member.visible_project_id
+    hidden_project_id = scoped_project_member.hidden_project_id
 
     for index in range(3):
         response = client.post(
@@ -111,70 +121,49 @@ def test_search_endpoint_applies_offset_after_project_access_scope(
     )
     assert search_response.status_code == 200
     payload = search_response.json()
-    assert [item["text"] for item in payload["data"]["questions"]] == [
-        "Scoped baseline question 1"
-    ]
+    assert [item["text"] for item in payload["data"]["questions"]] == ["Scoped baseline question 1"]
     assert payload["data"]["notes"] == []
     assert payload["meta"]["questions_count"] == 1
     assert payload["meta"]["notes_count"] == 0
 
 
-def test_question_list_search_uses_database_filtering_and_pagination(
+def test_question_list_search_and_q_return_the_same_page(
     client: TestClient,
     admin_auth_headers: dict[str, str],
 ):
-    project_response = client.post(
-        "/projects",
-        json={"name": "Question search project", "description": ""},
-        headers=admin_auth_headers,
-    )
-    assert project_response.status_code == 201
-    project_id = project_response.json()["data"]["project_id"]
+    project_id = create_project(client, admin_auth_headers, "Question search")
 
-    for index in range(3):
+    def ask(text):
         response = client.post(
             "/questions",
-            json={
-                "project_id": project_id,
-                "text": f"Baseline question {index}",
-                "question_type": "descriptive",
-            },
+            json={"project_id": project_id, "text": text, "question_type": "descriptive"},
             headers=admin_auth_headers,
         )
-        assert response.status_code == 201
+        assert response.status_code == 201, response.text
+        return response.json()["data"]["question_id"]
 
-    response = client.post(
-        "/questions",
-        json={
-            "project_id": project_id,
-            "text": "Unrelated question",
-            "question_type": "descriptive",
-        },
-        headers=admin_auth_headers,
-    )
-    assert response.status_code == 201
+    ask("Baseline first")
+    ask("Unrelated question")
+    second = ask("Baseline second")
+    ask("Baseline third")
 
-    search_response = client.get(
-        "/questions",
-        params={"project_id": project_id, "search": "baseline", "limit": 1, "offset": 1},
-        headers=admin_auth_headers,
-    )
-    assert search_response.status_code == 200
-    payload = search_response.json()
-    assert payload["meta"]["total"] == 3
-    assert len(payload["data"]) == 1
-    assert payload["data"][0]["text"] == "Baseline question 1"
+    for parameter in ("search", "q"):
+        response = client.get(
+            "/questions",
+            params={"project_id": project_id, parameter: "baseline", "limit": 1, "offset": 1},
+            headers=admin_auth_headers,
+        )
+        assert response.status_code == 200, response.text
+        page = response.json()
+        assert page["meta"]["total"] == 3, parameter
+        assert [row["question_id"] for row in page["data"]] == [second], parameter
 
 
 def test_search_include_accepts_known_kinds_and_rejects_unknown_tokens(
     client: TestClient,
     admin_auth_headers: dict[str, str],
 ):
-    project_id = client.post(
-        "/projects",
-        json={"name": "Search include project", "description": ""},
-        headers=admin_auth_headers,
-    ).json()["data"]["project_id"]
+    project_id = create_project(client, admin_auth_headers, "Search include project")
     note_response = client.post(
         "/notes",
         json={"project_id": project_id, "raw_content": "include filter sentinel"},
@@ -229,11 +218,7 @@ def test_search_include_rejects_separator_only_values(
     admin_auth_headers: dict[str, str],
     include: str,
 ):
-    project_id = client.post(
-        "/projects",
-        json={"name": "Search empty include project", "description": ""},
-        headers=admin_auth_headers,
-    ).json()["data"]["project_id"]
+    project_id = create_project(client, admin_auth_headers, "Search empty include project")
 
     response = client.get(
         "/search",

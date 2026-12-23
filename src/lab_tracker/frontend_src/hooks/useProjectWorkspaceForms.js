@@ -85,4 +85,4 @@ function useProjectWorkspaceForms({ collectionsLoaded, questions, selectedProjec
   };
 }
 
-export { useProjectDraft, useProjectWorkspaceForms };
+export { useProjectDraft, useProjectValue, useProjectWorkspaceForms };

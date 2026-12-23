@@ -22,7 +22,7 @@ from lab_tracker import golden_day
 from lab_tracker.api import LabTrackerAPI
 from lab_tracker.auth import LOCAL_AUTH_USER_ID, AuthContext, Role
 from lab_tracker.config import Settings, resolve_graph_draft_provider
-from lab_tracker.db import Base
+from lab_tracker.db import Base, configure_sqlite_engine
 from lab_tracker.golden_day import (
     GOLDEN_DAY_FIXTURE_VERSION,
     GOLDEN_DAY_SCORER_VERSION,
@@ -173,6 +173,7 @@ def run_sample(settings: Settings, model: str, *, scripted: bool = False) -> dic
         raise ValueError("Evaluation requires a supported draft provider.")
     candidate = settings.model_copy(update={field: model})
     engine = create_engine("sqlite+pysqlite:///:memory:", poolclass=StaticPool)
+    configure_sqlite_engine(engine)
     Base.metadata.create_all(engine)
     session = sessionmaker(bind=engine, autoflush=False, autocommit=False)()
     client = None

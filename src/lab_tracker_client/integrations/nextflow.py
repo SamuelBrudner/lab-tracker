@@ -56,11 +56,28 @@ class NextflowTask:
     exit: str = ""
     submit: str = ""
     complete: str = ""
+    attempt: int | None = None
 
     @property
     def identity(self) -> tuple[str, str]:
         # Different processes may use the very same sample name as a label.
         return self.process, self.name
+
+
+def _record_attempt(
+    latest: dict[tuple[str, str], NextflowTask], task: NextflowTask
+) -> None:
+    """Honor explicit retry numbers, otherwise keep the last trace row."""
+
+    prior = latest.get(task.identity)
+    if (
+        prior is not None
+        and prior.attempt is not None
+        and task.attempt is not None
+        and prior.attempt > task.attempt
+    ):
+        return
+    latest[task.identity] = task
 
 
 @dataclass
@@ -73,7 +90,10 @@ class NextflowTrace:
     def last_attempts(self) -> dict[tuple[str, str], NextflowTask]:
         """The final attempt of each named task within its process."""
 
-        return {task.identity: task for task in self.tasks}
+        latest: dict[tuple[str, str], NextflowTask] = {}
+        for task in self.tasks:
+            _record_attempt(latest, task)
+        return latest
 
     @property
     def status_counts(self) -> dict[str, int]:
@@ -127,7 +147,12 @@ def _tasks(lines: Iterable[str]) -> Iterator[NextflowTask]:
         name = (row.get("name") or "").strip()
         if not name:
             continue
+        try:
+            attempt = int(row.get("attempt") or "")
+        except ValueError:
+            attempt = None
         yield NextflowTask(
+            attempt=attempt,
             name=name,
             process=(row.get("process") or "").strip() or name.split(" (", 1)[0],
             status=(row.get("status") or "").strip().upper(),
@@ -200,7 +225,7 @@ def pipeline_run_from_trace(
     attempts = 0
     first_submit = last_complete = None
     for task in _file_tasks(trace_path):
-        latest[task.identity] = task
+        _record_attempt(latest, task)
         attempts += 1
         first_submit = _time_bound(first_submit, task.submit, latest=False)
         last_complete = _time_bound(last_complete, task.complete, latest=True)

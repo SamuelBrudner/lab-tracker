@@ -1,9 +1,10 @@
 import * as React from "react";
 
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 import { createMemoryStorage, createUploadQueue } from "../../shared/upload-queue.js";
+import { installMicrophone } from "../../test/microphone.js";
 import { apiResponse, errorResponse, installFetchMock, readFileBytes } from "../../test/utils.js";
 import { DEBRIEF_PROMPTS, SessionDebrief } from "./SessionDebrief.jsx";
 
@@ -14,45 +15,6 @@ const SESSION = {
   started_at: "2026-09-28T08:00:00Z",
   status: "closed",
 };
-
-class FakeMediaRecorder {
-  static isTypeSupported() {
-    return true;
-  }
-
-  constructor(_stream, options = {}) {
-    this.listeners = {};
-    this.mimeType = options.mimeType || "audio/webm";
-    this.state = "inactive";
-  }
-
-  addEventListener(name, callback) {
-    this.listeners[name] = callback;
-  }
-
-  start() {
-    this.state = "recording";
-  }
-
-  stop() {
-    this.state = "inactive";
-    for (const bytes of [[0, 1, 255], [42, 128], []]) {
-      const data = new Blob([new Uint8Array(bytes)], { type: this.mimeType });
-      this.listeners.dataavailable?.({ data });
-    }
-    this.listeners.stop?.();
-  }
-}
-
-function installMicrophone() {
-  const track = { stop: vi.fn() };
-  Object.defineProperty(navigator, "mediaDevices", {
-    configurable: true,
-    value: { getUserMedia: vi.fn().mockResolvedValue({ getTracks: () => [track] }) },
-  });
-  vi.stubGlobal("MediaRecorder", FakeMediaRecorder);
-  return track;
-}
 
 function installUploadRoute({ uploads, offline = { value: false }, fail = { value: false } }) {
   return installFetchMock([
@@ -94,10 +56,6 @@ function renderDebrief(overrides = {}) {
   };
   return { props, ...render(<SessionDebrief {...props} />) };
 }
-
-afterEach(() => {
-  delete navigator.mediaDevices;
-});
 
 describe("SessionDebrief", () => {
   it("asks the three prompts and saves the complete recording as one staged session memo", async () => {
@@ -238,11 +196,7 @@ describe("SessionDebrief", () => {
   });
 
   it("reports a refused microphone", async () => {
-    Object.defineProperty(navigator, "mediaDevices", {
-      configurable: true,
-      value: { getUserMedia: vi.fn().mockRejectedValue(new Error("NotAllowedError")) },
-    });
-    vi.stubGlobal("MediaRecorder", FakeMediaRecorder);
+    installMicrophone({ granted: false });
     installUploadRoute({ uploads: [] });
     renderDebrief();
 

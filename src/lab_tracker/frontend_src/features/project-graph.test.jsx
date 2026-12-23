@@ -264,26 +264,22 @@ describe("buildFlowGraph edge labels and selection", () => {
     expect(byId.e2.label).toBeUndefined();
   });
 
-  it("restyles hover and selection from a precomputed layout without re-running it", () => {
+  it("keeps nodes in place and connections intact during hover and selection", () => {
     const graph = evidenceChain();
     const layout = computeFlowLayout(graph, "evidence");
     const hovered = buildFlowGraph(graph, "evidence", { hoveredEdgeId: "e3", layout });
     const selected = buildFlowGraph(graph, "evidence", { layout, selectedNodeId: "Q" });
 
+    const positions = graph => Object.fromEntries(graph.nodes.map(node => [node.id, node.position]));
+    const connections = graph => graph.edges.map(({ source, target }) => [source, target]);
+    const initial = buildFlowGraph(graph, "evidence");
     for (const result of [hovered, selected]) {
-      for (const node of result.nodes) {
-        // Same object, not an equal recomputation: the layout pass was skipped.
-        expect(node.position).toBe(layout.positions.get(node.id));
-      }
-      expect(result.edges.map((item) => item.id)).toEqual(
-        layout.edges.map((item) => item.id)
-      );
+      expect(positions(result)).toEqual(positions(initial));
+      expect(connections(result)).toEqual(connections(initial));
     }
     expect(Object.fromEntries(hovered.edges.map((item) => [item.id, item.label])).e3).toBe(
       "used by"
     );
-    // Without a supplied layout the result is identical to the layout-backed one.
-    expect(buildFlowGraph(graph, "evidence", { hoveredEdgeId: "e3" })).toEqual(hovered);
   });
 
   it("dims everything outside the selected node's neighborhood and labels its edges", () => {
@@ -341,8 +337,8 @@ describe("type filtering", () => {
   });
 
   it("returns the graph unchanged when nothing is hidden", () => {
-    const graph = { nodes: [q("Q", "question")], edges: [] };
-    expect(filterGraphByHiddenTypes(graph, new Set())).toBe(graph);
+    const graph = evidenceChain();
+    expect(filterGraphByHiddenTypes(graph, new Set())).toEqual(evidenceChain());
     expect(filterGraphByHiddenTypes(null, new Set(["note"]))).toBe(null);
   });
 });

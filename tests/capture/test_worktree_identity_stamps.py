@@ -14,6 +14,7 @@ server receives on ``/notes/upload-file``.
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -143,18 +144,24 @@ def test_a_figure_saved_in_a_checkout_carries_its_code_tree_without_itself(
     assert second.metadata["capture_git_worktree_tree"] == _head_tree(repo)
 
 
-def test_a_figure_saved_from_uncommitted_code_names_that_code(repo: Path) -> None:
+def test_resaving_a_figure_tracks_edits_even_when_the_file_time_is_restored(repo: Path) -> None:
     server = _Server()
-    (repo / "analysis.py").write_text("print('v2 uncommitted')\n", encoding="utf-8")
+    source = repo / "analysis.py"
+    source.write_text("print('v2')\n", encoding="utf-8")
+    stamp = source.stat()
 
     with server.client(default_project_id="project-1") as lt:
-        savefig(_Figure(), repo / "trace.png", client=lt)
+        savefig(_Figure(b"two"), repo / "trace.png", client=lt)
+        source.write_text("print('v3')\n", encoding="utf-8")
+        os.utime(source, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+        savefig(_Figure(b"three"), repo / "trace.png", client=lt)
 
-    stamped = server.uploads[0]["capture_git_worktree_tree"]
-    assert stamped != _head_tree(repo)
+    first, second = (m["capture_git_worktree_tree"] for m in server.uploads)
+    assert first != _head_tree(repo)
+    assert second != first
     _git(repo, "add", "analysis.py")
     _git(repo, "commit", "-q", "-m", "the code that made the figure")
-    assert stamped == _head_tree(repo)
+    assert second == _head_tree(repo)
 
 
 def test_a_figure_saved_outside_any_checkout_has_no_code_tree(tmp_path: Path) -> None:

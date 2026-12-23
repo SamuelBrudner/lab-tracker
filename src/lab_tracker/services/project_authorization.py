@@ -10,6 +10,7 @@ from lab_tracker.models import (
     AcceptanceMode,
     GraphChangeOperation,
     GraphChangeSet,
+    Project,
     ProjectMembershipRole,
 )
 from lab_tracker.services.base import BaseService, ServiceContext
@@ -205,6 +206,8 @@ class ProjectAuthorizationPolicy(BaseService):
         self,
         project_id: UUID,
         actor: AuthContext | None,
+        *,
+        original_project: Project | None = None,
     ) -> ProjectMembershipRole | None:
         if actor is None:
             raise AuthError("Authentication required.")
@@ -216,8 +219,10 @@ class ProjectAuthorizationPolicy(BaseService):
         )
         if membership is not None:
             return membership.role
-        project = self.repository.projects.get(project_id)
-        if project is None or project.group_id is None:
+        # A move may grant or remove inherited rights. Check fresh memberships
+        # against the original group when authorizing that move.
+        project = original_project or self.repository.projects.get(project_id)
+        if project is None or project.project_id != project_id or project.group_id is None:
             return None
         group_membership = self.repository.get_group_membership(
             group_id=project.group_id,
@@ -286,9 +291,10 @@ class ProjectAuthorizationPolicy(BaseService):
         project_id: UUID,
         *,
         actor: AuthContext | None = None,
+        original_project: Project | None = None,
     ) -> None:
         if self.has_global_admin(actor):
             return
-        role = self.membership_role(project_id, actor)
+        role = self.membership_role(project_id, actor, original_project=original_project)
         if role not in PROJECT_OWNER_ROLES:
             raise PermissionDeniedError("Project owner access required.")

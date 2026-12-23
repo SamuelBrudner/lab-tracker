@@ -86,7 +86,7 @@ function QuestionMapNode({
       className={`question-node${isSuperseded ? " question-node-superseded" : ""}`}
       style={{ marginLeft: `${depth * 0.85}rem` }}
     >
-      <div className="question-node-row">
+      <div className="question-node-row" role="group" aria-label={question.text}>
         <button
           className="link question-node-text"
           type="button"

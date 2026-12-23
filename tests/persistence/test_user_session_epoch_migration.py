@@ -4,9 +4,9 @@ from __future__ import annotations
 
 from alembic import command
 from alembic.script import ScriptDirectory
-from sqlalchemy import create_engine, inspect, text
+from sqlalchemy import inspect, text
 
-from tests.support.database import alembic_config
+from tests.support.database import alembic_config, create_test_engine
 
 _PREVIOUS_REVISION = "0062_member_onboarding_purpose"
 _REVISION = "0063_user_session_epoch"
@@ -14,7 +14,7 @@ _USER_ID = "00000000-0000-4000-8000-0000000000aa"
 
 
 def _user_columns(database_url: str) -> set[str]:
-    engine = create_engine(database_url, future=True)
+    engine = create_test_engine(database_url, future=True)
     try:
         return {column["name"] for column in inspect(engine).get_columns("users")}
     finally:
@@ -38,7 +38,7 @@ def test_session_epoch_migration_round_trips_users_and_dependents(monkeypatch, t
     config = alembic_config()
     command.upgrade(config, _PREVIOUS_REVISION)
     assert "session_epoch" not in _user_columns(database_url)
-    engine = create_engine(database_url, future=True)
+    engine = create_test_engine(database_url, future=True)
     try:
         with engine.begin() as connection:
             connection.execute(
@@ -74,7 +74,7 @@ def test_session_epoch_migration_round_trips_users_and_dependents(monkeypatch, t
 
     command.upgrade(config, _REVISION)
 
-    engine = create_engine(database_url, future=True)
+    engine = create_test_engine(database_url, future=True)
     try:
         with engine.connect() as connection:
             assert (
@@ -89,7 +89,7 @@ def test_session_epoch_migration_round_trips_users_and_dependents(monkeypatch, t
     command.downgrade(config, _PREVIOUS_REVISION)
 
     assert "session_epoch" not in _user_columns(database_url)
-    engine = create_engine(database_url, future=True)
+    engine = create_test_engine(database_url, future=True)
     try:
         with engine.connect() as connection:
             assert connection.scalar(text("SELECT count(*) FROM users")) == 1

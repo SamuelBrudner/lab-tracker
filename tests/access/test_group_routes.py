@@ -6,19 +6,14 @@ from uuid import uuid4
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import delete, select
+from sqlalchemy import select
 
-from lab_tracker.auth import utc_now
+from lab_tracker.auth import Role, utc_now
 from lab_tracker.db_models import (
-    GroupMembershipModel,
-    ProjectMembershipModel,
     UsageEventModel,
 )
-from lab_tracker.sqlalchemy_repository_parts.core import (
-    SQLAlchemyGroupMembershipRepository,
-    SQLAlchemyProjectMembershipRepository,
-)
 from tests.support.accounts import register_test_user
+from tests.support.concurrent_edits import pending_update
 
 
 def _auth_headers(token: str) -> dict[str, str]:
@@ -593,77 +588,33 @@ def test_group_owner_demotion_allowed_while_another_owner_remains(
 
 
 @pytest.mark.parametrize("operation", ["demote", "remove"])
-def test_group_owner_guard_rechecks_owner_count_after_lock(
-    client: TestClient,
-    admin_auth_headers: dict[str, str],
-    monkeypatch,
-    operation: str,
-) -> None:
-    owner_token, owner_user_id = _register_user(
-        client,
-        f"group-race-owner-{uuid4().hex[:8]}",
-        role="editor",
-        headers=admin_auth_headers,
+def test_owner_losing_access_cannot_finish_a_pending_group_edit(client, operation):
+    creator = register_test_user(client, role=Role.EDITOR)
+    owner = register_test_user(client)
+    created = client.post("/groups", json={"name": "Study"}, headers=creator.headers)
+    assert created.status_code == 201, created.text
+    path = "/groups/" + created.json()["data"]["group_id"]
+    added = client.post(
+        f"{path}/members",
+        json={"username": owner.username, "role": "owner"},
+        headers=creator.headers,
     )
-    owner_headers = _auth_headers(owner_token)
-    group_id = client.post(
-        "/groups",
-        json={"name": "Owner race group"},
-        headers=owner_headers,
-    ).json()["data"]["group_id"]
-    target_name = f"group-race-target-{uuid4().hex[:8]}"
-    _, target_user_id = _register_user(client, target_name)
-    promote = client.post(
-        f"/groups/{group_id}/members",
-        json={"username": target_name, "role": "owner"},
-        headers=owner_headers,
-    )
-    assert promote.status_code == 201, promote.text
+    assert added.status_code == 201, added.text
 
-    original_lock = SQLAlchemyGroupMembershipRepository.lock_group_owners
+    def edit():
+        return client.patch(path, json={"group_read_all": True}, headers=owner.headers)
 
-    def remove_other_owner_after_lock(
-        self: SQLAlchemyGroupMembershipRepository,
-        locked_group_id,
-    ) -> None:
-        # Simulate a concurrent transaction that removed the other owner just
-        # before this one acquired the owner-row lock.
-        original_lock(self, locked_group_id)
-        if str(locked_group_id) != group_id:
-            return
-        self._session.execute(
-            delete(GroupMembershipModel).where(
-                GroupMembershipModel.group_id == group_id,
-                GroupMembershipModel.user_id == owner_user_id,
-            )
-        )
-        self._session.flush()
+    member = f"{path}/members/{owner.user_id}"
+    with pending_update(client.app.state.db_engine, "project_groups", edit) as pending:
+        if operation == "demote":
+            revoked = client.patch(member, json={"role": "viewer"}, headers=creator.headers)
+        else:
+            revoked = client.delete(member, headers=creator.headers)
+        assert revoked.status_code == 200, revoked.text
 
-    monkeypatch.setattr(
-        SQLAlchemyGroupMembershipRepository,
-        "lock_group_owners",
-        remove_other_owner_after_lock,
-    )
-
-    if operation == "demote":
-        response = client.patch(
-            f"/groups/{group_id}/members/{target_user_id}",
-            json={"role": "viewer"},
-            headers=admin_auth_headers,
-        )
-    else:
-        response = client.delete(
-            f"/groups/{group_id}/members/{target_user_id}",
-            headers=admin_auth_headers,
-        )
-
-    assert response.status_code == 422, response.text
-    assert response.json()["error"]["message"] == "Groups must keep at least one owner."
-    monkeypatch.undo()
-    assert _group_owner_ids(client, group_id, admin_auth_headers) == {
-        owner_user_id,
-        target_user_id,
-    }
+    assert pending.result().status_code == 403
+    assert edit().status_code == 403
+    assert client.get(path, headers=creator.headers).json()["data"]["group_read_all"] is False
 
 
 def test_group_owner_bulk_onboards_and_offboards_project_memberships(
@@ -765,77 +716,6 @@ def test_group_bulk_offboard_rejects_sole_project_owner_removal(
         "Cannot remove the last owner from projects:"
     )
     assert [item["project_id"] for item in still_visible.json()["data"]] == [project_id]
-
-
-def test_group_bulk_offboard_rechecks_owner_count_after_lock(
-    client: TestClient,
-    admin_auth_headers: dict[str, str],
-    monkeypatch,
-):
-    editor_token, editor_user_id = _register_user(
-        client,
-        f"group-bulk-race-owner-{uuid4().hex[:8]}",
-        role="editor",
-        headers=admin_auth_headers,
-    )
-    editor_headers = _auth_headers(editor_token)
-    group = client.post(
-        "/groups",
-        json={"name": "Bulk offboard race group"},
-        headers=editor_headers,
-    ).json()["data"]
-    project_id = _create_project(
-        client,
-        editor_headers,
-        "Bulk offboard race project",
-        group_id=group["group_id"],
-    )
-    target_name = f"group-bulk-race-target-{uuid4().hex[:8]}"
-    _, target_user_id = _register_user(client, target_name)
-    onboard = client.post(
-        f"/groups/{group['group_id']}/project-memberships",
-        json={"username": target_name, "role": "owner"},
-        headers=editor_headers,
-    )
-    assert onboard.status_code == 200
-
-    original_lock = SQLAlchemyProjectMembershipRepository.lock_project_owners
-
-    def remove_other_owner_after_lock(
-        self: SQLAlchemyProjectMembershipRepository,
-        locked_project_id,
-    ) -> None:
-        original_lock(self, locked_project_id)
-        if str(locked_project_id) != project_id:
-            return
-        self._session.execute(
-            delete(ProjectMembershipModel).where(
-                ProjectMembershipModel.project_id == project_id,
-                ProjectMembershipModel.user_id == editor_user_id,
-            )
-        )
-        self._session.flush()
-
-    monkeypatch.setattr(
-        SQLAlchemyProjectMembershipRepository,
-        "lock_project_owners",
-        remove_other_owner_after_lock,
-    )
-
-    offboard = client.delete(
-        f"/groups/{group['group_id']}/project-memberships/{target_user_id}",
-        headers=editor_headers,
-    )
-    members = client.get(f"/projects/{project_id}/members", headers=editor_headers)
-
-    assert offboard.status_code == 422
-    assert offboard.json()["error"]["message"].startswith(
-        "Cannot remove the last owner from projects:"
-    )
-    owner_user_ids = {
-        item["user_id"] for item in members.json()["data"] if item["role"] == "owner"
-    }
-    assert {editor_user_id, target_user_id}.issubset(owner_user_ids)
 
 
 def test_group_bulk_upsert_rejects_sole_project_owner_demotion(

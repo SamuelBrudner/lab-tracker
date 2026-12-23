@@ -8,6 +8,7 @@ import pytest
 
 import lab_tracker.artifact_resolution as artifact_resolution
 from lab_tracker.artifact_resolution import (
+    GitCacheSettings,
     GitCompleted,
     GitResolver,
     LocalFilesystemResolver,
@@ -20,13 +21,12 @@ from lab_tracker.git_remote_policy import (
     GitRemotePolicy,
 )
 from lab_tracker.models import ExternalArtifactReference, StoreKind
-from lab_tracker.outbound_http import (
-    OutboundHttpPolicy,
-)
-from tests.support.artifact_resolution import (
+from tests.artifacts.resolution.helpers import (
     _GIT_REMOTE,
     _fake_git_runner,
     _FakeProcessExecutor,
+    _FalseyProcessExecutor,
+    _forbid_real_processes,
     _git_policy,
     _git_resolver,
     _git_store_target,
@@ -873,74 +873,56 @@ def test_git_resolver_evicts_cache_over_quota(tmp_path):
     assert not old.exists()  # evicted before the new fetch
 
 
-def test_registry_from_env_git_denies_remotes_by_default(monkeypatch):
-    monkeypatch.delenv("LAB_TRACKER_GIT_ALLOWED_REMOTES", raising=False)
-
-    registry = registry_from_env()
-    resolver = next(
-        candidate for candidate in registry._resolvers if isinstance(candidate, GitResolver)
-    )
-    result = resolver.resolve(_git_ref(_sha256(b"x")))
-
+@pytest.mark.parametrize("grants", [None, "https://other.example/"])
+def test_registry_from_env_git_denies_unlisted_remote_without_running_git(monkeypatch, grants):
+    _forbid_real_processes(monkeypatch)
+    if grants is None:
+        monkeypatch.delenv("LAB_TRACKER_GIT_ALLOWED_REMOTES", raising=False)
+    else:
+        monkeypatch.setenv("LAB_TRACKER_GIT_ALLOWED_REMOTES", grants)
+    executor = _FakeProcessExecutor([])
+    registry = registry_from_env(process_executor=executor)
+    result = registry.resolve_git_store(_git_store_target())
     assert result.status is ResolutionStatus.UNRESOLVED
-    assert "allowlist" in (result.detail or "")
+    assert result.content is None
+    assert executor.calls == []
 
 
-def test_registry_from_env_git_allowlist_excludes_unlisted_remote(monkeypatch):
-    monkeypatch.setenv("LAB_TRACKER_GIT_ALLOWED_REMOTES", "https://other.example/")
+class _FalseyGitPolicy(GitRemotePolicy):
+    def __bool__(self):
+        return False
 
-    registry = registry_from_env()
-    resolver = next(
-        candidate for candidate in registry._resolvers if isinstance(candidate, GitResolver)
+
+@pytest.mark.parametrize("policy_type", [GitRemotePolicy, _FalseyGitPolicy])
+@pytest.mark.parametrize("factory", [default_registry, registry_from_env])
+def test_registry_runs_git_only_for_explicitly_approved_remote(
+    tmp_path, monkeypatch, policy_type, factory
+):
+    _forbid_real_processes(monkeypatch)
+    monkeypatch.setenv("LAB_TRACKER_GIT_ALLOWED_REMOTES", "invalid environment value")
+    executor = _FalseyProcessExecutor(
+        [(0, (), b""), (0, (), b""), (0, (b"8\n",), b""), (0, (b"artifact",), b"")]
     )
-    result = resolver.resolve(_git_ref(_sha256(b"x")))
-
-    assert result.status is ResolutionStatus.UNRESOLVED
-    assert "allowlist" in (result.detail or "")
-
-
-def test_default_registry_preserves_explicit_git_policy_identity():
-    policy = _git_policy(_GIT_REMOTE)
-
-    registry = default_registry(git_remote_policy=policy)
-
-    resolver = next(
-        candidate for candidate in registry._resolvers if isinstance(candidate, GitResolver)
+    cache = (
+        {"git_cache_root": tmp_path}
+        if factory is default_registry
+        else {"git_cache": GitCacheSettings(root=str(tmp_path))}
     )
-    assert resolver._remote_policy is policy
-
-
-def test_default_registry_preserves_even_a_falsey_git_policy_identity():
-    class FalseyGitPolicy(GitRemotePolicy):
-        def __bool__(self):
-            return False
-
-    policy = FalseyGitPolicy.from_config(_GIT_REMOTE)
-
-    registry = default_registry(git_remote_policy=policy)
-
-    resolver = next(
-        candidate for candidate in registry._resolvers if isinstance(candidate, GitResolver)
+    registry = factory(
+        git_remote_policy=policy_type.from_config(_GIT_REMOTE),
+        process_executor=executor,
+        **cache,
     )
-    assert resolver._remote_policy is policy
+    denied = registry.resolve_git_store(_git_store_target(remote="https://other.example/repo.git"))
+    assert denied.status is ResolutionStatus.UNRESOLVED
+    assert denied.content is None
+    assert executor.calls == []
 
-
-def test_registry_from_env_explicit_git_policy_overrides_environment(monkeypatch):
-    policy = _git_policy(_GIT_REMOTE)
-    monkeypatch.setenv(
-        "LAB_TRACKER_GIT_ALLOWED_REMOTES",
-        "this environment value is intentionally invalid",
-    )
-
-    registry = registry_from_env(
-        git_remote_policy=policy,
-        http_policy=OutboundHttpPolicy(),
-    )
-
-    resolver = next(
-        candidate for candidate in registry._resolvers if isinstance(candidate, GitResolver)
-    )
-    assert resolver._remote_policy is policy
+    result = registry.resolve_git_store(_git_store_target())
+    assert result.status is ResolutionStatus.VERIFIED
+    assert result.content == b"artifact"
+    fetches = [call["command"] for call in executor.calls if "fetch" in call["command"]]
+    assert [command[-2] for command in fetches] == [_GIT_REMOTE]
 
 
 def _isolate_real_git_config(monkeypatch, tmp_path):

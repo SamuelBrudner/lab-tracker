@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from uuid import UUID, uuid4
 
 from sqlalchemy.exc import IntegrityError
@@ -116,6 +116,10 @@ class ProjectService(BaseService):
                     else self.unit_of_work
                 )
                 with unit_of_work() as repository:
+                    if group_id is not None:
+                        repository.lock_group_owner_memberships(group_id)
+                        self.authorization.require_group_owner(group_id, actor=actor)
+                        self.get_project_group(group_id)
                     repository.projects.save(project)
                     # The generic project repository defers its flush until a read;
                     # force it inside this try block so a uniqueness race can be
@@ -272,16 +276,29 @@ class ProjectService(BaseService):
                 else set()
             )
             with self._guard_access_loss(affected, {project_id}):
-                repository.projects.save(project)
+                if not repository.projects.update_if_current(
+                    project, expected_updated_at=before.updated_at
+                ):
+                    raise ConflictError("Project changed or was deleted. Refresh before editing.")
+                # A revoked membership does not change the project version.
+                self.authorization.require_owner(project_id, actor=actor, original_project=before)
+                if before.group_id != project.group_id:
+                    for group in (before.group_id, project.group_id):
+                        if group is not None:
+                            self.authorization.require_group_owner(group, actor=actor)
         return project
 
     def delete_project(self, project_id: UUID, *, actor: AuthContext | None = None) -> Project:
         self.authorization.require_owner(project_id, actor=actor)
-        project = self.get_project(project_id)
-        if project.group_id is not None:
-            # Deleting a grouped project removes it from group oversight too.
-            self.authorization.require_group_owner(project.group_id, actor=actor)
         with self.unit_of_work() as repository:
+            # Direct API calls also need to see a move or demotion that
+            # finished while deletion was waiting for the project.
+            repository.lock_project_owner_memberships(project_id)
+            project = self.get_project(project_id)
+            self.authorization.require_owner(project_id, actor=actor)
+            if project.group_id is not None:
+                # Deleting a grouped project removes it from group oversight too.
+                self.authorization.require_group_owner(project.group_id, actor=actor)
             remove_goal_links_to_project_contents(repository, project_id=project_id)
             repository.projects.delete(project_id)
         return project
@@ -400,13 +417,24 @@ class ProjectService(BaseService):
             return group
         group.updated_at = utc_now()
         with self.unit_of_work() as repository:
-            if before.group_read_all and not group.group_read_all:
-                with self._guard_access_loss(
+            guard = (
+                self._guard_access_loss(
                     self._group_user_ids(group_id), self._project_ids_for_group(group_id)
+                )
+                if before.group_read_all and not group.group_read_all
+                else nullcontext()
+            )
+            with guard:
+                if not repository.project_groups.update_if_current(
+                    group, expected_updated_at=before.updated_at
                 ):
-                    repository.project_groups.save(group)
-            else:
-                repository.project_groups.save(group)
+                    raise ConflictError("Group changed or was deleted. Refresh before editing.")
+                # Membership changes do not bump the group's timestamp. Once
+                # the write has acquired its lock, recheck ownership before
+                # committing and hold the owner rows through commit.
+                if not self.authorization.has_global_admin(actor):
+                    repository.lock_group_owner_memberships(group_id)
+                    self.authorization.require_group_owner(group_id, actor=actor)
         return group
 
     def delete_project_group(
@@ -416,8 +444,10 @@ class ProjectService(BaseService):
         actor: AuthContext | None = None,
     ) -> ProjectGroup:
         self.authorization.require_group_owner(group_id, actor=actor)
-        group = self.get_project_group(group_id)
         with self.unit_of_work() as repository:
+            repository.lock_group_owner_memberships(group_id)
+            self.authorization.require_group_owner(group_id, actor=actor)
+            group = self.get_project_group(group_id)
             # projects.group_id is ON DELETE SET NULL, so deleting a group with
             # children would silently strip their group-inherited owner access.
             _, child_count = repository.query_projects(group_id=group_id, limit=0)
@@ -493,6 +523,8 @@ class ProjectService(BaseService):
         self.authorization.require_group_owner(group_id, actor=actor)
         self.get_project_group(group_id)
         with self.unit_of_work() as repository:
+            repository.lock_group_owner_memberships(group_id)
+            self.authorization.require_group_owner(group_id, actor=actor)
             existing = repository.get_group_membership(group_id=group_id, user_id=user_id)
             if existing is None:
                 membership = GroupMembership(
@@ -528,6 +560,8 @@ class ProjectService(BaseService):
         self.authorization.require_group_owner(group_id, actor=actor)
         self.get_project_group(group_id)
         with self.unit_of_work() as repository:
+            repository.lock_group_owner_memberships(group_id)
+            self.authorization.require_group_owner(group_id, actor=actor)
             existing = repository.get_group_membership(group_id=group_id, user_id=user_id)
             if existing is None:
                 raise NotFoundError("Group membership does not exist.")
@@ -544,11 +578,7 @@ class ProjectService(BaseService):
         role: ProjectMembershipRole,
     ) -> GroupMembership:
         if membership.role == ProjectMembershipRole.OWNER:
-            membership = self._require_group_keeps_owner(
-                repository,
-                group_id=membership.group_id,
-                user_id=membership.user_id,
-            )
+            self._require_group_keeps_owner(repository, membership.group_id)
         projects = (
             self._project_ids_for_group(membership.group_id)
             if membership.role == ProjectMembershipRole.OWNER
@@ -569,41 +599,21 @@ class ProjectService(BaseService):
     ) -> GroupMembership:
         self.authorization.require_group_owner(group_id, actor=actor)
         with self.unit_of_work() as repository:
+            repository.lock_group_owner_memberships(group_id)
+            self.authorization.require_group_owner(group_id, actor=actor)
             membership = repository.get_group_membership(group_id=group_id, user_id=user_id)
             if membership is None:
                 raise NotFoundError("Group membership does not exist.")
             if membership.role == ProjectMembershipRole.OWNER:
-                membership = self._require_group_keeps_owner(
-                    repository,
-                    group_id=group_id,
-                    user_id=user_id,
-                )
+                self._require_group_keeps_owner(repository, group_id)
             project_ids = self._project_ids_for_group(group_id)
             with self._guard_access_loss({user_id}, project_ids):
                 repository.group_memberships.delete(membership.membership_id)
         return membership
 
     @staticmethod
-    def _require_group_keeps_owner(
-        repository: LabTrackerRepository,
-        *,
-        group_id: UUID,
-        user_id: UUID,
-    ) -> GroupMembership:
-        """Lock the group's owner rows and reject losing its last owner.
-
-        Callers invoke this before demoting or removing a group owner. The owner
-        rows are locked first so two concurrent demotions/removals cannot both
-        observe a second owner, and the membership is re-read under the lock.
-        Returns the refreshed membership for the caller to change.
-        """
-
-        repository.lock_group_owner_memberships(group_id)
-        membership = repository.get_group_membership(group_id=group_id, user_id=user_id)
-        if membership is None:
-            raise NotFoundError("Group membership does not exist.")
-        if membership.role != ProjectMembershipRole.OWNER:
-            return membership
+    def _require_group_keeps_owner(repository: LabTrackerRepository, group_id: UUID) -> None:
+        """Check the count while holding the group's membership lock."""
         memberships, _ = repository.query_group_memberships(
             group_id=group_id,
             limit=None,
@@ -614,7 +624,19 @@ class ProjectService(BaseService):
         )
         if owner_count <= 1:
             raise ValidationError("Groups must keep at least one owner.")
-        return membership
+
+    def _lock_group_projects(
+        self, repository: LabTrackerRepository, group_id: UUID, actor: AuthContext | None
+    ) -> list[Project]:
+        repository.lock_group_owner_memberships(group_id)
+        self.authorization.require_group_owner(group_id, actor=actor)
+        projects, _ = repository.query_projects(group_id=group_id, limit=None, offset=0)
+        for project in sorted(projects, key=lambda item: item.project_id):
+            repository.lock_project_owner_memberships(project.project_id)
+            current = repository.projects.get(project.project_id)
+            if current is None or current.group_id != group_id:
+                raise ConflictError("Group projects changed. Refresh before editing.")
+        return projects
 
     def upsert_group_project_memberships(
         self,
@@ -626,17 +648,10 @@ class ProjectService(BaseService):
     ) -> list[ProjectMembership]:
         self.authorization.require_group_owner(group_id, actor=actor)
         self.get_project_group(group_id)
-        projects = self.query_from_repository(
-            loader=lambda repository: repository.query_projects(
-                group_id=group_id,
-                limit=None,
-                offset=0,
-            ),
-        )
         memberships: list[ProjectMembership] = []
         with self.unit_of_work() as repository:
             sole_owner_project_ids: list[UUID] = []
-            for project in projects:
+            for project in self._lock_group_projects(repository, group_id, actor):
                 existing = repository.get_project_membership(
                     project_id=project.project_id,
                     user_id=user_id,
@@ -652,20 +667,13 @@ class ProjectService(BaseService):
                     )
                 else:
                     membership = existing
-                    if membership.role == ProjectMembershipRole.OWNER and role != membership.role:
-                        repository.lock_project_owner_memberships(project.project_id)
-                        membership = repository.get_project_membership(
-                            project_id=project.project_id,
-                            user_id=user_id,
-                        )
-                        if membership is None:
-                            continue
-                        if (
-                            membership.role == ProjectMembershipRole.OWNER
-                            and self._project_owner_count(repository, project.project_id) <= 1
-                        ):
-                            sole_owner_project_ids.append(project.project_id)
-                            continue
+                    if (
+                        membership.role == ProjectMembershipRole.OWNER
+                        and role != membership.role
+                        and self._project_owner_count(repository, project.project_id) <= 1
+                    ):
+                        sole_owner_project_ids.append(project.project_id)
+                        continue
                     membership.role = role
                     membership.updated_at = utc_now()
                 if sole_owner_project_ids:
@@ -692,33 +700,19 @@ class ProjectService(BaseService):
         memberships: list[ProjectMembership] = []
         sole_owner_project_ids: list[UUID] = []
         with self.unit_of_work() as repository:
-            projects, _ = repository.query_projects(
-                group_id=group_id,
-                limit=None,
-                offset=0,
-            )
-            for project in projects:
+            for project in self._lock_group_projects(repository, group_id, actor):
                 membership = repository.get_project_membership(
                     project_id=project.project_id,
                     user_id=user_id,
                 )
                 if membership is None:
                     continue
-                if membership.role == ProjectMembershipRole.OWNER:
-                    repository.lock_project_owner_memberships(project.project_id)
-                    refreshed = repository.get_project_membership(
-                        project_id=project.project_id,
-                        user_id=user_id,
-                    )
-                    if refreshed is None:
-                        continue
-                    membership = refreshed
-                    if (
-                        membership.role == ProjectMembershipRole.OWNER
-                        and self._project_owner_count(repository, project.project_id) <= 1
-                    ):
-                        sole_owner_project_ids.append(project.project_id)
-                        continue
+                if (
+                    membership.role == ProjectMembershipRole.OWNER
+                    and self._project_owner_count(repository, project.project_id) <= 1
+                ):
+                    sole_owner_project_ids.append(project.project_id)
+                    continue
                 memberships.append(membership)
             if sole_owner_project_ids:
                 project_list = ", ".join(str(project_id) for project_id in sole_owner_project_ids)
@@ -758,6 +752,8 @@ class ProjectService(BaseService):
         self.authorization.require_owner(project_id, actor=actor)
         self.get_project(project_id)
         with self.unit_of_work() as repository:
+            repository.lock_project_owner_memberships(project_id)
+            self.authorization.require_owner(project_id, actor=actor)
             membership = repository.get_project_membership(
                 project_id=project_id,
                 user_id=user_id,
@@ -792,6 +788,8 @@ class ProjectService(BaseService):
         self.authorization.require_owner(project_id, actor=actor)
         self.get_project(project_id)
         with self.unit_of_work() as repository:
+            repository.lock_project_owner_memberships(project_id)
+            self.authorization.require_owner(project_id, actor=actor)
             membership = repository.get_project_membership(
                 project_id=project_id,
                 user_id=user_id,
@@ -816,16 +814,19 @@ class ProjectService(BaseService):
     ) -> ProjectMembership:
         self.authorization.require_owner(project_id, actor=actor)
         with self.unit_of_work() as repository:
+            repository.lock_project_owner_memberships(project_id)
+            self.authorization.require_owner(project_id, actor=actor)
             membership = repository.get_project_membership(
                 project_id=project_id,
                 user_id=user_id,
             )
             if membership is None:
                 raise NotFoundError("Project membership does not exist.")
-            if membership.role == ProjectMembershipRole.OWNER:
-                repository.lock_project_owner_memberships(project_id)
-                if self._project_owner_count(repository, project_id) <= 1:
-                    raise ValidationError("Projects must keep at least one owner.")
+            if (
+                membership.role == ProjectMembershipRole.OWNER
+                and self._project_owner_count(repository, project_id) <= 1
+            ):
+                raise ValidationError("Projects must keep at least one owner.")
             with self._guard_access_loss({user_id}, {project_id}):
                 repository.project_memberships.delete(membership.membership_id)
         return membership
@@ -851,20 +852,11 @@ class ProjectService(BaseService):
     ) -> ProjectMembership:
         if membership.role == role:
             return membership
-        if membership.role == ProjectMembershipRole.OWNER and role != membership.role:
-            repository.lock_project_owner_memberships(project_id)
-            refreshed = repository.get_project_membership(
-                project_id=project_id,
-                user_id=membership.user_id,
-            )
-            if refreshed is None:
-                raise NotFoundError("Project membership does not exist.")
-            membership = refreshed
-            if (
-                membership.role == ProjectMembershipRole.OWNER
-                and self._project_owner_count(repository, project_id) <= 1
-            ):
-                raise ValidationError("Projects must keep at least one owner.")
+        if (
+            membership.role == ProjectMembershipRole.OWNER
+            and self._project_owner_count(repository, project_id) <= 1
+        ):
+            raise ValidationError("Projects must keep at least one owner.")
         membership.role = role
         membership.updated_at = utc_now()
         return membership

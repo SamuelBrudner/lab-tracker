@@ -11,6 +11,7 @@ import json
 import math
 import os
 import shutil
+import sqlite3
 import sys
 import threading
 import time
@@ -1137,7 +1138,7 @@ def main(argv: list[str] | None = None) -> None:
                 backup_dir=args.to or settings.backup_path,
                 keep=args.keep if args.keep is not None else settings.backup_keep,
             )
-        except BackupError as exc:
+        except (BackupError, OSError, sqlite3.DatabaseError) as exc:
             print(f"Backup failed: {exc}", file=sys.stderr)
             raise SystemExit(1) from exc
         print(json.dumps(result.as_dict(), indent=2))
@@ -1149,7 +1150,7 @@ def main(argv: list[str] | None = None) -> None:
                 args.database_url or settings.database_url,
                 force=args.force,
             )
-        except BackupError as exc:
+        except (BackupError, OSError, sqlite3.DatabaseError) as exc:
             print(f"Restore failed: {exc}", file=sys.stderr)
             raise SystemExit(1) from exc
         print(json.dumps(result.as_dict(), indent=2))

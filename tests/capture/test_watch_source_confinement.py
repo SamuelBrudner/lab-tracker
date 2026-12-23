@@ -52,6 +52,7 @@ from lab_tracker_client.watch import (
     sync_outbox,
     write_event,
 )
+from tests.support.capture import in_process_tracker
 
 SECRET = b"-----BEGIN OPENSSH PRIVATE KEY-----\nnot-a-real-key\n"
 SECRET_HASH = hashlib.sha256(SECRET).hexdigest()
@@ -729,8 +730,8 @@ def test_sync_refuses_a_hard_linked_staged_note_file(
     assert not server.leaked()
 
 
-def test_a_hard_linked_session_output_is_still_checked_as_usual(
-    config: WatchConfig, tmp_path: Path
+def test_a_hard_linked_session_output_registers_its_path_and_checksum(
+    config: WatchConfig, tmp_path: Path, client, admin_auth_headers
 ) -> None:
     """Registering a session output sends no bytes, so hard links are allowed."""
 
@@ -741,11 +742,30 @@ def test_a_hard_linked_session_output_is_still_checked_as_usual(
         os.link(inbox / "frame.tif", tmp_path / "frame-copy.tif")
     except OSError as exc:
         pytest.skip(f"hard links are unavailable: {exc}")
-    scan = scan_watch(
-        config, mode="files", root=inbox, sink=SINK_ACQUISITION_OUTPUT, session_id="session-1"
-    )
+    with in_process_tracker(client, admin_auth_headers) as tracker:
+        project = tracker.get_or_create_project(name="Shared frame").id
+        saved = client.post(
+            "/sessions",
+            headers=admin_auth_headers,
+            json={"project_id": project, "session_type": "operational"},
+        )
+        saved.raise_for_status()
+        session_id = saved.json()["data"]["session_id"]
+        scan_watch(
+            config,
+            mode="files",
+            root=inbox,
+            sink=SINK_ACQUISITION_OUTPUT,
+            project_id=project,
+            session_id=session_id,
+        )
+        assert not sync_outbox(tracker, config)["errors"]
 
-    assert watch_module._stale_reason(read_event(scan["imported"][0]["event_path"])) == ""
+    [output] = client.get(f"/sessions/{session_id}/outputs", headers=admin_auth_headers).json()[
+        "data"
+    ]
+    assert output["file_path"] == "frame.tif"
+    assert output["checksum"] == hashlib.sha256(b"frame").hexdigest()
 
 
 def test_sync_marks_a_queued_manifest_acquisition_output_event_stale(

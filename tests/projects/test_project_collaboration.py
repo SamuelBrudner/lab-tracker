@@ -6,6 +6,7 @@ from uuid import uuid4
 from fastapi.testclient import TestClient
 
 from lab_tracker.auth import Role
+from tests.support.project_graph import create_project
 
 
 def _auth_headers(token: str) -> dict[str, str]:
@@ -45,12 +46,6 @@ def _register_user_with_role(
     )
     assert login_response.status_code == 200
     return login_response.json()["data"]["access_token"], str(user.user_id)
-
-
-def _create_project(client: TestClient, headers: dict[str, str], name: str) -> str:
-    response = client.post("/projects", json={"name": name}, headers=headers)
-    assert response.status_code == 201
-    return response.json()["data"]["project_id"]
 
 
 class FakeDraftClient:
@@ -96,8 +91,8 @@ def test_project_membership_scopes_reads_and_contributor_notes(
     admin_auth_headers: dict[str, str],
 ):
     undergrad_headers = _auth_headers(_register_user(client, "undergrad"))
-    temporal_project = _create_project(client, admin_auth_headers, "Temporal odor coding")
-    other_project = _create_project(client, admin_auth_headers, "Other project")
+    temporal_project = create_project(client, admin_auth_headers, "Temporal odor coding")
+    other_project = create_project(client, admin_auth_headers, "Other project")
 
     add_member = client.post(
         f"/projects/{temporal_project}/members",
@@ -165,7 +160,7 @@ def test_project_member_patch_updates_existing_member_without_creating_new_one(
 ):
     member_token, member_user_id = _register_user_with_id(client, "membership-patch-target")
     member_headers = _auth_headers(member_token)
-    project_id = _create_project(client, admin_auth_headers, "Membership patch")
+    project_id = create_project(client, admin_auth_headers, "Membership patch")
 
     create_member = client.post(
         f"/projects/{project_id}/members",
@@ -208,7 +203,7 @@ def test_project_member_patch_rejects_nonmembers_and_unknown_users(
 ):
     _, nonmember_user_id = _register_user_with_id(client, "membership-patch-nonmember")
     unknown_user_id = str(uuid4())
-    project_id = _create_project(client, admin_auth_headers, "Membership patch rejects")
+    project_id = create_project(client, admin_auth_headers, "Membership patch rejects")
 
     nonmember_update = client.patch(
         f"/projects/{project_id}/members/{nonmember_user_id}",
@@ -237,7 +232,7 @@ def test_project_member_create_checks_owner_before_resolving_user(
     nonowner_token, _ = _register_user_with_id(client, "member-create-nonowner")
     _register_user_with_id(client, "member-create-target")
     nonowner_headers = _auth_headers(nonowner_token)
-    project_id = _create_project(client, admin_auth_headers, "Membership create ordering")
+    project_id = create_project(client, admin_auth_headers, "Membership create ordering")
 
     missing_user = client.post(
         f"/projects/{project_id}/members",
@@ -262,7 +257,7 @@ def test_project_member_delete_revokes_project_access(
 ):
     member_token, member_user_id = _register_user_with_id(client, "membership-delete-target")
     member_headers = _auth_headers(member_token)
-    project_id = _create_project(client, admin_auth_headers, "Membership delete")
+    project_id = create_project(client, admin_auth_headers, "Membership delete")
     create_member = client.post(
         f"/projects/{project_id}/members",
         json={"user_id": member_user_id, "role": "viewer"},
@@ -297,7 +292,7 @@ def test_project_member_patch_and_delete_keep_at_least_one_owner(
         "editor",
     )
     owner_headers = _auth_headers(owner_token)
-    project_id = _create_project(client, owner_headers, "Membership sole owner")
+    project_id = create_project(client, owner_headers, "Membership sole owner")
 
     demote_owner = client.patch(
         f"/projects/{project_id}/members/{owner_user_id}",
@@ -326,7 +321,7 @@ def test_project_contributor_can_use_core_write_routes(
 ):
     contributor_headers = _auth_headers(_register_user(client, "core-contributor"))
     viewer_headers = _auth_headers(_register_user(client, "core-viewer"))
-    project_id = _create_project(client, admin_auth_headers, "Contributor write surface")
+    project_id = create_project(client, admin_auth_headers, "Contributor write surface")
 
     add_contributor = client.post(
         f"/projects/{project_id}/members",
@@ -436,7 +431,7 @@ def test_contributor_submits_graph_change_set_for_admin_review(
     admin_auth_headers: dict[str, str],
 ):
     undergrad_headers = _auth_headers(_register_user(client, "graph-undergrad"))
-    project_id = _create_project(client, admin_auth_headers, "Temporal odor coding")
+    project_id = create_project(client, admin_auth_headers, "Temporal odor coding")
     client.post(
         f"/projects/{project_id}/members",
         json={"username": "graph-undergrad", "role": "contributor"},

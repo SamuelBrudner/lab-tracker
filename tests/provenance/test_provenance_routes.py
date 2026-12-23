@@ -4,8 +4,8 @@ from uuid import uuid4
 
 from fastapi.testclient import TestClient
 
+from tests.provenance.helpers import node_by_id
 from tests.support.project_graph import two_results
-from tests.support.provenance import node_by_id
 
 
 def _node_type_includes(node: dict[str, object], node_type: str) -> bool:
@@ -555,24 +555,26 @@ def test_records_honor_format_preferences_and_exclusions(client, admin_auth_head
         assert graph.json() == client.get(path + "/provenance", headers=headers).json()
 
 
-def test_single_resource_envelopes_carry_the_canonical_iri(
-    client: TestClient,
-    admin_auth_headers: dict[str, str],
+def test_record_links_match_their_nodes_on_the_configured_public_server(
+    client, admin_auth_headers, monkeypatch
 ):
-    headers = admin_auth_headers
-    _, dataset_id, _, _, _ = _create_committed_dataset_with_provenance(client, headers)
+    _, record, _ = two_results(client, admin_auth_headers)
     canonical = "https://lab.example.org"
-
-    settings = client.app.state.settings
-    original = settings.base_url
-    settings.base_url = canonical
-    try:
-        envelope = client.get(f"/datasets/{dataset_id}", headers=headers).json()
-    finally:
-        settings.base_url = original
-
-    assert envelope["meta"]["iri"] == f"{canonical}/datasets/{dataset_id}"
-    assert envelope["data"]["dataset_id"] == dataset_id
+    monkeypatch.setattr(client.app.state.settings, "base_url", canonical)
+    for collection, key in (
+        ("datasets", "dataset_id"),
+        ("analyses", "analysis_id"),
+        ("claims", "claim_id"),
+    ):
+        path = f"/{collection}/{record[key]}"
+        response = client.get(path, headers=admin_auth_headers)
+        assert response.status_code == 200, response.text
+        envelope = response.json()
+        assert envelope["data"][key] == record[key]
+        assert envelope["meta"]["iri"] == canonical + path
+        provenance = client.get(path + "/provenance", headers=admin_auth_headers)
+        assert provenance.status_code == 200, provenance.text
+        node_by_id(provenance.json(), envelope["meta"]["iri"])
 
 
 # --- Sidecars carry the story around the record (m11) ---

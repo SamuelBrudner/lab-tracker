@@ -6,7 +6,7 @@ from threading import Barrier
 from uuid import UUID, uuid4
 
 import pytest
-from sqlalchemy import create_engine, func, inspect, select, text
+from sqlalchemy import func, inspect, select, text
 from sqlalchemy.orm import sessionmaker
 
 from lab_tracker.db import Base
@@ -27,6 +27,7 @@ from lab_tracker.services.graph_draft_generation import (
     provider_generation_lease_seconds,
 )
 from lab_tracker.sqlalchemy_repository import SQLAlchemyLabTrackerRepository
+from tests.support.database import create_test_engine
 
 
 def _now() -> datetime:
@@ -82,7 +83,7 @@ def _seed_project_and_note(repository: SQLAlchemyLabTrackerRepository) -> tuple[
 
 @pytest.fixture()
 def fencing_repository():
-    engine = create_engine("sqlite+pysqlite:///:memory:", future=True)
+    engine = create_test_engine("sqlite+pysqlite:///:memory:", future=True)
     Base.metadata.create_all(engine)
     factory = sessionmaker(bind=engine, autoflush=False, future=True)
     session = factory()
@@ -259,7 +260,7 @@ def test_generation_lease_uses_wrapped_provider_timeout_plus_margin() -> None:
 def test_sqlite_migration_exposes_fencing_columns_defaults_and_indexes(
     migrated_sqlite_database_url: str,
 ) -> None:
-    engine = create_engine(migrated_sqlite_database_url, future=True)
+    engine = create_test_engine(migrated_sqlite_database_url, future=True)
     schema = inspect(engine)
     change_set_columns = {column["name"] for column in schema.get_columns("graph_change_sets")}
     batch_run_columns = {column["name"] for column in schema.get_columns("graph_draft_batch_runs")}
@@ -363,7 +364,7 @@ def test_sqlite_migration_exposes_fencing_columns_defaults_and_indexes(
 def test_postgres_first_claim_race_reclaim_and_stale_completion_are_fenced(
     migrated_postgres_database_url: str,
 ) -> None:
-    engine = create_engine(migrated_postgres_database_url, future=True)
+    engine = create_test_engine(migrated_postgres_database_url, future=True)
     factory = sessionmaker(bind=engine, autoflush=False, future=True)
     with factory() as seed_session:
         seed_repository = SQLAlchemyLabTrackerRepository(seed_session)

@@ -10,9 +10,13 @@ from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
+from urllib.parse import unquote, urlsplit
+from urllib.request import url2pathname
 from uuid import uuid4
 
+from sqlalchemy.dialects.sqlite import pysqlite
 from sqlalchemy.engine import make_url
+from sqlalchemy.exc import ArgumentError
 
 from lab_tracker.process_lock import ProcessLock
 
@@ -59,10 +63,35 @@ def sqlite_database_path(database_url: str) -> Path | None:
     url = make_url(database_url)
     if url.get_backend_name() != "sqlite":
         return None
-    database = url.database
-    if not database or database == ":memory:":
+    if not url.database or url.database == ":memory:":
         return None
-    return Path(database).expanduser().resolve()
+
+    # Ask the same dialect as the app which filename the driver receives.
+    # A plain path can contain literal percent signs and a literal "file:".
+    try:
+        args, options = pysqlite.dialect().create_connect_args(url)
+    except (ArgumentError, TypeError, ValueError) as exc:
+        raise BackupError("Cannot determine the SQLite file from this URL.") from exc
+    filename = str(args[0])
+    if options.get("uri") and filename.startswith("file:"):
+        # A URL parser discards embedded newlines and tabs. Refuse such
+        # names instead of choosing a different file for an offline restore.
+        if any(c in filename for c in ("\n", "\r", "\t", "#")):
+            raise BackupError("Encode special characters in the SQLite file URI.")
+        try:
+            uri = urlsplit(filename)
+        except ValueError as exc:
+            raise BackupError("Invalid SQLite file URI.") from exc
+        if uri.netloc not in ("", "localhost") or "vfs" in url.query:
+            raise BackupError("Backup and restore require a local SQLite file.")
+        # SQLite recognizes the decoded memory name before any filesystem
+        # lookup. Windows path conversion treats its colons as drive markers.
+        if url.query.get("mode") == "memory" or unquote(uri.path) == ":memory:":
+            return None
+        filename = url2pathname(uri.path)
+        if not filename or "\x00" in filename:
+            raise BackupError("Cannot determine the local SQLite file from this URL.")
+    return Path(filename).resolve()
 
 
 def database_lock_path(database_url: str) -> Path | None:
@@ -147,6 +176,11 @@ def create_sqlite_backup(
         if not skip_missing:
             raise BackupError(f"SQLite database has no tables: {source_path}") from exc
         return BackupResult(source_path, None, skipped_reason="database has no tables yet")
+    except sqlite3.DatabaseError as exc:
+        raise BackupError(
+            f"Could not copy {source_path}: {exc}. Check the database and backup directory "
+            "before retrying. Earlier backups have been kept."
+        ) from exc
     finally:
         _remove_sqlite_sidecars(temp_path)
         temp_path.unlink(missing_ok=True)
@@ -272,6 +306,11 @@ def _prepare_restore_target(path: Path) -> None:
     except sqlite3.OperationalError as exc:
         raise BackupError(
             f"Refusing to restore because the target database appears to be in use: {path}"
+        ) from exc
+    except sqlite3.DatabaseError as exc:
+        raise BackupError(
+            f"Cannot safely replace {path}: {exc}. Keep the damaged database and its "
+            "journal files together. Restore to a new database path with --database-url."
         ) from exc
 
 

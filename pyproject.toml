@@ -54,6 +54,7 @@ test = [
   "pytest",
   "pytest-cov",
   "pytest-xdist",
+  "pyyaml>=6",
   "pyld",
   # Exercise the optional `decode` extra in CI (wheels exist for CPython
   # 3.10-3.12+ on Linux, macOS, and Windows).
@@ -119,6 +120,8 @@ pythonpath = ["."]
 # force serial (e.g. for pdb/debugging a single test).
 addopts = ["--cov=lab_tracker", "-n", "auto"]
 markers = [
+  "feature_reads: connected client and MCP checks for lists, edits and linked records",
+  "sqlite_modern: SQLite transaction behavior requiring Python 3.12 or newer",
   "windows: requires native Windows APIs or path semantics",
   "docker: requires the Docker Compose CLI",
   "rscript: runs the R capture client with Rscript",

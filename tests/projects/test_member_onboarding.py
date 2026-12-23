@@ -32,6 +32,10 @@ from lab_tracker.models import (
 from lab_tracker.schemas import MemberOnboardingCheckpointRequest
 from lab_tracker.services.graph_draft_batch_policy import staged_notes_in_window
 from lab_tracker.sqlalchemy_repository import SQLAlchemyLabTrackerRepository
+from tests.support.drafts import upload_image_note
+from tests.support.drafts_patches import draft_patch
+from tests.support.drafts_providers import FakeDraftClient
+from tests.support.project_graph import create_project
 
 
 def _checkpoint_payload(**overrides: Any) -> dict[str, Any]:
@@ -47,13 +51,7 @@ def _checkpoint_payload(**overrides: Any) -> dict[str, Any]:
 
 
 def _project(client: TestClient, headers: dict[str, str]) -> str:
-    response = client.post(
-        "/projects",
-        json={"name": f"Ongoing assay {uuid4().hex[:8]}"},
-        headers=headers,
-    )
-    assert response.status_code == 201, response.text
-    return response.json()["data"]["project_id"]
+    return create_project(client, headers, f"Ongoing assay {uuid4().hex[:8]}")
 
 
 def _checkpoint(
@@ -465,11 +463,7 @@ def test_manual_alignment_requires_every_resolution_and_separate_same_author_cap
         assert protected.status_code == 422, protected.text
 
 
-def test_ai_alignment_consent_constraints_zero_accepted_and_owner_queue(
-    client: TestClient,
-    admin_auth_headers: dict[str, str],
-) -> None:
-    project_id = _project(client, admin_auth_headers)
+def _alignment_draft(client, admin_auth_headers, project_id):
     state = _checkpoint(client, admin_auth_headers, project_id)
     checkpoint_id = state["checkpoint"]["note_id"]
     fake = FakeOnboardingDraftClient(_create_question_patch(project_id, checkpoint_id))
@@ -480,7 +474,38 @@ def test_ai_alignment_consent_constraints_zero_accepted_and_owner_queue(
         headers=admin_auth_headers,
     )
     assert aligned.status_code == 200, aligned.text
-    draft = aligned.json()["data"]["alignment"]["draft"]
+    return aligned.json()["data"]["alignment"]["draft"]
+
+
+def test_draft_queue_separates_onboarding_from_general_reviews(client, admin_auth_headers):
+    project_id = _project(client, admin_auth_headers)
+    onboarding = _alignment_draft(client, admin_auth_headers, project_id)
+    note_id = upload_image_note(client, admin_auth_headers, project_id)
+    client.app.state.graph_draft_client_factory = lambda _: FakeDraftClient(draft_patch(project_id))
+    general = client.post(f"/notes/{note_id}/graph-drafts", headers=admin_auth_headers)
+    assert general.status_code == 201, general.text
+
+    for purpose, draft in (
+        ("member_checkpoint_alignment", onboarding),
+        ("general", general.json()["data"]),
+    ):
+        assert draft["status"] == "ready", draft
+        result = client.get(
+            "/graph-drafts",
+            params={"project_id": project_id, "purpose": purpose},
+            headers=admin_auth_headers,
+        )
+        assert result.status_code == 200, result.text
+        assert [row["change_set_id"] for row in result.json()["data"]] == [draft["change_set_id"]]
+        assert result.json()["meta"]["total"] == 1
+
+
+def test_ai_alignment_consent_constraints_zero_accepted_and_owner_queue(
+    client: TestClient,
+    admin_auth_headers: dict[str, str],
+) -> None:
+    project_id = _project(client, admin_auth_headers)
+    draft = _alignment_draft(client, admin_auth_headers, project_id)
     assert draft["purpose"] == "member_checkpoint_alignment"
     consent = draft["context_packet"]["external_provider_acknowledgement"]
     assert consent["acknowledged"] is True

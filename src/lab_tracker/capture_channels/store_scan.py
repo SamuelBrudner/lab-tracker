@@ -73,6 +73,7 @@ from lab_tracker.capture_channels.common import (
     bound_value,
     stable_key,
 )
+from lab_tracker.capture_channels.poll_state import StoreScanBaseline
 from lab_tracker.capture_channels.settings import StoreScan
 from lab_tracker.data_store_definition import ValidatedDataStoreDefinition
 from lab_tracker.local_filesystem_authority import LocalFilesystemAuthority
@@ -156,9 +157,25 @@ class ListedFile:
     size: int
     modified_at: datetime | None
     provider_hashes: tuple[tuple[str, str], ...] = ()
+    # datetime holds microseconds. Rclone can report three more digits.
+    extra_nanoseconds: int = 0
 
-    def capture_key(self, store_name: str) -> str:
-        modified = self.modified_at.isoformat() if self.modified_at else ""
+    @property
+    def modified_iso(self) -> str:
+        if self.modified_at is None:
+            return ""
+        if not self.extra_nanoseconds:
+            return self.modified_at.isoformat()
+        stamp = self.modified_at.isoformat(timespec="microseconds")
+        return f"{stamp[:-6]}{self.extra_nanoseconds:03d}{stamp[-6:]}"
+
+    def capture_key(self, store_id: UUID) -> str:
+        return stable_key(
+            "store-v2", str(store_id), self.locator.path, str(self.size), self.modified_iso
+        )
+
+    def legacy_capture_key(self, store_name: str) -> str:
+        modified = self.modified_at.replace(microsecond=0).isoformat() if self.modified_at else ""
         return stable_key("store", store_name, self.locator.path, str(self.size), modified)
 
 
@@ -298,13 +315,15 @@ class _Walk:
         locator = _locator(components)
         if locator is None or not self.include(locator):
             return True
+        seconds, nanos = divmod(stat_result.st_mtime_ns, 1_000_000_000)
         self.files.append(
             ListedFile(
                 locator=locator,
                 size=int(stat_result.st_size),
-                modified_at=datetime.fromtimestamp(stat_result.st_mtime, timezone.utc).replace(
-                    microsecond=0
+                modified_at=datetime.fromtimestamp(seconds, timezone.utc).replace(
+                    microsecond=nanos // 1000
                 ),
+                extra_nanoseconds=nanos % 1000,
             )
         )
         if len(self.files) >= MAX_LISTED_FILES:
@@ -564,11 +583,13 @@ def parse_rclone_listing(
         locator = _locator((*base, *parts))
         if locator is None or not include(locator):
             continue
+        modified, extra = _rclone_time(entry.get("ModTime"))
         files.append(
             ListedFile(
                 locator=locator,
                 size=size,
-                modified_at=_rclone_time(entry.get("ModTime")),
+                modified_at=modified,
+                extra_nanoseconds=extra,
                 provider_hashes=_provider_hashes(entry.get("Hashes")),
             )
         )
@@ -577,18 +598,20 @@ def parse_rclone_listing(
     return StoreListing(tuple(files), False)
 
 
-def _rclone_time(value: object) -> datetime | None:
+def _rclone_time(value: object) -> tuple[datetime | None, int]:
     if not isinstance(value, str) or not value:
-        return None
+        return None, 0
+    fraction = _FRACTION_RE.search(value)
+    extra = int(fraction.group(1)[6:9].ljust(3, "0")) if fraction else 0
+    # Python 3.10 accepts only three or six fractional digits.
     normalized = _FRACTION_RE.sub(lambda match: "." + match.group(1)[:6].ljust(6, "0"), value, 1)
-    normalized = normalized.replace("Z", "+00:00")
     try:
-        parsed = datetime.fromisoformat(normalized)
+        parsed = datetime.fromisoformat(normalized.replace("Z", "+00:00"))
     except ValueError:
-        return None
+        return None, 0
     if parsed.tzinfo is None:
-        return None
-    return parsed.astimezone(timezone.utc).replace(microsecond=0)
+        return None, 0
+    return parsed.astimezone(timezone.utc), extra
 
 
 def _provider_hashes(value: object) -> tuple[tuple[str, str], ...]:
@@ -621,13 +644,13 @@ class ScanApi(Protocol):
 class BaselineStore(Protocol):
     """Where a scan remembers the files that existed when it was first enabled."""
 
-    def store_scan_baseline(self, scan_key: str) -> frozenset[str] | None: ...
+    def store_scan_baseline(self, scan_key: str) -> StoreScanBaseline | None: ...
 
     def set_store_scan_baseline(self, scan_key: str, keys: frozenset[str]) -> None: ...
 
     def adopt_store_scan_baseline(
         self, legacy_key: str, scan_key: str
-    ) -> frozenset[str] | None: ...
+    ) -> StoreScanBaseline | None: ...
 
 
 @dataclass
@@ -689,7 +712,7 @@ def run_store_scan(
     result = StoreScanResult(listed=len(listing.files), truncated_listing=listing.truncated)
     matched = list(listing.files)
     result.matched = len(matched)
-    keys = {listed: listed.capture_key(store.name) for listed in matched}
+    keys = {listed: listed.capture_key(authority.store_id) for listed in matched}
     identity = scan_key(scan, store_id=authority.store_id)
     baseline = baselines.store_scan_baseline(identity)
     if baseline is None:
@@ -703,9 +726,20 @@ def run_store_scan(
             result.baseline_recorded = len(recorded)
             return result
         baselines.set_store_scan_baseline(identity, frozenset())
-        baseline = frozenset()
+        baseline = StoreScanBaseline(frozenset())
+    # Only scans active before the upgrade can own old name-only captures.
+    # A fresh registration must never borrow them from the previous store.
+    legacy = (
+        {listed: listed.legacy_capture_key(store.name) for listed in matched}
+        if baseline.legacy_file_keys
+        else {}
+    )
     candidates = sorted(
-        (listed for listed in matched if keys[listed] not in baseline),
+        (
+            listed
+            for listed in matched
+            if keys[listed] not in baseline.keys and legacy.get(listed) not in baseline.keys
+        ),
         key=lambda listed: (listed.modified_at or now, listed.locator.path),
     )
     hash_deadline = monotonic() + HASH_BUDGET_SECONDS
@@ -719,6 +753,16 @@ def run_store_scan(
         if api.find_note_by_client_capture_id(scan.project_id, key, actor=actor) is not None:
             result.already_captured += 1
             continue
+        if listed in legacy:
+            previous = api.find_note_by_client_capture_id(
+                scan.project_id, legacy[listed], actor=actor
+            )
+            if previous is not None and all(
+                previous.metadata.get(f"store_file_provider_hash_{name}", value) == value
+                for name, value in listed.provider_hashes
+            ):
+                result.already_captured += 1
+                continue
         if result.created >= MAX_NEW_FILES_PER_SCAN or expired():
             result.deferred += 1
             continue
@@ -783,9 +827,9 @@ def _pointer_metadata(
         "store_file_size_bytes": listed.size,
     }
     if listed.modified_at is not None:
-        metadata["store_file_modified_at"] = listed.modified_at.isoformat()
+        metadata["store_file_modified_at"] = listed.modified_iso
         # The file's own clock places it in time (sessions, day windows), not the poll.
-        metadata[CAPTURED_AT_KEY] = listed.modified_at.isoformat()
+        metadata[CAPTURED_AT_KEY] = listed.modified_iso
     for name, value in listed.provider_hashes:
         metadata[f"store_file_provider_hash_{name}"] = value
     if digest is not None:
@@ -802,7 +846,7 @@ def _pointer_text(
     digest: str | None,
     hash_max_bytes: int,
 ) -> str:
-    modified = listed.modified_at.isoformat() if listed.modified_at else "unknown"
+    modified = listed.modified_iso or "unknown"
     lines = [
         f"New file in data store {store.name}: {listed.locator.path}",
         f"{listed.size} bytes, modified {modified}",

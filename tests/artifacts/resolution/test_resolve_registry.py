@@ -11,7 +11,6 @@ from lab_tracker.artifact_resolution import (
     LocalFilesystemResolver,
     LocalStoreResolutionTarget,
     RcloneStoreResolutionTarget,
-    RecoveryPolicy,
     ResolutionStatus,
     ResolvedArtifact,
     ResolverRegistry,
@@ -24,24 +23,18 @@ from lab_tracker.artifact_resolution import (
 from lab_tracker.artifact_resolution_limits import (
     ArtifactContentBoundsError,
 )
-from lab_tracker.local_filesystem_operations import (
-    BoundedLocalFilesystemOperations,
-)
 from lab_tracker.local_path_policy import LocalPathPolicy
 from lab_tracker.local_resolution_budget import (
     LocalResolutionLimits,
 )
 from lab_tracker.models import ExternalArtifactReference, StoreKind
-from tests.support.artifact_resolution import (
-    _CallbackLocalFileReader,
-    _direct_recovery_result,
+from tests.artifacts.resolution.helpers import (
     _git_store_target,
     _local_ref,
     _local_store_target,
     _rclone_store_target,
     _registered_http_target,
     _sha256,
-    _StaticLocalRecoveryEnumerator,
     _store_proof,
     _write,
 )
@@ -874,59 +867,27 @@ def test_default_registry_threads_allowed_roots_into_local_resolver(tmp_path):
     assert result.status is ResolutionStatus.UNRESOLVED
 
 
-def test_default_registry_preserves_explicit_local_policy_identity(tmp_path):
-    data = b"shared local policy"
-    inside = _write(tmp_path, "shared.txt", data)
-    policy = LocalPathPolicy([tmp_path])
-
+def test_explicit_path_policy_and_read_limit_apply_to_registered_files(tmp_path):
+    root = tmp_path / "store"
+    root.mkdir()
+    data = b"12345678"
+    file = _write(root, "data.bin", data)
+    proof = _store_proof(StoreKind.LOCAL_FS, str(root))
     registry = default_registry(
         allowed_roots=[],
-        local_path_policy=policy,
+        local_path_policy=LocalPathPolicy([tmp_path]),
+        local_resolution_limits=LocalResolutionLimits(max_read_bytes=len(data)),
     )
-    resolver = next(
-        candidate
-        for candidate in registry._resolvers
-        if isinstance(candidate, LocalFilesystemResolver)
-    )
-    result = resolver.resolve(_local_ref(inside, _sha256(data)))
+    target = _local_store_target(proof, "data.bin", _sha256(data))
+    verified = registry.resolve_prepared(target)
+    assert verified.status is ResolutionStatus.VERIFIED
+    assert verified.content == data
 
-    assert isinstance(resolver._file_reader, BoundedLocalFilesystemOperations)
-    assert resolver._recovery_enumerator is resolver._file_reader
-    assert resolver._file_reader.authority.legacy_roots == (str(tmp_path),)
-    assert not hasattr(resolver, "_operator_policy")
-    assert result.status is ResolutionStatus.VERIFIED
-
-
-def test_default_registry_preserves_explicit_local_reader_limits_and_recovery_identity():
-    def unexpected_read(_target, _budget, _stdout_consumer):
-        raise AssertionError("identity test unexpectedly read a file")
-
-    reader = _CallbackLocalFileReader(unexpected_read)
-    enumerator = _StaticLocalRecoveryEnumerator(_direct_recovery_result())
-    limits = LocalResolutionLimits(max_read_bytes=1234, deadline_seconds=2.5)
-    recovery = RecoveryPolicy(
-        enabled=True,
-        max_files=7,
-        max_directories=11,
-        max_bytes=1234,
-    )
-
-    registry = default_registry(
-        local_file_reader=reader,
-        local_recovery_enumerator=enumerator,
-        local_resolution_limits=limits,
-        recovery=recovery,
-    )
-    resolver = next(
-        candidate
-        for candidate in registry._resolvers
-        if isinstance(candidate, LocalFilesystemResolver)
-    )
-
-    assert resolver._file_reader is reader
-    assert resolver._recovery_enumerator is enumerator
-    assert resolver._limits is limits
-    assert resolver._recovery is recovery
+    oversized = data + b"9"
+    file.write_bytes(oversized)
+    refused = registry.resolve_prepared(_local_store_target(proof, "data.bin", _sha256(oversized)))
+    assert refused.status is ResolutionStatus.UNRESOLVED
+    assert refused.content is None
 
 
 def test_registry_never_falls_back_to_ordinary_resolve_for_local_store(tmp_path):

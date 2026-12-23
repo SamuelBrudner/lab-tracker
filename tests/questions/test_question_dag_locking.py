@@ -3,7 +3,6 @@ from __future__ import annotations
 from uuid import UUID, uuid4
 
 import pytest
-from sqlalchemy import create_engine
 from sqlalchemy.orm import Session
 
 from lab_tracker.auth import AuthContext, Role
@@ -17,6 +16,7 @@ from lab_tracker.models import (
 from lab_tracker.sqlalchemy_repository import SQLAlchemyLabTrackerRepository
 from lab_tracker.sqlalchemy_repository_parts import repository as repository_module
 from tests.support.api import repository_backed_api
+from tests.support.database import create_test_engine
 
 
 def test_question_dag_lock_key_is_stable_signed_and_uses_the_entire_uuid() -> None:
@@ -34,7 +34,7 @@ def test_question_dag_lock_key_is_stable_signed_and_uses_the_entire_uuid() -> No
 
 
 def test_sqlite_question_dag_lock_is_a_no_op() -> None:
-    engine = create_engine("sqlite+pysqlite:///:memory:", future=True)
+    engine = create_test_engine("sqlite+pysqlite:///:memory:", future=True)
     try:
         with Session(engine) as session:
             repository = SQLAlchemyLabTrackerRepository(session)

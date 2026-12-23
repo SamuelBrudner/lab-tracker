@@ -311,3 +311,59 @@ def test_json_ld_keeps_citation_revisions_separate_from_run_and_input(
                     assert target["externalContentHash"] == _artifact(revision)["content_hash"]
                     used.add(revision)
         assert used == sources
+
+
+def test_write_routes_reject_unknown_and_removed_fields(
+    client: TestClient,
+    admin_auth_headers: dict[str, str],
+):
+    headers = admin_auth_headers
+    project_id = client.post(
+        "/projects",
+        json={"name": "Audit project"},
+        headers=headers,
+    ).json()["data"]["project_id"]
+
+    project_response = client.post(
+        "/projects",
+        json={"name": "Audit project", "created_by": "spoofed-user"},
+        headers=headers,
+    )
+    assert project_response.status_code == 422
+
+    question_response = client.post(
+        "/questions",
+        json={
+            "project_id": project_id,
+            "text": "Should actor identity be derived server side?",
+            "question_type": "descriptive",
+            "created_by": "spoofed-user",
+            "source_provenance": "ocr://note-123",
+        },
+        headers=headers,
+    )
+    assert question_response.status_code == 422
+
+    note_response = client.post(
+        "/notes",
+        json={
+            "project_id": project_id,
+            "raw_content": "audit test note",
+            "created_by": "spoofed-user",
+            "extracted_entities": [{"label": "Neuron"}],
+        },
+        headers=headers,
+    )
+    assert note_response.status_code == 422
+
+    session_response = client.post(
+        "/sessions",
+        json={
+            "project_id": project_id,
+            "session_type": "operational",
+            "created_by": "spoofed-user",
+            "status": "closed",
+        },
+        headers=headers,
+    )
+    assert session_response.status_code == 422

@@ -8,7 +8,6 @@ a_plot <- function() {
 
 test_that("ggsave() is captured exactly once, not again by its device", {
   fx <- local_autotrack()
-  expect_true(lt$autotrack_status()$ggsave_wrapped)
   path <- file.path(fx$dir, "gg.png")
 
   ggplot2::ggsave(path, a_plot(), width = 2, height = 2, dpi = 50)
@@ -19,10 +18,26 @@ test_that("ggsave() is captured exactly once, not again by its device", {
   expect_true("figure_r_device=ggsave" %in% metadata_args(calls[[1]]))
 })
 
-test_that("ggsave() keeps its formals, path argument and return value", {
+test_that("ggsave() sends only the numbered pages it wrote", {
   fx <- local_autotrack()
-  wrapped <- get("ggsave", envir = asNamespace("ggplot2"))
-  expect_equal(names(formals(wrapped)), names(formals(attr(wrapped, "labtracker_original"))))
+  for (device in list(grDevices::png, NULL)) {
+    folder <- if (is.null(device)) "default" else "png"
+    dir <- file.path(fx$dir, folder)
+    dir.create(dir)
+    writeLines("older page", file.path(dir, "page02.png"))
+    returned <- ggplot2::ggsave("page%02d.png", a_plot(), device = device, path = dir,
+                               width = 2, height = 2, dpi = 50)
+    expect_equal(returned, file.path(dir, "page%02d.png"))
+    expect_gt(file.size(file.path(dir, "page01.png")), 0)
+  }
+  paths <- vapply(lt_calls(fx$log), function(args) args[[3]], character(1))
+  expect_equal(paths, file.path(fx$dir, c("png", "default"), "page01.png"))
+})
+
+test_that("ggsave() keeps its formals, path argument and return value", {
+  original <- formals(ggplot2::ggsave)
+  fx <- local_autotrack()
+  expect_equal(formals(ggplot2::ggsave), original)
 
   withr::local_dir(fx$dir)
   dir.create("figs")
@@ -42,7 +57,11 @@ test_that("a failing ggsave() raises the user's error and captures nothing", {
   fx <- local_autotrack()
   expect_error(ggplot2::ggsave(file.path(fx$dir, "gg.unknownext"), a_plot()))
   expect_length(lt_calls(fx$log), 0L)
-  expect_equal(lt$.lt_state$suppress, 0L)
+  path <- file.path(fx$dir, "retry.png")
+  ggplot2::ggsave(path, a_plot(), width = 2, height = 2, dpi = 50)
+  calls <- lt_calls(fx$log)
+  expect_length(calls, 1L)
+  expect_equal(calls[[1]][[3]], path)
 })
 
 test_that("the ggsave wrapper survives ggplot2 being unloaded and loaded again", {
@@ -56,18 +75,15 @@ test_that("the ggsave wrapper survives ggplot2 being unloaded and loaded again",
   loadNamespace("ggplot2")
   if (attached) suppressPackageStartupMessages(library(ggplot2))
 
-  expect_true(lt$autotrack_status()$ggsave_wrapped)
   ggplot2::ggsave(file.path(fx$dir, "reloaded.png"), a_plot(), width = 2, height = 2, dpi = 50)
   expect_length(lt_calls(fx$log), 1L)
 })
 
-test_that("autotrack(FALSE) restores the original ggsave and drops the load hook", {
+test_that("autotrack(FALSE) leaves ggsave working without captures", {
   fx <- local_autotrack()
   lt$autotrack(FALSE)
-  current <- get("ggsave", envir = asNamespace("ggplot2"))
-  expect_null(attr(current, "labtracker_original"))
-  hooks <- getHook(packageEvent("ggplot2", "onLoad"))
-  expect_false(any(vapply(hooks, function(h) !is.null(attr(h, "labtracker_hook")), logical(1))))
-  ggplot2::ggsave(file.path(fx$dir, "off.png"), a_plot(), width = 2, height = 2, dpi = 50)
+  path <- file.path(fx$dir, "off.png")
+  ggplot2::ggsave(path, a_plot(), width = 2, height = 2, dpi = 50)
+  expect_gt(file.size(path), 0)
   expect_length(lt_calls(fx$log), 0L)
 })

@@ -332,11 +332,22 @@ def _event_identity(event: Mapping[str, Any]) -> tuple[object, ...]:
     return event["project_id"], event["run_id"], event["event_type"], event["event_id"]
 
 
+def _cluster_event_identity(event: Mapping[str, Any]) -> tuple[object, ...]:
+    scheduler = event.get("scheduler")
+    cluster = scheduler.get("cluster") if isinstance(scheduler, Mapping) else None
+    return (*_event_identity(event), str(cluster or "cluster"))
+
+
 def event_path(event: Mapping[str, Any], outbox: str | Path) -> Path:
     run_id = safe_path_part(str(event["run_id"]))
     event_type = safe_path_part(str(event["event_type"]))
     event_id = safe_path_part(str(event["event_id"]))
     legacy = Path(outbox).expanduser().resolve() / f"{run_id}.{event_type}.{event_id}.json"
+    if "scheduler" in event:
+        # Like the server's HPC capture ID, job names are local to a cluster.
+        return _outbox.scoped_event_path(
+            legacy, event, _cluster_event_identity, previous_identity=_event_identity
+        )
     return _outbox.scoped_event_path(legacy, event, _event_identity)
 
 

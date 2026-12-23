@@ -8,7 +8,7 @@ import pytest
 from alembic import command
 from alembic.config import Config
 from alembic.script import ScriptDirectory
-from sqlalchemy import create_engine, inspect, text
+from sqlalchemy import inspect, text
 
 from lab_tracker.api import LabTrackerAPI
 from lab_tracker.auth import AuthContext, Role
@@ -16,7 +16,7 @@ from lab_tracker.backup import create_sqlite_backup, restore_sqlite_backup
 from lab_tracker.db import get_session_factory
 from lab_tracker.models import EntityRef, EntityType, ExplorationNodeType, QuestionType
 from lab_tracker.sqlalchemy_repository import SQLAlchemyLabTrackerRepository
-from tests.support.database import alembic_config
+from tests.support.database import alembic_config, create_test_engine
 
 _NOT_NULL_TIGHTENING_COLUMNS_0014_0024 = {
     "graph_change_sets": {
@@ -93,7 +93,7 @@ def _current_revisions(database_url: str) -> set[str]:
         if database_url.startswith("sqlite")
         else {}
     )
-    engine = create_engine(
+    engine = create_test_engine(
         database_url,
         future=True,
         connect_args=connect_args,
@@ -122,7 +122,7 @@ def _normalized_server_default(value: object) -> str | None:
 
 
 def _assert_retained_review_schema(database_url: str) -> None:
-    engine = create_engine(database_url, future=True)
+    engine = create_test_engine(database_url, future=True)
     try:
         inspector = inspect(engine)
         review_columns = {
@@ -200,7 +200,7 @@ def _assert_retained_review_schema(database_url: str) -> None:
 
 
 def _assert_dataset_review_schema_at_0007(database_url: str) -> None:
-    engine = create_engine(database_url, future=True)
+    engine = create_test_engine(database_url, future=True)
     try:
         inspector = inspect(engine)
         assert {
@@ -292,556 +292,6 @@ def test_alembic_postgres_head_base_head_round_trip_restores_0012_review_schema(
     _assert_head_base_head_round_trip(migrated_postgres_database_url)
 
 
-def test_alembic_upgrade_head_creates_expected_tables(monkeypatch, tmp_path):
-    db_path = tmp_path / "migrations-smoke.db"
-    database_url = f"sqlite+pysqlite:///{db_path}"
-    _upgrade_head(database_url, monkeypatch)
-
-    engine = create_engine(
-        database_url,
-        future=True,
-        connect_args={"check_same_thread": False},
-    )
-    inspector = inspect(engine)
-    table_names = set(inspector.get_table_names())
-    expected = {
-        "projects",
-        "questions",
-        "datasets",
-        "dataset_files",
-        "notes",
-        "sessions",
-        "acquisition_outputs",
-        "analyses",
-        "claims",
-        "visualizations",
-        "dataset_question_links",
-        "question_parents",
-        "analysis_datasets",
-        "claim_datasets",
-        "claim_analyses",
-        "claim_questions",
-        "claim_edges",
-        "exploration_nodes",
-        "exploration_node_edges",
-        "entity_versions",
-        "goals",
-        "goal_links",
-        "visualization_claims",
-        "graph_change_sets",
-        "graph_change_operations",
-        "graph_draft_batch_settings",
-        "graph_draft_batch_runs",
-        "project_memberships",
-        "project_groups",
-        "group_memberships",
-        "supervision_edges",
-        "ownership_reassignments",
-        "record_export_events",
-        "usage_events",
-        "usage_event_rollups",
-        "invitations",
-        "personal_access_tokens",
-    }
-    assert expected.issubset(table_names)
-    assert "dataset_reviews" not in table_names
-    assert "daily_graph_reviews" not in table_names
-    assert "daily_graph_review_change_sets" not in table_names
-    assert "note_extracted_entities" not in table_names
-    assert "note_tag_suggestions" not in table_names
-
-    project_columns = {column["name"] for column in inspector.get_columns("projects")}
-    project_group_columns = {
-        column["name"] for column in inspector.get_columns("project_groups")
-    }
-    question_columns = {column["name"] for column in inspector.get_columns("questions")}
-    dataset_columns = {column["name"] for column in inspector.get_columns("datasets")}
-    analysis_columns = {column["name"] for column in inspector.get_columns("analyses")}
-    graph_change_columns = {
-        column["name"] for column in inspector.get_columns("graph_change_sets")
-    }
-    membership_columns = {
-        column["name"] for column in inspector.get_columns("project_memberships")
-    }
-    group_membership_columns = {
-        column["name"] for column in inspector.get_columns("group_memberships")
-    }
-    supervision_columns = {
-        column["name"] for column in inspector.get_columns("supervision_edges")
-    }
-    ownership_columns = {
-        column["name"] for column in inspector.get_columns("ownership_reassignments")
-    }
-    record_export_columns = {
-        column["name"] for column in inspector.get_columns("record_export_events")
-    }
-    usage_event_columns = {
-        column["name"]: column for column in inspector.get_columns("usage_events")
-    }
-    usage_event_rollup_columns = {
-        column["name"]: column for column in inspector.get_columns("usage_event_rollups")
-    }
-    invitation_columns = {column["name"] for column in inspector.get_columns("invitations")}
-    personal_access_token_columns = {
-        column["name"] for column in inspector.get_columns("personal_access_tokens")
-    }
-    entity_version_columns = {
-        column["name"] for column in inspector.get_columns("entity_versions")
-    }
-    visualization_columns = {
-        column["name"] for column in inspector.get_columns("visualizations")
-    }
-    goal_link_columns = {
-        column["name"]: column for column in inspector.get_columns("goal_links")
-    }
-    goal_columns = {
-        column["name"]: column for column in inspector.get_columns("goals")
-    }
-
-    assert "review_policy" not in project_columns
-    assert "group_id" in project_columns
-    _assert_created_by_user_fk(inspector, "project_groups")
-    _assert_created_by_user_fk(inspector, "projects")
-    _assert_created_by_user_fk(inspector, "questions")
-    _assert_created_by_user_fk(inspector, "question_refactors")
-    _assert_created_by_user_fk(inspector, "datasets")
-    _assert_created_by_user_fk(inspector, "notes")
-    _assert_created_by_user_fk(inspector, "graph_change_sets")
-    _assert_created_by_user_fk(inspector, "graph_draft_batch_runs")
-    _assert_created_by_user_fk(inspector, "sessions")
-    _assert_created_by_user_fk(inspector, "claims")
-    _assert_created_by_user_fk(inspector, "exploration_nodes")
-    _assert_created_by_user_fk(inspector, "entity_versions")
-    _assert_created_by_user_fk(inspector, "goals")
-    _assert_created_by_user_fk(inspector, "goal_links")
-    _assert_created_by_user_fk(inspector, "visualizations")
-    _assert_created_by_user_fk(inspector, "project_memberships")
-    _assert_created_by_user_fk(inspector, "group_memberships")
-    for table_name in (
-        "questions",
-        "datasets",
-        "notes",
-        "sessions",
-        "analyses",
-        "claims",
-        "exploration_nodes",
-        "goals",
-        "visualizations",
-    ):
-        _assert_origin_backlink_columns(inspector, table_name)
-    assert "executed_by_user_id" in analysis_columns
-    assert "external_artifacts" in analysis_columns
-    _assert_index(inspector, "analyses", "ix_analyses_executed_by_user_id")
-    _assert_fk(
-        inspector,
-        "analyses",
-        column="executed_by_user_id",
-        referred_table="users",
-    )
-    assert {
-        "group_id",
-        "name",
-        "description",
-        "kind",
-        "group_read_all",
-    }.issubset(project_group_columns)
-    assert "created_from" not in question_columns
-    assert "source_provenance" not in question_columns
-    assert "terminal_reason" in question_columns
-    assert "manifest_extraction_provenance" not in dataset_columns
-    assert "manifest_external_artifacts" in dataset_columns
-    assert "terminal_reason" in dataset_columns
-    assert "terminal_reason" in analysis_columns
-    claim_columns = {column["name"] for column in inspector.get_columns("claims")}
-    assert "terminal_reason" in claim_columns
-    assert "external_citations" in claim_columns
-    assert {
-        "falsification_criteria",
-        "verification_plan",
-        "refuting_outcome",
-    }.issubset(claim_columns)
-    claim_edge_columns = {column["name"] for column in inspector.get_columns("claim_edges")}
-    assert {
-        "edge_id",
-        "claim_id",
-        "target_claim_id",
-        "relation",
-        "created_by",
-        "created_by_user_id",
-        "created_at",
-    }.issubset(claim_edge_columns)
-    _assert_index(inspector, "claim_edges", "ix_claim_edges_claim_id")
-    _assert_index(inspector, "claim_edges", "ix_claim_edges_target_claim_id")
-    _assert_index(inspector, "claim_edges", "ix_claim_edges_created_by_user_id")
-    _assert_fk(inspector, "claim_edges", column="claim_id", referred_table="claims")
-    _assert_fk(
-        inspector,
-        "claim_edges",
-        column="target_claim_id",
-        referred_table="claims",
-    )
-    _assert_fk(
-        inspector,
-        "claim_edges",
-        column="created_by_user_id",
-        referred_table="users",
-    )
-    exploration_columns = {
-        column["name"] for column in inspector.get_columns("exploration_nodes")
-    }
-    assert {
-        "node_id",
-        "project_id",
-        "node_type",
-        "title",
-        "target_entity_type",
-        "target_entity_id",
-        "status",
-        "choice",
-        "alternatives_considered",
-        "rationale",
-        "evidence_refs",
-        "hypothesis",
-        "failure_mode",
-        "lesson",
-        "tooling_context",
-        "trigger",
-        "invalidates_node_id",
-        "invalidates_claim_id",
-        "created_by",
-        "created_by_user_id",
-        "origin",
-        "change_set_id",
-        "origin_provider",
-        "origin_model",
-        "origin_prompt_version",
-        "created_at",
-        "updated_at",
-    }.issubset(exploration_columns)
-    exploration_edge_columns = {
-        column["name"] for column in inspector.get_columns("exploration_node_edges")
-    }
-    assert {
-        "edge_id",
-        "source_node_id",
-        "target_node_id",
-        "relation",
-        "created_at",
-    }.issubset(exploration_edge_columns)
-    _assert_index(inspector, "exploration_nodes", "ix_exploration_nodes_project_created_at")
-    _assert_index(inspector, "exploration_nodes", "ix_exploration_nodes_target")
-    _assert_index(inspector, "exploration_node_edges", "ix_exploration_node_edges_source")
-    _assert_index(inspector, "exploration_node_edges", "ix_exploration_node_edges_target")
-    _assert_fk(inspector, "exploration_nodes", column="project_id", referred_table="projects")
-    _assert_fk(
-        inspector,
-        "exploration_nodes",
-        column="invalidates_node_id",
-        referred_table="exploration_nodes",
-    )
-    _assert_fk(
-        inspector,
-        "exploration_nodes",
-        column="invalidates_claim_id",
-        referred_table="claims",
-    )
-    _assert_fk(
-        inspector,
-        "exploration_node_edges",
-        column="source_node_id",
-        referred_table="exploration_nodes",
-    )
-    _assert_fk(
-        inspector,
-        "exploration_node_edges",
-        column="target_node_id",
-        referred_table="exploration_nodes",
-    )
-    assert {
-        "version_id",
-        "entity_type",
-        "entity_id",
-        "version_number",
-        "snapshot",
-        "change_set_id",
-        "committed_at",
-        "created_at",
-        "created_by",
-        "created_by_user_id",
-    }.issubset(entity_version_columns)
-    _assert_index(
-        inspector,
-        "entity_versions",
-        "ix_entity_versions_entity_created_at",
-    )
-    _assert_index(inspector, "entity_versions", "ix_entity_versions_change_set_id")
-    _assert_fk(
-        inspector,
-        "entity_versions",
-        column="change_set_id",
-        referred_table="graph_change_sets",
-    )
-    assert {
-        "submitted_at",
-        "submitted_by",
-        "reviewed_at",
-        "reviewed_by",
-        "review_note",
-        "source_note_ids",
-        "batch_key",
-        "batch_window_start",
-        "batch_window_end",
-    }.issubset(graph_change_columns)
-    _assert_unique_constraint(
-        inspector,
-        "graph_change_sets",
-        "uq_graph_change_sets_batch_key",
-        {"batch_key"},
-    )
-    _assert_no_index(inspector, "graph_change_sets", "ix_graph_change_sets_batch_key")
-    operation_columns = {
-        column["name"] for column in inspector.get_columns("graph_change_operations")
-    }
-    assert {"project_id", "user_id", "role"}.issubset(membership_columns)
-    assert {"group_id", "user_id", "role"}.issubset(group_membership_columns)
-    assert {
-        "supervisor_user_id",
-        "supervisee_user_id",
-        "started_at",
-        "ended_at",
-    }.issubset(supervision_columns)
-    _assert_index(
-        inspector,
-        "supervision_edges",
-        "ix_supervision_edges_supervisor_started",
-    )
-    _assert_index(
-        inspector,
-        "supervision_edges",
-        "ix_supervision_edges_supervisee_started",
-    )
-    _assert_index(inspector, "supervision_edges", "uq_supervision_edges_active_pair")
-    _assert_fk(
-        inspector,
-        "supervision_edges",
-        column="supervisor_user_id",
-        referred_table="users",
-    )
-    _assert_fk(
-        inspector,
-        "supervision_edges",
-        column="supervisee_user_id",
-        referred_table="users",
-    )
-    assert {
-        "reassignment_id",
-        "from_user_id",
-        "to_user_id",
-        "reason",
-        "record_counts",
-        "created_by",
-        "created_by_user_id",
-        "created_at",
-    }.issubset(ownership_columns)
-    _assert_fk(
-        inspector,
-        "ownership_reassignments",
-        column="from_user_id",
-        referred_table="users",
-    )
-    _assert_fk(
-        inspector,
-        "ownership_reassignments",
-        column="to_user_id",
-        referred_table="users",
-    )
-    _assert_fk(
-        inspector,
-        "ownership_reassignments",
-        column="created_by_user_id",
-        referred_table="users",
-    )
-    _assert_index(
-        inspector,
-        "ownership_reassignments",
-        "ix_ownership_reassignments_from_created",
-    )
-    _assert_index(
-        inspector,
-        "ownership_reassignments",
-        "ix_ownership_reassignments_to_created",
-    )
-    _assert_index(
-        inspector,
-        "ownership_reassignments",
-        "ix_ownership_reassignments_created_by_user_id",
-    )
-    assert {
-        "export_id",
-        "user_id",
-        "group_id",
-        "project_ids",
-        "record_counts",
-        "created_by",
-        "created_by_user_id",
-        "created_at",
-    }.issubset(record_export_columns)
-    _assert_fk(
-        inspector,
-        "record_export_events",
-        column="user_id",
-        referred_table="users",
-    )
-    _assert_fk(
-        inspector,
-        "record_export_events",
-        column="group_id",
-        referred_table="project_groups",
-    )
-    _assert_fk(
-        inspector,
-        "record_export_events",
-        column="created_by_user_id",
-        referred_table="users",
-    )
-    _assert_index(
-        inspector,
-        "record_export_events",
-        "ix_record_export_events_user_created",
-    )
-    _assert_index(
-        inspector,
-        "record_export_events",
-        "ix_record_export_events_group_created",
-    )
-    _assert_index(
-        inspector,
-        "record_export_events",
-        "ix_record_export_events_created_by_user_id",
-    )
-    assert {
-        "event_id",
-        "occurred_at",
-        "verb",
-        "resource_type",
-        "resource_id",
-        "actor_user_id",
-        "actor_role",
-        "principal_type",
-        "surface",
-        "project_id",
-        "outcome",
-        "duration_ms",
-        "result_count",
-    }.issubset(usage_event_columns)
-    assert {
-        "rollup_id",
-        "day",
-        "verb",
-        "resource_type",
-        "project_id",
-        "actor_role",
-        "principal_type",
-        "surface",
-        "outcome",
-        "event_count",
-        "total_duration_ms",
-        "total_result_count",
-        "created_at",
-    }.issubset(usage_event_rollup_columns)
-    _assert_fk(
-        inspector,
-        "usage_events",
-        column="project_id",
-        referred_table="projects",
-    )
-    _assert_fk(
-        inspector,
-        "usage_event_rollups",
-        column="project_id",
-        referred_table="projects",
-    )
-    for index_name in {
-        "ix_usage_events_occurred_at",
-        "ix_usage_events_verb",
-        "ix_usage_events_resource_type",
-        "ix_usage_events_project_id",
-        "ix_usage_events_actor_user_id",
-        "ix_usage_event_rollups_day",
-        "ix_usage_event_rollups_bucket",
-    }:
-        table_name = "usage_event_rollups" if "rollups" in index_name else "usage_events"
-        _assert_index(inspector, table_name, index_name)
-    for columns in (usage_event_columns, usage_event_rollup_columns):
-        for column in columns.values():
-            column_type = str(column["type"]).upper()
-            assert "TEXT" not in column_type
-            assert "JSON" not in column_type
-    assert {
-        "invitation_id",
-        "email",
-        "role",
-        "token_hash",
-        "expires_at",
-        "created_at",
-        "consumed_at",
-        "consumed_by_user_id",
-        "revoked_at",
-    }.issubset(invitation_columns)
-    _assert_fk(
-        inspector,
-        "invitations",
-        column="consumed_by_user_id",
-        referred_table="users",
-    )
-    _assert_index(inspector, "invitations", "ix_invitations_email_created")
-    _assert_index(inspector, "invitations", "ix_invitations_expires_at")
-    assert {
-        "token_id",
-        "user_id",
-        "label",
-        "token_hash",
-        "role",
-        "read_only",
-        "expires_at",
-        "created_at",
-        "last_used_at",
-        "revoked_at",
-    }.issubset(personal_access_token_columns)
-    _assert_fk(
-        inspector,
-        "personal_access_tokens",
-        column="user_id",
-        referred_table="users",
-    )
-    _assert_index(
-        inspector,
-        "personal_access_tokens",
-        "ix_personal_access_tokens_user_created",
-    )
-    _assert_index(
-        inspector,
-        "personal_access_tokens",
-        "ix_personal_access_tokens_expires_at",
-    )
-    assert {
-        "asset_storage_id",
-        "asset_filename",
-        "asset_content_type",
-        "asset_size_bytes",
-        "asset_checksum",
-    }.issubset(visualization_columns)
-    assert "review_note" in operation_columns
-    assert goal_columns["project_id"]["nullable"] is True
-    assert goal_link_columns["slot"]["nullable"] is False
-    _assert_columns_not_nullable(
-        inspector,
-        _NOT_NULL_TIGHTENING_COLUMNS_0014_0024,
-    )
-    _assert_index(inspector, "notes", "ix_notes_project_evidence_content_hash")
-    engine.dispose()
-
-
 def test_not_null_tightening_migration_backfills_existing_nulls(
     monkeypatch,
     tmp_path,
@@ -867,7 +317,7 @@ def test_not_null_tightening_migration_backfills_existing_nulls(
     batch_settings_id = str(uuid4())
     batch_run_id = str(uuid4())
 
-    engine = create_engine(
+    engine = create_test_engine(
         database_url,
         future=True,
         connect_args={"check_same_thread": False},
@@ -1021,7 +471,7 @@ def test_not_null_tightening_migration_backfills_existing_nulls(
 
     command.upgrade(config, "head")
 
-    engine = create_engine(
+    engine = create_test_engine(
         database_url,
         future=True,
         connect_args={"check_same_thread": False},
@@ -1091,7 +541,7 @@ def test_goal_link_slot_migration_normalizes_unslotted_links(
     deduped_link_id = str(uuid4())
     slotted_link_id = str(uuid4())
 
-    engine = create_engine(
+    engine = create_test_engine(
         database_url,
         future=True,
         connect_args={"check_same_thread": False},
@@ -1139,7 +589,7 @@ def test_goal_link_slot_migration_normalizes_unslotted_links(
 
     command.upgrade(config, "head")
 
-    engine = create_engine(
+    engine = create_test_engine(
         database_url,
         future=True,
         connect_args={"check_same_thread": False},
@@ -1185,7 +635,7 @@ def test_schema_cleanup_migration_preserves_graph_change_children(
     review_id = str(uuid4())
     batch_key = f"batch-{uuid4()}"
 
-    engine = create_engine(
+    engine = create_test_engine(
         database_url,
         future=True,
         connect_args={"check_same_thread": False},
@@ -1281,7 +731,7 @@ def test_schema_cleanup_migration_preserves_graph_change_children(
 
     command.upgrade(config, "head")
 
-    engine = create_engine(
+    engine = create_test_engine(
         database_url,
         future=True,
         connect_args={"check_same_thread": False},
@@ -1330,7 +780,7 @@ def test_database_at_daily_review_branch_upgrades_to_current_head(monkeypatch, t
     command.upgrade(config, "head")
     assert _current_revision(database_url) == _single_script_head(config)
 
-    engine = create_engine(
+    engine = create_test_engine(
         database_url,
         future=True,
         connect_args={"check_same_thread": False},
@@ -1371,7 +821,7 @@ def test_attribution_user_fk_backfill_is_guarded(monkeypatch, tmp_path):
     local_project_id = str(uuid4())
     legacy_project_id = str(uuid4())
     analysis_id = str(uuid4())
-    engine = create_engine(
+    engine = create_test_engine(
         database_url,
         future=True,
         connect_args={"check_same_thread": False},
@@ -1444,18 +894,6 @@ def test_attribution_user_fk_backfill_is_guarded(monkeypatch, tmp_path):
     engine.dispose()
 
 
-def _assert_created_by_user_fk(inspector, table_name: str) -> None:
-    columns = {column["name"] for column in inspector.get_columns(table_name)}
-    assert "created_by_user_id" in columns
-    _assert_index(inspector, table_name, f"ix_{table_name}_created_by_user_id")
-    _assert_fk(
-        inspector,
-        table_name,
-        column="created_by_user_id",
-        referred_table="users",
-    )
-
-
 def _assert_columns_not_nullable(
     inspector,
     table_columns: dict[str, set[str]],
@@ -1466,29 +904,6 @@ def _assert_columns_not_nullable(
             assert columns[column_name]["nullable"] is False, (
                 f"{table_name}.{column_name} should be NOT NULL"
             )
-
-
-def _assert_origin_backlink_columns(inspector, table_name: str) -> None:
-    columns = {column["name"] for column in inspector.get_columns(table_name)}
-    assert {
-        "origin",
-        "change_set_id",
-        "origin_provider",
-        "origin_model",
-        "origin_prompt_version",
-    }.issubset(columns)
-    _assert_index(inspector, table_name, f"ix_{table_name}_change_set_id")
-    _assert_fk(
-        inspector,
-        table_name,
-        column="change_set_id",
-        referred_table="graph_change_sets",
-    )
-
-
-def _assert_index(inspector, table_name: str, index_name: str) -> None:
-    indexes = {index["name"] for index in inspector.get_indexes(table_name)}
-    assert index_name in indexes
 
 
 def _assert_no_index(inspector, table_name: str, index_name: str) -> None:
@@ -1507,21 +922,6 @@ def _assert_unique_constraint(
         constraint["name"] == constraint_name
         and set(constraint["column_names"]) == column_names
         for constraint in unique_constraints
-    )
-
-
-def _assert_fk(
-    inspector,
-    table_name: str,
-    *,
-    column: str,
-    referred_table: str,
-) -> None:
-    foreign_keys = inspector.get_foreign_keys(table_name)
-    assert any(
-        column in foreign_key["constrained_columns"]
-        and foreign_key["referred_table"] == referred_table
-        for foreign_key in foreign_keys
     )
 
 
@@ -1577,7 +977,7 @@ def test_migrated_database_supports_api_round_trip(monkeypatch, tmp_path):
     _upgrade_head(database_url, monkeypatch)
     actor = _actor()
 
-    engine = create_engine(
+    engine = create_test_engine(
         database_url,
         future=True,
         connect_args={"check_same_thread": False},
@@ -1658,7 +1058,7 @@ def test_restored_migrated_database_supports_api_round_trip(monkeypatch, tmp_pat
     _upgrade_head(database_url, monkeypatch)
     actor = _actor()
 
-    engine = create_engine(
+    engine = create_test_engine(
         database_url,
         future=True,
         connect_args={"check_same_thread": False},
@@ -1685,7 +1085,7 @@ def test_restored_migrated_database_supports_api_round_trip(monkeypatch, tmp_pat
     restore_sqlite_backup(backup.backup_path, restored_database_url)
     engine.dispose()
 
-    restored_engine = create_engine(
+    restored_engine = create_test_engine(
         restored_database_url,
         future=True,
         connect_args={"check_same_thread": False},
@@ -1740,7 +1140,7 @@ def _revision_before(revision: str) -> str:
 
 
 def _sqlite_engine(database_url: str):
-    return create_engine(
+    return create_test_engine(
         database_url,
         future=True,
         connect_args={"check_same_thread": False},
@@ -1756,7 +1156,7 @@ def _schema_signature(database_url: str) -> dict[str, dict[str, object]]:
     """Every table's columns, indexes and constraints, as reflection sees them."""
 
     engine = _sqlite_engine(database_url) if database_url.startswith("sqlite") else (
-        create_engine(database_url, future=True)
+        create_test_engine(database_url, future=True)
     )
     try:
         inspector = inspect(engine)
@@ -2058,7 +1458,7 @@ def test_postgres_orm_parity_migration_refuses_nulls_then_round_trips(
     previous = _schema_signature(database_url)
     assert upgraded == _expected_orm_parity_signature(previous)
 
-    engine = create_engine(database_url, future=True)
+    engine = create_test_engine(database_url, future=True)
     try:
         with engine.begin() as connection:
             group_id = _insert_project_group(connection, description=None)

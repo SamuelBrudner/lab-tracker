@@ -4,7 +4,7 @@ from datetime import datetime, timezone
 from uuid import UUID
 
 import pytest
-from sqlalchemy import create_engine, event, insert
+from sqlalchemy import event, insert
 from sqlalchemy.orm import Session
 
 from lab_tracker.db import Base
@@ -24,10 +24,11 @@ from lab_tracker.models import (
     QuestionStatus,
     QuestionType,
 )
+from tests.support.database import create_test_engine
 
 
 def test_25k_node_search_and_neighborhood_keep_hydration_and_responses_bounded() -> None:
-    engine = create_engine("sqlite+pysqlite:///:memory:", future=True)
+    engine = create_test_engine("sqlite+pysqlite:///:memory:", future=True)
     Base.metadata.create_all(engine)
     now = datetime.now(timezone.utc)
     project_id = UUID(int=1)
@@ -129,7 +130,7 @@ def test_25k_node_search_and_neighborhood_keep_hydration_and_responses_bounded()
 def test_postgres_search_and_json_relationship_traversal_queries(
     migrated_postgres_database_url: str,
 ) -> None:
-    engine = create_engine(migrated_postgres_database_url, future=True)
+    engine = create_test_engine(migrated_postgres_database_url, future=True)
     now = datetime.now(timezone.utc)
     project_id = UUID(int=70_001)
     root_id = UUID(int=70_002)

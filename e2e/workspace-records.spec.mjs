@@ -2,8 +2,8 @@ import { createHash } from "node:crypto";
 import { expect, test } from "@playwright/test";
 
 import { authEnabledBaseURL } from "../playwright.config.mjs";
-import { responseData, waitForPost } from "./auth.mjs";
-import { loseReply, manualQueue, workspace } from "./workspace.mjs";
+import { waitForPost } from "./auth.mjs";
+import { loseReply, manualQueue, submit, workspace } from "./workspace.mjs";
 
 const image = {
   name: "trial.png",
@@ -37,9 +37,7 @@ test("a committed analysis keeps its selected datasets, code, method and environ
   await queue.getByLabel("code_version (git commit)").fill(run.code_version);
   await queue.getByLabel("method_hash").fill(run.method_hash);
   await queue.getByLabel("environment_hash (optional)").fill(run.environment_hash);
-  const saved = waitForPost(page, "/analyses");
-  await queue.getByRole("button", { name: "Stage analysis" }).click();
-  const { analysis_id } = await responseData(await saved);
+  const { analysis_id } = await submit(page, "/analyses", queue.getByRole("button", { name: "Stage analysis" }));
   const read = () => api.get(`/analyses/${analysis_id}`);
   const staged = await read();
   expect(staged).toMatchObject({ ...run, status: "staged" });
@@ -63,28 +61,6 @@ test("a committed analysis keeps its selected datasets, code, method and environ
   await expect(page.getByText("sha256: " + hash)).toBeVisible();
 });
 
-test("a file note keeps its image, transcript and selected question", async ({
-  page, request,
-}, testInfo) => {
-  const { api, question, open } = await workspace(page, request, testInfo, "Note targets");
-  const { question_id } = await question("Did the second trial reproduce the first?");
-  await open();
-  await page.getByLabel("Select file", { exact: true }).setInputFiles(image);
-  await page.getByLabel("Link to active question").selectOption(question_id);
-  const transcript = "Trial two at 15 degrees";
-  await page.getByLabel("Manual transcript (optional)").fill(transcript);
-  const saved = waitForPost(page, "/notes/upload-file");
-  await page.getByRole("button", { name: "Upload note file" }).click();
-  const { note_id } = await responseData(await saved);
-  await expect(page.getByText("Note file uploaded.", { exact: true })).toBeVisible();
-  const note = await api.get(`/notes/${note_id}`);
-  expect(note.transcribed_text).toBe(transcript);
-  expect(note.targets).toEqual([{ entity_type: "question", entity_id: question_id }]);
-  expect(note.raw_asset).toMatchObject({ filename: image.name, content_type: image.mimeType });
-  const download = await api.download(`/notes/${note_id}/raw`);
-  expect(await download.body()).toEqual(image.buffer);
-});
-
 test("removing one uploaded dataset file leaves the other intact after reload", async ({
   page, request,
 }, testInfo) => {
@@ -100,10 +76,7 @@ test("removing one uploaded dataset file leaves the other intact after reload", 
   const before = await api.get(files);
   expect(before.map(file => file.path).sort()).toEqual([discarded.name, image.name]);
   const kept = before.find(file => file.path === image.name);
-  const old = page.locator(".item").filter({
-    has: page.getByText(discarded.name, { exact: true }),
-    hasNot: page.getByText(image.name, { exact: true }),
-  });
+  const old = page.getByRole("group", { name: discarded.name, exact: true });
   await old.getByRole("button", { name: "Remove file" }).click();
   await expect(page.getByText("Dataset file removed.", { exact: true })).toBeVisible();
 
@@ -242,16 +215,20 @@ test("committing the second dataset shows the right checksum for each file", asy
   const labels = queue.getByText(new RegExp(`^(${[...inputs.keys()].join("|")})$`));
   const [first, second] = await labels.allTextContents();
   await manage.nth(1).click();
-  await expect(queue.getByText("2 attached")).toBeVisible();
+  async function checkFiles(container) {
+    for (const { name, buffer } of inputs.get(second)) {
+      const file = container.getByRole("group", { name, exact: true });
+      const hash = createHash("sha256").update(buffer).digest("hex");
+      await expect(file.getByText("sha256: " + hash, { exact: true })).toBeVisible();
+    }
+  }
+  await checkFiles(queue);
   await queue.getByRole("button", { name: "Commit dataset" }).click();
   await expect(page.getByText("Dataset committed.", { exact: true })).toBeVisible();
   expect((await api.get("/datasets/" + first)).status).toBe("staged");
   expect((await api.get("/datasets/" + second)).status).toBe("committed");
   await page.goto(authEnabledBaseURL + "/app/datasets/" + second);
-  for (const { name, buffer } of inputs.get(second)) {
-    const row = page.locator(".item").filter({ has: page.getByText(name, { exact: true }) });
-    await expect(row).toContainText(createHash("sha256").update(buffer).digest("hex"));
-  }
+  await checkFiles(page);
 });
 
 test("a photo import adds the photos and summary to the open session", async ({

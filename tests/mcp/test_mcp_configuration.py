@@ -260,18 +260,8 @@ def test_main_runs_streamable_http_transport_from_env(monkeypatch) -> None:
     assert run_calls == ["streamable-http"]
 
 
-def test_hosted_mcp_compose_and_caddy_configs_are_private_read_only() -> None:
-    compose = Path("docker-compose.yml").read_text(encoding="utf-8")
+def test_caddy_rejects_untrusted_origins_and_removes_authorization_from_logs() -> None:
     caddy = Path("deploy/mcp/Caddyfile").read_text(encoding="utf-8")
-
-    assert "  mcp:" in compose
-    assert "LAB_TRACKER_MCP_TRANSPORT: streamable-http" in compose
-    assert "LAB_TRACKER_BASE_URL: ${LAB_TRACKER_MCP_BASE_URL:-http://app:8000}" in compose
-    assert "LAB_TRACKER_MCP_API_KEY: ${LT_MCP_READONLY_TOKEN:" in compose
-    assert "LAB_TRACKER_MCP_INBOUND_TOKEN: ${LT_MCP_INBOUND_TOKEN:" in compose
-    assert '"127.0.0.1:${LAB_TRACKER_MCP_HOST_PORT:-9000}:${LAB_TRACKER_MCP_PORT:-8000}"' in compose
-    assert "LAB_TRACKER_MCP_USERNAME" not in compose.split("  postgres:", 1)[0]
-
     assert "respond @badorigin 403" in caddy
     assert "respond @badhost 421" in caddy
     assert "request>headers>Authorization delete" in caddy

@@ -9,6 +9,7 @@ from typing import Any
 from uuid import UUID
 
 from sqlalchemy import Table, or_, select, update
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session as OrmSession
 from sqlalchemy.orm.attributes import InstrumentedAttribute
 
@@ -21,6 +22,7 @@ from lab_tracker.db_models import (
     OwnershipReassignmentModel,
     RecordExportEventModel,
 )
+from lab_tracker.errors import ConflictError
 from lab_tracker.models import OwnershipReassignment, RecordExportEvent
 from lab_tracker.repository import EntityRepository
 from lab_tracker.sqlalchemy_mapper_parts.common import as_utc, uuid_from_db, uuid_to_db
@@ -389,7 +391,7 @@ class SQLAlchemyOwnershipReassignmentRepository(EntityRepository[OwnershipReassi
             # date while distinguishing a later transfer from an older export.
             if target.model is ClaimEdgeModel:
                 values["reassigned_at"] = created_at
-            result = self._session.execute(
+            statement = (
                 update(target.model)
                 .where(
                     or_(
@@ -399,6 +401,20 @@ class SQLAlchemyOwnershipReassignmentRepository(EntityRepository[OwnershipReassi
                 )
                 .values(values)
             )
+            try:
+                result = self._session.execute(statement)
+            except IntegrityError as exc:
+                # Project retry IDs are unique per creator. Do not silently
+                # discard either ID or make it point to somebody else's project.
+                constraint = getattr(getattr(exc.orig, "diag", None), "constraint_name", None)
+                if constraint == "uq_projects_creator_client_capture" or str(exc.orig) == (
+                    "UNIQUE constraint failed: projects.created_by, projects.client_capture_id"
+                ):
+                    raise ConflictError(
+                        "Both accounts have a project with the same client_capture_id. "
+                        "Ownership was not transferred."
+                    ) from exc
+                raise
             counts[target.label] = int(result.rowcount or 0)
 
         row = OwnershipReassignmentModel(

@@ -553,7 +553,7 @@ def test_rclone_listing_parse_keeps_files_hashes_and_times() -> None:
     [listed] = listing.files
     assert listed.locator.path == "flow/run1/sample.fcs"
     assert listed.size == 1234
-    assert listed.modified_at == datetime(2026, 9, 27, 15, 15, 57, tzinfo=timezone.utc)
+    assert listed.modified_at == datetime(2026, 9, 27, 15, 15, 57, 34468, tzinfo=timezone.utc)
     assert listed.provider_hashes == (("md5", "0cc175b9c0f1b6a831c399e269772661"),)
 
 

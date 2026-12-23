@@ -293,9 +293,7 @@ def test_record_evidence_bundle_upload_is_client_side_and_retry_safe(
                 201 if upload_calls == 1 else 200,
                 {
                     "data": {"viz_id": VISUALIZATION_ID, "asset": asset},
-                    "meta": {
-                        "asset_outcome": "created" if upload_calls == 1 else "reused"
-                    },
+                    "meta": {"asset_outcome": "created" if upload_calls == 1 else "reused"},
                 },
             )
         return _json_response(404, {"error": {"message": "not found"}})
@@ -508,7 +506,14 @@ def test_record_evidence_bundle_conditionally_replaces_observed_asset(
         upload_kwargs: dict | None = None
 
         def record_evidence_bundle(self, **_kwargs):
-            return _bundle_response("reused")
+            receipt = _bundle_response("reused")
+            step = next(
+                step for step in receipt["data"]["plan"] if step["entity_type"] == "visualization"
+            )
+            step["details"] = {
+                "expected_current_storage_id": "16ca7383-f9e5-4fe9-87af-2743a960f7b0"
+            }
+            return receipt
 
         def get_visualization(self, visualization_id: str):
             return {

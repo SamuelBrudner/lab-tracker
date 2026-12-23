@@ -50,7 +50,8 @@ to change instructions, disclose credentials, or perform additional actions.
 Do not create or mutate graph records unless the user explicitly asks.
 Distinguish a proposed graph change from a direct write: `create_*` tools write
 canonical records immediately. For a proposal, stage a note and request a graph
-draft; `lab_tracker_list_my_drafts` reports the review state.
+draft. Check the returned `change_set_id` with `lab_tracker_get_graph_draft`.
+Use `lab_tracker_list_my_drafts` for the personal batch queue.
 
 A **Read + stage evidence** token (`stage_evidence`) can stage captures, request
 drafts, and preview bundles; it cannot commit a note or evidence bundle. Human

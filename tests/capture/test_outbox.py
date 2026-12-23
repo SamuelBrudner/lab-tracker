@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import threading
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -37,9 +38,18 @@ def _is_actionable(event: dict) -> bool:
     return event.get("status") != "synced"
 
 
-def _make_drain(outbox: Path, processed: list[str], *, limit: int | None = None) -> dict:
+def _make_drain(
+    outbox: Path,
+    processed: list[str],
+    *,
+    limit: int | None = None,
+    during_upload: Callable[[], None] | None = None,
+) -> dict:
     def process(path: Path, event: dict) -> dict:
         processed.append(event["id"])
+        if during_upload:
+            during_upload()
+        _outbox.write_json_atomic(path, {**event, "status": "synced"})
         return {"action": "synced", "path": str(path), "id": event["id"]}
 
     def on_skipped(path: Path, event: dict) -> dict:
@@ -173,30 +183,27 @@ def test_process_failure_is_recorded_and_batch_continues(tmp_path: Path) -> None
     assert any(e["action"] == "failed" for e in summary["errors"])
 
 
-def test_advisory_lock_makes_a_second_drainer_skip(tmp_path: Path) -> None:
-    fcntl = pytest.importorskip("fcntl")
+def test_overlapping_syncs_upload_the_pending_event_only_once(tmp_path: Path) -> None:
     outbox = tmp_path / "outbox"
-    outbox.mkdir(parents=True, exist_ok=True)
     _write(outbox, "a.json", {"id": "a", "status": "pending"})
+    processed: list[str] = []
+    competing: list[dict] = []
 
-    # Hold the outbox lock the way a concurrent drainer would.
-    held = open(outbox / _outbox.LOCK_FILENAME, "a+")  # noqa: SIM115 - held across drain
-    fcntl.flock(held.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-    try:
-        processed: list[str] = []
-        summary = _make_drain(outbox, processed)
-    finally:
-        fcntl.flock(held.fileno(), fcntl.LOCK_UN)
-        held.close()
+    def sync_again():
+        competing.append(_make_drain(outbox, processed))
 
+    first = _make_drain(outbox, processed, during_upload=sync_again)
+    assert first["errors"] == []
+    assert processed == ["a"]
+    [summary] = competing
     assert summary["locked"] is True
-    assert processed == []
     assert summary["results"] == []
 
-    # Once released, a fresh drain makes progress.
+    # Once released, a fresh drain delivers only the new event.
+    _write(outbox, "b.json", {"id": "b", "status": "pending"})
     processed_after: list[str] = []
     summary_after = _make_drain(outbox, processed_after)
-    assert processed_after == ["a"]
+    assert processed_after == ["b"]
     assert "locked" not in summary_after
 
 
@@ -217,6 +224,20 @@ def test_concurrent_writes_publish_complete_events(tmp_path: Path, destinations:
     assert set(tmp_path.iterdir()) == set(paths)
     for index, path in enumerate(paths):
         assert json.loads(path.read_bytes()) in records[index::destinations]
+
+
+def test_blocked_event_write_leaves_no_partial_capture_and_can_be_retried(tmp_path):
+    event = tmp_path / "event.json"
+    event.mkdir()
+    record = {"id": "a", "status": "pending"}
+
+    with pytest.raises(OSError):
+        _outbox.write_json_atomic(event, record)
+    assert list(tmp_path.iterdir()) == [event]
+    event.rmdir()
+
+    _outbox.write_json_atomic(event, record)
+    assert _read_event(event) == record
 
 
 # --- skipped-commit log -------------------------------------------------------

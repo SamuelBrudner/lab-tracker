@@ -6,10 +6,12 @@ import uuid
 
 import httpx
 import pytest
+from fastapi.testclient import TestClient
 
 from lab_tracker import mcp_api_client
 from lab_tracker.mcp_api_client import LabTrackerAPIClient, LabTrackerAPIError, MCPSettings
 from lab_tracker_client import LabTracker
+from tests.support.mcp import call_data_tool
 
 PROJECT_ID = str(uuid.UUID(int=1))
 
@@ -198,3 +200,81 @@ def test_next_questions_reports_a_list_that_shrank_while_paging() -> None:
             "reason": "list_changed_while_paging",
         }
     ]
+
+
+@pytest.mark.parametrize("change", ["stable", "deleted", "overlap", "added"])
+def test_ranking_warns_when_the_last_page_no_longer_fits_the_first(change):
+    goals, questions, claims = _fixture_rows(question_count=201, claim_count=0)
+    questions[-1]["hypothesis"] = "Last row should rank first"
+    original = _transport(goals, questions, claims)
+
+    def handler(request):
+        if (
+            request.url.path == "/questions"
+            and request.url.params.get("status") == "active"
+            and int(request.url.params["offset"]) > 0
+        ):
+            page = {
+                "stable": questions,
+                "deleted": questions[1:],
+                "overlap": [questions[0], *questions[:-1]],
+                "added": [*questions, {**questions[0], "question_id": "new"}],
+            }
+            return _page(page[change], request)
+        return original.handle_request(request)
+
+    client = LabTrackerAPIClient(
+        MCPSettings(base_url="http://testserver"), transport=httpx.MockTransport(handler)
+    )
+    try:
+        result = client.next_questions(project_id=PROJECT_ID)
+    finally:
+        client.close()
+    meta = result["meta"]
+    if change == "stable":
+        assert not meta["inputs_truncated"]
+        assert result["data"][0]["question"]["question_id"] == "question-200"
+    else:
+        assert meta["inputs_truncated"]
+        [warning] = meta["truncated_inputs"]
+        assert warning["list"] == "questions"
+        assert warning["reason"] == "list_changed_while_paging"
+        assert meta["total_candidates"] == (202 if change == "added" else 200)
+
+
+def test_next_questions_ranks_goal_linked_active_questions(
+    client: TestClient, admin_auth_headers: dict[str, str]
+) -> None:
+
+    def create(path, **fields):
+        response = client.post(path, json=fields, headers=admin_auth_headers)
+        assert response.status_code == 201, response.text
+        return response.json()["data"]
+
+    project = create("/projects", name="Ranked work")["project_id"]
+    goal = create(f"/projects/{project}/goals", title="Paper", goal_type="paper")["goal_id"]
+    unlinked, linked = [
+        create(
+            "/questions",
+            project_id=project,
+            text=text,
+            question_type="descriptive",
+            status="active",
+        )["question_id"]
+        for text in ("A first question?", "Which control supports the claim?")
+    ]
+    create(f"/goals/{goal}/links", entity_type="question", entity_id=linked, relation="addresses")
+
+    payload = call_data_tool(client, admin_auth_headers, "lab_tracker_next_questions", limit=2)
+    top, other = payload["data"]
+    assert [top["question"]["question_id"], other["question"]["question_id"]] == [linked, unlinked]
+    assert top["score"] > other["score"]
+    action = payload["next_action"]
+    assert action["tool"] == "lab_tracker_get_decision_context"
+    context = call_data_tool(client, admin_auth_headers, action["tool"], **action["arguments"])[
+        "data"
+    ]
+
+    assert context["scope"]["project"]["project_id"] == project
+    assert [anchor["entity_id"] for anchor in context["scope"]["anchors"]] == [linked]
+    assert context["questions"][0]["question_id"] == linked

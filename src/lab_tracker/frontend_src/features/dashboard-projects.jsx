@@ -18,6 +18,7 @@ function Dashboard({
   onProjectNameChange,
   onProjectDescriptionChange,
   onRestoreProjectDescription,
+  onRestoreProjectName,
   onCreateProject,
   onOpenGraph = () => {},
   onOpenBatches = () => {},
@@ -37,6 +38,7 @@ function Dashboard({
     baseline: "",
     key: "project-description",
     value: projectDescription,
+    fields: projectName ? { name: projectName } : null,
   });
   return (
     <article className="card span-4 dashboard-card">
@@ -97,12 +99,14 @@ function Dashboard({
           />
         </label>
         <DraftRecoveryNotice
-          label="an unsaved project description"
+          label="an unsaved project"
           savedAt={descriptionDraft.recoveredAt}
           onRestore={() => {
             const restored = descriptionDraft.restore();
             if (restored !== null && onRestoreProjectDescription) {
               onRestoreProjectDescription(restored);
+              const name = descriptionDraft.recoveredFields?.name;
+              if (typeof name === "string") onRestoreProjectName?.(name);
             }
           }}
           onDiscard={descriptionDraft.discard}

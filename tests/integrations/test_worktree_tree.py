@@ -164,29 +164,15 @@ def test_an_excluded_tracked_file_keeps_its_committed_content(repo: Path) -> Non
     assert worktree_tree_id(repo, exclude=[repo / "results.csv"]).tree == _head_tree(repo)
 
 
-def test_repeated_calls_reuse_the_cached_tree_until_the_working_copy_changes(
-    repo: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_repeated_reads_name_the_same_code_until_it_changes(repo: Path) -> None:
     (repo / "analysis.py").write_text("print('v2')\n", encoding="utf-8")
-    builds: list[Path] = []
-    real_build = gitinfo._tree_from_temporary_index
-
-    def counting(toplevel, *args, **kwargs):
-        builds.append(toplevel)
-        return real_build(toplevel, *args, **kwargs)
-
-    monkeypatch.setattr(gitinfo, "_tree_from_temporary_index", counting)
-
     first = worktree_tree_id(repo)
-    second = worktree_tree_id(repo)
-    assert first == second
-    assert len(builds) == 1
-
-    # Same status line (" M analysis.py"), different content: rebuilt.
+    assert first.tree and first == worktree_tree_id(repo)
     (repo / "analysis.py").write_text("print('v3 is longer')\n", encoding="utf-8")
-    third = worktree_tree_id(repo)
-    assert third.tree != first.tree
-    assert len(builds) == 2
+    second = worktree_tree_id(repo)
+    assert second.tree != first.tree
+    _git(repo, "add", "analysis.py")
+    assert second.tree == _git(repo, "write-tree")
 
 
 def test_huge_untracked_content_is_skipped_as_too_large(

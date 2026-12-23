@@ -256,6 +256,8 @@ def build_graph_batches_router(api: LabTrackerAPI) -> APIRouter:
             actor=actor_from_request(request),
             **fields,
         )
+        # The project template has a stricter gate than personal schedules.
+        ensure_project_owner(request, project_id)
         return Envelope(data=settings)
 
     @router.get("/batches/runs", response_model=ListEnvelope[GraphDraftBatchRun])

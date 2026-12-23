@@ -22,8 +22,8 @@ from lab_tracker.graph_drafting import (
     GraphDraftOutputTruncatedError,
 )
 from lab_tracker.services import graph_draft_batch_policy as batch_policy
-from tests.support.drafts import create_project, stage_note
-from tests.support.drafts_context import api_datetime, process_next_background_run
+from tests.graph_drafts.context_helpers import api_datetime
+from tests.support.drafts import create_project, process_next_background_run, stage_note
 from tests.support.drafts_patches import batch_patch
 from tests.support.drafts_providers import FakeBatchDraftClient
 

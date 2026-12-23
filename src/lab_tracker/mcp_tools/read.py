@@ -20,10 +20,12 @@ from lab_tracker.mcp_api_client import (
     LabTrackerAPIError,
     LabTrackerAPIUnavailableError,
     LabTrackerAPIValidationError,
+    checked_connection,
     client_from_env,
     lab_tracker_api_error,
     lab_tracker_unavailable,
     suppress_unverified_artifact_content,
+    tool_settings,
 )
 from lab_tracker.mcp_tools.hints import (
     empty_decision_context_project_id,
@@ -34,7 +36,7 @@ from lab_tracker.mcp_tools.hints import (
 from lab_tracker_client.connection_diagnostics import connection_error_metadata
 
 _cached_read_client: Any | None = None
-_cached_read_client_factory: Any | None = None
+_cached_read_client_key: Any | None = None
 # Tools run concurrently in worker threads (see mcp_server.LabTrackerFastMCP)
 # and share the cached read client. Every call leases it; a client dropped from
 # the cache while leased is only closed once its last in-flight call releases
@@ -72,13 +74,19 @@ GraphDirectionInput = Literal["incoming", "outgoing", "both"]
 def _read_client() -> Any:
     """Lease the shared read client; pair every call with ``_release_read_client``."""
 
-    global _cached_read_client, _cached_read_client_factory
+    global _cached_read_client, _cached_read_client_key
+    settings = tool_settings()
+    connection = (client_from_env, settings)
     with _read_client_lock:
         to_close: list[Any] = []
-        if _cached_read_client is None or _cached_read_client_factory is not client_from_env:
+        if _cached_read_client is None or _cached_read_client_key != connection:
+            # A profile switch between checking the cache and opening the
+            # connection must never cache the new account under the old key.
+            with checked_connection(settings):
+                replacement = client_from_env()
             to_close = _retire_cached_read_client_locked()
-            _cached_read_client = client_from_env()
-            _cached_read_client_factory = client_from_env
+            _cached_read_client = replacement
+            _cached_read_client_key = connection
         client = _cached_read_client
         _read_client_leases[id(client)] = _read_client_leases.get(id(client), 0) + 1
     _close_read_clients(to_close)
@@ -121,10 +129,10 @@ def close_cached_read_client() -> None:
 def _retire_cached_read_client_locked() -> list[Any]:
     """Drop the cached client; return it for closing only if no call holds it."""
 
-    global _cached_read_client, _cached_read_client_factory
+    global _cached_read_client, _cached_read_client_key
     client = _cached_read_client
     _cached_read_client = None
-    _cached_read_client_factory = None
+    _cached_read_client_key = None
     if client is None:
         return []
     if id(client) in _read_client_leases:
@@ -144,9 +152,10 @@ def _read_tool(
     *,
     hint: JsonObject,
 ) -> JsonObject:
-    client = _read_client()
+    client = None
     transport_failed = False
     try:
+        client = _read_client()
         return with_next_action(call(client), hint)
     except (LabTrackerAPIUnavailableError, httpx.HTTPError) as exc:
         transport_failed = True
@@ -156,7 +165,8 @@ def _read_tool(
     except LabTrackerAPIError as exc:
         return lab_tracker_api_error(tool_name, exc)
     finally:
-        _release_read_client(client, discard=transport_failed)
+        if client is not None:
+            _release_read_client(client, discard=transport_failed)
 
 
 def _tool_title(tool: Any) -> str:

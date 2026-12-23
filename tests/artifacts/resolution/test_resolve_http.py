@@ -14,7 +14,7 @@ from lab_tracker.outbound_http import (
     OutboundHttpPolicy,
     OutboundHttpTransportError,
 )
-from tests.support.artifact_resolution import (
+from tests.artifacts.resolution.helpers import (
     _PUBLIC_HTTP_IP,
     _registered_http_target,
     _safe_http_resolver,

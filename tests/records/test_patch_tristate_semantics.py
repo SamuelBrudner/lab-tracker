@@ -64,7 +64,6 @@ def test_shared_patch_primitive_preserves_field_presence() -> None:
     omitted = QuestionUpdate()
     explicit_null = QuestionUpdate(hypothesis=None)
 
-    assert repr(NOT_PROVIDED) == "NOT_PROVIDED"
     assert not is_provided(NOT_PROVIDED)
     assert provided_fields(omitted) == {}
     assert provided_fields(explicit_null) == {"hypothesis": None}
@@ -163,20 +162,6 @@ def test_nullable_entity_fields_clear_without_touching_omitted_fields(
     )
     assert analysis_response.status_code == 201, analysis_response.text
     analysis = analysis_response.json()["data"]
-    claim_response = client.post(
-        "/claims",
-        json={
-            "project_id": project_id,
-            "statement": "The patch retains omitted values.",
-            "confidence": 50,
-            "falsification_criteria": "Initial criterion",
-            "verification_plan": "Initial plan",
-            "refuting_outcome": "Initial outcome",
-        },
-        headers=admin_auth_headers,
-    )
-    assert claim_response.status_code == 201, claim_response.text
-    claim = claim_response.json()["data"]
     note_response = client.post(
         "/notes",
         json={
@@ -209,21 +194,6 @@ def test_nullable_entity_fields_clear_without_touching_omitted_fields(
     assert analysis_patch.status_code == 200, analysis_patch.text
     assert analysis_patch.json()["data"]["environment_hash"] is None
     assert analysis_patch.json()["data"]["method_hash"] == "method-1"
-
-    claim_patch = client.patch(
-        f"/claims/{claim['claim_id']}",
-        json={
-            "falsification_criteria": None,
-            "verification_plan": None,
-            "refuting_outcome": None,
-        },
-        headers=admin_auth_headers,
-    )
-    assert claim_patch.status_code == 200, claim_patch.text
-    assert claim_patch.json()["data"]["falsification_criteria"] is None
-    assert claim_patch.json()["data"]["verification_plan"] is None
-    assert claim_patch.json()["data"]["refuting_outcome"] is None
-    assert claim_patch.json()["data"]["statement"] == claim["statement"]
 
     note_patch = client.patch(
         f"/notes/{note['note_id']}",

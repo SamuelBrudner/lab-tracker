@@ -120,13 +120,21 @@ def test_matlab_and_python_queue_the_same_figure_for_the_same_session(
     )
 
 
+@pytest.mark.parametrize("same_project", [True, False])
 def test_lt_outbox_sync_delivers_a_matlab_queued_figure_like_a_python_one(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    same_project: bool,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
     repo = _checkout(tmp_path)
     event_path = _matlab_event_in(repo)
     assert watch.event_path(watch.read_event(event_path), event_path.parent) == event_path
 
+    if not same_project:
+        event = json.loads(event_path.read_text())
+        event["source"]["session_project_id"] = "another-project"
+        event_path.write_text(json.dumps(event))
     uploads: list[httpx.Request] = []
 
     def server(request: httpx.Request) -> httpx.Response:
@@ -154,17 +162,22 @@ def test_lt_outbox_sync_delivers_a_matlab_queued_figure_like_a_python_one(
     assert fields["project_id"] == PROJECT_ID
     assert fields["status"] == "staged"
     assert fields["client_capture_id"] == "figure:figs/trace.png"
-    # The checkout session was recorded for this project, so it is declared,
-    # with the weaker label a bounded default gets.
-    assert json.loads(fields["targets"]) == [{"entity_type": "session", "entity_id": SESSION_ID}]
     metadata = json.loads(fields["metadata"])
+    if same_project:
+        assert json.loads(fields["targets"]) == [
+            {"entity_type": "session", "entity_id": SESSION_ID}
+        ]
+        assert metadata["declared_target_source"] == "config_default"
+    else:
+        assert not json.loads(fields.get("targets", "[]"))
+        assert "declared_target_source" not in metadata
+    assert metadata["watch_session_id"] == SESSION_ID
     assert metadata["evidence_adapter"] == "lab-tracker-matlab-figure"
     assert metadata["evidence_source_provider"] == "local-figure"
     assert metadata["evidence_source_external_id"] == "figure:figs/trace.png"
     assert metadata["evidence_content_hash"] == (
         "2d4566582844690f8634a8b2534ea5221560038c6c0650c99140759bad603ae2"
     )
-    assert metadata["declared_target_source"] == "config_default"
     assert metadata["watch_session_source"] == "active"
     assert metadata["capture_session_id"] == SESSION_ID
     assert metadata["run_git_commit"] == "cb62d8dc3b2525f64a11880413c1a25e54c386c5"
@@ -176,27 +189,26 @@ def test_lt_outbox_sync_delivers_a_matlab_queued_figure_like_a_python_one(
     assert (sync["status"], sync["note_id"]) == ("synced", "note-matlab")
 
 
-def test_a_session_recorded_for_another_project_stays_plain_metadata(tmp_path: Path) -> None:
+@pytest.mark.parametrize("change", ["changed", "missing"])
+def test_matlab_sync_skips_stale_files_until_another_save(tmp_path, change):
     repo = _checkout(tmp_path)
-    event_path = _matlab_event_in(repo)
-    event = watch.read_event(event_path)
-    event["source"]["session_project_id"] = "another-project"
+    outbox = _matlab_event_in(repo).parent
+    figure = repo / "figs" / "trace.png"
+    if change == "missing":
+        figure.unlink()
+    else:
+        figure.write_bytes(b"PNGDATB")  # Same length as the original.
 
-    assert watch._declared_targets(event, project_id=PROJECT_ID) == []
-    assert watch._event_metadata(event, project_id=PROJECT_ID)["watch_session_id"] == SESSION_ID
+    def unexpected(request):
+        pytest.fail(f"Stale file reached the server at {request.url.path}")
 
-
-def test_a_matlab_event_goes_stale_when_the_figure_changes_before_sync(tmp_path: Path) -> None:
-    """Without an mtime the content hash and size still decide staleness."""
-
-    repo = _checkout(tmp_path)
-    event_path = _matlab_event_in(repo)
-    assert watch._stale_reason(watch.read_event(event_path)) == ""
-
-    (repo / "figs" / "trace.png").write_bytes(b"PNGDATB")
-    assert "changed since scan" in watch._stale_reason(watch.read_event(event_path))
-    (repo / "figs" / "trace.png").unlink()
-    assert "missing" in watch._stale_reason(watch.read_event(event_path))
+    with LabTracker(base_url="http://testserver", transport=httpx.MockTransport(unexpected)) as lt:
+        [first] = watch.sync_outbox_path(lt, outbox)["results"]
+        assert first["action"] == "stale"
+        assert change in first["error"]
+        figure.write_bytes(FIGURE_BYTES)
+        [second] = watch.sync_outbox_path(lt, outbox)["results"]
+        assert (second["action"], second["reason"]) == ("skipped", "stale")
 
 
 OCTAVE_SCRIPT = """
@@ -264,7 +276,6 @@ def test_octave_runs_the_matlab_offline_queue_end_to_end(tmp_path: Path) -> None
     assert [path.name for path in outbox.iterdir()] == [event_path.name]
     event = watch.read_event(event_path)
     assert watch.event_path(event, outbox) == event_path
-    assert watch._stale_reason(event) == ""
 
     fixture = json.loads(FIXTURE.read_text(encoding="utf-8"))
     raw = json.loads(event_path.read_text(encoding="utf-8"))
@@ -285,25 +296,12 @@ def test_octave_runs_the_matlab_offline_queue_end_to_end(tmp_path: Path) -> None
     }
 
 
-@pytest.mark.slow
-@pytest.mark.matlab
-@pytest.mark.skipif(not (MATLAB or OCTAVE), reason="requires MATLAB or GNU Octave")
-def test_offline_figures_respect_preview_limits_and_reach_each_project_once(
-    tmp_path: Path, client, admin_auth_headers
-) -> None:
-    repo = _checkout(tmp_path)
-    image = base64.b64decode(
-        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42Y"
-        "AAAAASUVORK5CYII="
-    )
-    (repo / "figs" / "trace.png").write_bytes(image)
-    # Keep the limit tests independent of the local graphics backend.
-    figures = {}
-    for name, size in (("custom.svg", 8_192), ("default.svg", 2_000_001)):
-        path = repo / "figs" / name
-        data = b'<svg xmlns="http://www.w3.org/2000/svg"><desc>' + b"x" * size + b"</desc></svg>"
-        path.write_bytes(data)
-        figures[path.resolve().as_uri()] = (path, data)
+PNG = base64.b64decode(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+)
+
+
+def _save_offline(repo: Path, script: str, **variables: str) -> None:
     (repo / "offline_response.m").write_text(
         "function result = offline_response(varargin)\n"
         "    error('MATLAB:webservices:ConnectionRefused', 'offline');\n"
@@ -311,8 +309,129 @@ def test_offline_figures_respect_preview_limits_and_reach_each_project_once(
     )
     (repo / "save_offline.m").write_text(
         """addpath(getenv('LT_MATLAB_ROOT'));
+if ~exist('OCTAVE_VERSION', 'builtin')
+    setenv('PATH', pwd);
+end
 fake = struct('ProjectId', '', 'BaseUrl', 'https://offline.invalid', ...
     'uploadFigure', @offline_response);
+"""
+        + script
+        + """
+if ~exist('OCTAVE_VERSION', 'builtin')
+    environment = pyenv;
+    assert(~strcmp(char(environment.Status), 'Loaded'));
+end
+"""
+    )
+    env = {key: value for key, value in os.environ.items() if not key.startswith("LAB_TRACKER_")}
+    env.update(
+        LT_MATLAB_ROOT=str(MATLAB_ROOT),
+        LAB_TRACKER_CONFIG_DIR=str(repo.parent / "config"),
+        **variables,
+    )
+    if MATLAB:
+        command = [MATLAB, "-batch", "run('save_offline.m')"]
+    else:
+        assert OCTAVE is not None
+        # Octave calls tools such as mv for file operations. Keep those
+        # available while making the Python launchers fail visibly.
+        for name in ("python", "python3"):
+            blocked = repo / name
+            blocked.write_text('#!/bin/sh\ntouch "$LT_PYTHON_CALLED"\nexit 127\n')
+            blocked.chmod(0o755)
+        env["LT_PYTHON_CALLED"] = str(repo / "python-called")
+        env["PATH"] = str(repo) + os.pathsep + env["PATH"]
+        command = [OCTAVE, "--no-gui", "--quiet", "save_offline.m"]
+    completed = subprocess.run(
+        command, cwd=repo, env=env, text=True, capture_output=True, timeout=180
+    )
+    assert completed.returncode == 0, completed.stdout + completed.stderr
+    assert not (repo / "python-called").exists()
+
+
+@pytest.mark.slow
+@pytest.mark.matlab
+@pytest.mark.skipif(not (MATLAB or OCTAVE), reason="requires MATLAB or GNU Octave")
+def test_outside_figures_with_the_same_name_keep_both_images(tmp_path, client, admin_auth_headers):
+    repo = _checkout(tmp_path)
+    images = {}
+    for folder in ("first", "second"):
+        path = tmp_path / folder / "trace.png"
+        path.parent.mkdir()
+        path.write_bytes(PNG + folder.encode())
+        images[path.resolve().as_uri()] = path.read_bytes()
+    with in_process_tracker(client, admin_auth_headers) as tracker:
+        project = tracker.get_or_create_project(name="Outside figures").id
+        _save_offline(
+            repo,
+            """
+for folder = {'first', 'second', 'first'}
+    saved = labtracker.uploadFigure(fullfile('..', folder{1}, 'trace.png'), ...
+        'Client', fake, 'ProjectId', getenv('LT_PROJECT'), 'RunMetadata', false);
+    assert(strcmp(saved.action, 'queued'));
+end
+""",
+            LT_PROJECT=project,
+        )
+        for _ in range(2):
+            assert not watch.sync_outbox_path(tracker, repo / ".lab-tracker/outbox/watch")["errors"]
+        notes = tracker.list_notes(project_id=project)
+    assert len(notes) == len({note.id for note in notes}) == 2
+    assert {
+        note["metadata"]["evidence_source_uri"]: download_note(client, admin_auth_headers, note)
+        for note in notes
+    } == images
+
+
+@pytest.mark.slow
+@pytest.mark.matlab
+@pytest.mark.skipif(not (MATLAB or OCTAVE), reason="requires MATLAB or GNU Octave")
+def test_resaving_a_restored_matlab_figure_delivers_it_once(tmp_path, client, admin_auth_headers):
+    repo = _checkout(tmp_path)
+    figure = repo / "figs" / "trace.png"
+    outbox = repo / ".lab-tracker" / "outbox" / "watch"
+    script = """
+saved = labtracker.uploadFigure('figs/trace.png', 'Client', fake, ...
+    'ProjectId', getenv('LT_PROJECT'), 'RunMetadata', false);
+assert(strcmp(saved.action, 'queued'));
+"""
+    with in_process_tracker(client, admin_auth_headers) as tracker:
+        project = tracker.get_or_create_project(name="Restored").id
+        figure.write_bytes(PNG)
+        _save_offline(repo, script, LT_PROJECT=project)
+        figure.unlink()
+        [first] = watch.sync_outbox_path(tracker, outbox)["results"]
+        assert first["action"] == "stale"
+        assert not tracker.list_notes(project_id=project)
+
+        figure.write_bytes(PNG)
+        _save_offline(repo, script, LT_PROJECT=project)
+        for _ in range(2):
+            assert not watch.sync_outbox_path(tracker, outbox)["errors"]
+        [note] = tracker.list_notes(project_id=project)
+        assert download_note(client, admin_auth_headers, note) == PNG
+
+
+@pytest.mark.slow
+@pytest.mark.matlab
+@pytest.mark.skipif(not (MATLAB or OCTAVE), reason="requires MATLAB or GNU Octave")
+def test_offline_figures_respect_preview_limits_and_reach_each_project_once(
+    tmp_path: Path, client, admin_auth_headers
+) -> None:
+    repo = _checkout(tmp_path)
+    (repo / "figs" / "trace.png").write_bytes(PNG)
+    # Keep the limit tests independent of the local graphics backend.
+    figures = {}
+    for name, size in (("custom.svg", 8_192), ("default.svg", 2_000_001)):
+        path = repo / "figs" / name
+        data = b'<svg xmlns="http://www.w3.org/2000/svg"><desc>' + b"x" * size + b"</desc></svg>"
+        path.write_bytes(data)
+        figures[path.resolve().as_uri()] = (path, data)
+    with in_process_tracker(client, admin_auth_headers) as tracker:
+        first, second = [tracker.get_or_create_project(name=name).id for name in ("A", "B")]
+        _save_offline(
+            repo,
+            """
 saved = labtracker.uploadFigure('figs/custom.svg', 'Client', fake, ...
     'ProjectId', getenv('LT_FIRST'), 'PreviewMaxBytes', 4096, 'RunMetadata', false);
 assert(strcmp(saved.action, 'queued'));
@@ -336,28 +455,10 @@ for project = {getenv('LT_FIRST'), getenv('LT_FIRST'), getenv('LT_SECOND')}
         'ProjectId', project{1}, 'RunMetadata', false, 'Metadata', metadata);
     assert(strcmp(saved.action, 'queued'));
 end
-"""
-    )
-    with in_process_tracker(client, admin_auth_headers) as tracker:
-        first, second = [tracker.get_or_create_project(name=name).id for name in ("A", "B")]
-        env = {
-            key: value for key, value in os.environ.items() if not key.startswith("LAB_TRACKER_")
-        }
-        env.update(
-            LT_MATLAB_ROOT=str(MATLAB_ROOT),
+""",
             LT_FIRST=first,
             LT_SECOND=second,
-            LAB_TRACKER_CONFIG_DIR=str(tmp_path / "config"),
         )
-        if MATLAB:
-            command = [MATLAB, "-batch", "run('save_offline.m')"]
-        else:
-            assert OCTAVE is not None
-            command = [OCTAVE, "--no-gui", "--quiet", "save_offline.m"]
-        completed = subprocess.run(
-            command, cwd=repo, env=env, text=True, capture_output=True, timeout=180
-        )
-        assert completed.returncode == 0, completed.stdout + completed.stderr
         for _ in range(2):
             assert not watch.sync_outbox_path(tracker, repo / ".lab-tracker/outbox/watch")["errors"]
         notes = tracker.list_notes()
@@ -375,7 +476,7 @@ end
         uri = note["metadata"]["evidence_source_uri"]
         body = download_note(client, admin_auth_headers, note)
         if uri == trace:
-            assert body == image
+            assert body == PNG
             metadata = note["metadata"]
             assert metadata["analysis_name"] == "sine-smoke"
             assert metadata["sample_id"] == "sample-name"

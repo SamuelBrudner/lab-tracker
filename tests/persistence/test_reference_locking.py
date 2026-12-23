@@ -14,7 +14,6 @@ from threading import Event, Thread
 from uuid import UUID, uuid4
 
 import pytest
-from sqlalchemy import create_engine
 from sqlalchemy.orm import Session as OrmSession
 
 from lab_tracker.auth import AuthContext, Role
@@ -56,6 +55,7 @@ from lab_tracker.services.evidence_bundle_service import (
 from lab_tracker.services.goal_service import GoalLinkSpec
 from lab_tracker.sqlalchemy_repository import SQLAlchemyLabTrackerRepository
 from tests.support.api import repository_backed_api
+from tests.support.database import create_test_engine
 
 
 def _actor() -> AuthContext:
@@ -332,7 +332,7 @@ def test_claim_edge_create_rechecks_cycles_after_the_reference_lock(
 
 
 def test_sqlite_reference_lock_is_a_write_fence_until_commit(tmp_path: Path) -> None:
-    engine = create_engine(f"sqlite+pysqlite:///{tmp_path / 'fence.db'}", future=True)
+    engine = create_test_engine(f"sqlite+pysqlite:///{tmp_path / 'fence.db'}", future=True)
     try:
         Base.metadata.create_all(bind=engine)
         project_id = UUID(int=7)

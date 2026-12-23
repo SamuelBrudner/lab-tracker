@@ -1,5 +1,6 @@
 import * as React from "react";
 
+import { CommandSnippet } from "../shared/ui.jsx";
 import { useProjectActions } from "../hooks/useProjectActions.js";
 import { auth as authGateway } from "../shared/gateways/index.js";
 import { matchingClientSetup } from "./client-setup.js";
@@ -22,19 +23,7 @@ function SetupCommand({ command, label, setFlash }) {
     setFlash("", "Copy failed — select the command and copy it manually.");
   }
 
-  return (
-    <div className="command-snippet">
-      <div className="row-between">
-        <strong>{label}</strong>
-        <button type="button" className="btn-secondary" onClick={copyCommand}>
-          Copy
-        </button>
-      </div>
-      <pre className="command-block">
-        <code>{command}</code>
-      </pre>
-    </div>
-  );
+  return <CommandSnippet title={label} command={command} onCopy={copyCommand} />;
 }
 
 function ReadinessStatus({ readiness, error }) {

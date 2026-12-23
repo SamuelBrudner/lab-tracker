@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import asyncio
 import json
+from threading import Event
 
 import httpx
 import pytest
@@ -568,3 +570,79 @@ def test_client_readiness_uses_service_credentials_when_configured() -> None:
         ("POST", "/auth/login", None),
         ("GET", "/readiness", "Bearer token-1"),
     ]
+
+
+@pytest.mark.parametrize("switch", ["account", "server", "logout"])
+def test_running_server_requires_restart_after_a_profile_switch(monkeypatch, tmp_path, switch):
+    """A single assistant session must never span two Lab Tracker connections."""
+    monkeypatch.setenv("LAB_TRACKER_MCP_TRANSPORT", "stdio")
+    monkeypatch.setenv("LAB_TRACKER_CONFIG_DIR", str(tmp_path))
+    path = tmp_path / "config.json"
+    profile = {"access_token": "lpat_original", "base_url": "http://127.0.0.1:8000"}
+    path.write_text(json.dumps(profile), encoding="utf-8")
+    saved = []
+    reading = Event()
+    resume = Event()
+
+    def respond(_client, request):
+        # Route only the HTTP boundary to a disposable service.
+        if request.url.path == "/health":
+            return httpx.Response(200, json={"data": {"status": "ok"}})
+        assert request.url.path == "/projects"
+        if request.method == "POST":
+            saved.append(json.loads(request.content)["name"])
+            return httpx.Response(201, json={"data": {"project_id": PROJECT_ID}})
+        if not reading.is_set():
+            reading.set()
+            assert resume.wait(10)
+        account = (
+            "Original"
+            if request.headers.get("authorization") == "Bearer lpat_original"
+            else "Other"
+        )
+        return httpx.Response(200, json={"data": [{"name": account}], "meta": {"total": 1}})
+
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", respond)
+    results = []
+
+    def run(server, **kwargs):
+        async def call(tool, **args):
+            _, body = await server.call_tool(tool, args)
+            return body.get("result", body)
+
+        async def session():
+            if results:
+                results.append(await call("lab_tracker_list_projects"))
+                return
+            original = asyncio.create_task(call("lab_tracker_list_projects"))
+            try:
+                assert await asyncio.to_thread(reading.wait, 10)
+                if switch == "logout":
+                    path.unlink()
+                else:
+                    if switch == "account":
+                        profile["access_token"] = "lpat_replacement"
+                    else:
+                        profile["base_url"] = "http://127.0.0.1:9000"
+                    path.write_text(json.dumps(profile), encoding="utf-8")
+                after = await call("lab_tracker_list_projects")
+                write = await call("lab_tracker_create_project", name="Wrong account")
+            finally:
+                resume.set()
+            results.extend([await original, after, write])
+
+        asyncio.run(session())
+
+    monkeypatch.setattr(mcp_server.LabTrackerFastMCP, "run", run)
+    mcp_server.main()
+    first, after_switch, write = results
+    assert first["data"] == [{"name": "Original"}]
+    assert saved == []
+    for result in (after_switch, write):
+        assert result["data"] is None
+        assert result["next_action"]["action"] == "restart_mcp_server"
+        assert "restart" in result["error"]["message"].lower()
+        assert "lpat_" not in json.dumps(result)
+    if switch == "account":
+        mcp_server.main()
+        assert results[-1]["data"] == [{"name": "Other"}]

@@ -228,9 +228,10 @@ How it is computed and bounded:
   never held up. A slow git records `timeout`; missing git records
   `git_unavailable`; any other failure records `failed`. A capture never fails
   because of it, and outside a git checkout nothing is recorded.
-- Results are cached per process by a signature of HEAD, the exclusions, and
-  the size/mtime/inode of every changed path, so repeated saves of the same
-  figure from the same code reuse one computation.
+- On POSIX systems repeated saves reuse the Git tree when HEAD, exclusions
+  and file details match. Those details include the change time, which
+  updates even when a tool restores the modification time. On Windows
+  captures recompute the tree for uncommitted edits.
 - `LAB_TRACKER_WORKTREE_TREE=0` turns it off everywhere (`disabled`).
 
 Limitation: an output saved *untracked and not ignored* inside the checkout

@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import hashlib
 import os
+import shlex
 import shutil
 import sqlite3
 import stat
 import subprocess
 import sys
 import tarfile
+import tempfile
 from contextlib import closing
 from pathlib import Path
 
@@ -143,6 +145,85 @@ def _assert_clean(state):
     assert {p.name for p in (state / "scratch").iterdir()} == {"app-data"}
 
 
+@pytest.fixture
+def private_postgres(tmp_path):
+    """Start a cluster for this test only, reachable through a private socket."""
+    initdb = shutil.which("initdb")
+    if not initdb:
+        pytest.skip("PostgreSQL server tools are required for a real dump and restore")
+    data = tmp_path / "cluster"
+    # Pytest paths can exceed the Unix socket path limit.
+    with tempfile.TemporaryDirectory(prefix="lt-pg-") as socket_dir:
+        env = {
+            "PATH": f"{Path(initdb).parent}:{tmp_path / 'bin'}:/usr/bin:/bin",
+            "PGHOST": socket_dir,
+            "PGUSER": "local",
+            "POSTGRES_USER": "local",
+            "POSTGRES_DB": "study",
+        }
+        subprocess.run(
+            [initdb, "-D", data, "-U", "local", "-A", "trust", "--no-locale", "-E", "UTF8"],
+            env=env,
+            check=True,
+            timeout=45,
+        )
+        control = ["pg_ctl", "-D", data, "-w"]
+        options = f"-h '' -k {shlex.quote(socket_dir)}"
+        subprocess.run(
+            [*control, "-l", tmp_path / "postgres.log", "-o", options, "start"],
+            env=env,
+            check=True,
+            timeout=75,
+        )
+        try:
+            subprocess.run(["createdb", "study"], env=env, check=True, timeout=15)
+            yield env
+        finally:
+            subprocess.run([*control, "-m", "fast", "stop"], env=env, check=True, timeout=75)
+
+
+@pytest.mark.postgres
+def test_dedicated_checkpoint_restores_its_postgres_record_and_attachment(
+    deployment, private_postgres
+):
+    run, state, _ = deployment
+
+    def query(database, sql):
+        return subprocess.run(
+            ["psql", "-XAt", "-v", "ON_ERROR_STOP=1", "-d", database, "-c", sql],
+            env=private_postgres,
+            text=True,
+            capture_output=True,
+            check=True,
+            timeout=15,
+        ).stdout.strip()
+
+    query(
+        "study",
+        """
+        CREATE TABLE alembic_version (version_num text);
+        INSERT INTO alembic_version VALUES ('v2');
+        CREATE TABLE users (username text);
+        INSERT INTO users VALUES ('casey');
+        CREATE TABLE notes (author text, attachment text);
+        INSERT INTO notes VALUES ('casey', 'sample.bin');
+    """,
+    )
+    checkpoint = _checkpoint(run, **private_postgres)
+    query("study", "DELETE FROM notes")
+    original = state / "scratch/app-data/sample.bin"
+    original.write_bytes(b"new version")
+
+    result = run("restore-smoke.sh", checkpoint, **private_postgres)
+    assert result.returncode == 0, result.stderr
+    database = (state / "restored-name").read_text()
+    assert query(database, "SELECT author, attachment FROM notes") == "casey|sample.bin"
+    assert (state / "restored.bin").read_bytes() == PAYLOAD
+    assert query("study", "SELECT count(*) FROM notes") == "0"
+    assert original.read_bytes() == b"new version"
+    _assert_clean(state)
+
+
 @pytest.mark.parametrize("fault", ["dump", "archive"])
 def test_failed_backup_resumes_the_app_without_publishing(deployment, fault):
     run, state, scripts = deployment
@@ -253,17 +334,24 @@ def test_restore_recovers_the_snapshot_after_transient_failures(deployment, opti
     _assert_clean(state)
 
 
-@pytest.mark.parametrize("fault", ["restore", "extract", "empty database", "empty archive"])
+@pytest.mark.parametrize(
+    "fault", ["restore", "extract", "empty database", "missing revision", "empty archive"]
+)
 def test_unusable_restore_fails_and_cleans_up(deployment, fault):
     run, state, _ = deployment
     if fault == "empty database":
         with closing(sqlite3.connect(state / "source.db")) as db, db:
             db.execute("DELETE FROM users")
+    if fault == "missing revision":
+        with closing(sqlite3.connect(state / "source.db")) as db, db:
+            db.execute("DELETE FROM alembic_version")
     if fault == "empty archive":
         (state / "scratch/app-data/sample.bin").unlink()
     result = run("restore-smoke.sh", _checkpoint(run), FAULT=fault)
     assert result.returncode != 0
     assert "Disposable restore succeeded" not in result.stdout
+    if fault == "missing revision":
+        assert "no migration revision" in result.stderr
     if fault == "restore":
         assert "already exists" in result.stderr
         assert (state / "restore_attempts").read_text() == "1"

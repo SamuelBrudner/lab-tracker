@@ -1,7 +1,9 @@
 import * as React from "react";
+import { change, openWorkspace } from "../test/workspace.jsx";
 import { dashboardPanels } from "../test/background.js";
 
 import {
+  act,
   fireEvent,
   render,
   screen,
@@ -162,4 +164,44 @@ describe("App", () => {
       expect(screen.queryByText("analysis-committed")).not.toBeInTheDocument();
     });
   });
+});
+
+it("keeps the new project's analyses when an archive in the old project finishes", async () => {
+  const rows = ["old-1", "old-2", "new"].map((codeVersion) =>
+    analysis({
+      analysisId: codeVersion,
+      codeVersion,
+      projectId: codeVersion === "new" ? "project-2" : "project-1",
+      status: "committed",
+    })
+  );
+  let finish;
+  await openWorkspace([
+    {
+      match: /^\/analyses\?/,
+      response: ({ url }) => {
+        const params = new URL(url, location.href).searchParams;
+        return paged(rows.filter((row) =>
+          row.project_id === params.get("project_id") && row.status === params.get("status")
+        ));
+      },
+    },
+    {
+      match: /^\/analyses\/old-/,
+      method: "PATCH",
+      response: ({ init, url }) => {
+        const row = rows.find((item) => url.endsWith(item.analysis_id));
+        row.status = JSON.parse(init.body).status;
+        return new Promise((resolve) => { finish = () => resolve(apiResponse(row)); });
+      },
+    },
+  ]);
+  fireEvent.click((await screen.findAllByRole("button", { name: "Archive analysis" }))[0]);
+  await waitFor(() => expect(rows.filter((row) => row.status === "archived")).toHaveLength(1));
+  change("Active project", "project-2");
+  await screen.findByText("code_version: new");
+  await act(async () => finish());
+  await screen.findByText("Analysis archived.");
+  expect(screen.getByText("code_version: new")).toBeVisible();
+  expect(screen.queryByText(/^code_version: old-/)).toBeNull();
 });

@@ -1,12 +1,15 @@
 from __future__ import annotations
 
 import sqlite3
+from concurrent.futures import ProcessPoolExecutor
+from contextlib import closing
+from multiprocessing import get_context
 from uuid import uuid4
 
 import pytest
 from fastapi import Request
 from fastapi.testclient import TestClient
-from sqlalchemy import create_engine, delete, select
+from sqlalchemy import delete
 from sqlalchemy.orm import Session
 from starlette.responses import JSONResponse
 
@@ -16,14 +19,13 @@ from lab_tracker.app_parts.runtime import (
     _background_api,
     _log_startup_config_summary,
 )
-from lab_tracker.application import RequestHandlers
 from lab_tracker.config import Settings
 from lab_tracker.db import Base, configure_sqlite_connection, get_engine
 from lab_tracker.db_models import ProjectModel, QuestionModel
 from lab_tracker.errors import ValidationError
-from lab_tracker.sqlalchemy_repository import SQLAlchemyLabTrackerRepository
 from lab_tracker.store_authority_registry import StoreAuthorityRegistry
-from tests.support.api import isolate_default_database_url, stamp_schema_at_head
+from tests.support.api import isolate_default_database_url
+from tests.support.database import create_test_engine
 
 
 @pytest.fixture(autouse=True)
@@ -252,70 +254,21 @@ def test_handled_lab_tracker_errors_are_logged(monkeypatch):
     assert kwargs == {}
 
 
-def test_request_handlers_share_the_middleware_transaction_identity():
-    app = create_app(verify_schema=False)
-
-    @app.get("/_test/handlers")
-    def handler_probe(request: Request):
-        handlers = getattr(request.state, "lab_tracker_handlers", None)
-        request_api = getattr(request.state, "lab_tracker_api", None)
-        repositories = [
-            handlers.catalogs.repository,
-            handlers.context.repository,
-            handlers.dataset_files.repository,
-        ]
-        sessions = [
-            handlers.context.session,
-            handlers.dataset_files.session,
-            handlers.visualization_files.session,
-            handlers.deletions.session,
-        ]
-        return {
-            "has_handlers": isinstance(handlers, RequestHandlers),
-            "shares_api": all(
-                handler.api is request_api
-                for handler in (
-                    handlers.catalogs,
-                    handlers.context,
-                    handlers.store_health,
-                    handlers.dataset_files,
-                    handlers.visualization_files,
-                    handlers.deletions,
-                )
-            ),
-            "shares_repository": (
-                isinstance(repositories[0], SQLAlchemyLabTrackerRepository)
-                and all(repository is repositories[0] for repository in repositories)
-            ),
-            "shares_session": all(session is repositories[0]._session for session in sessions),
-            "shares_store_authority_snapshot_provider": (
-                handlers.context.store_authority_snapshot_provider
-                is request.app.state.store_authority_snapshot_provider
-                and handlers.store_health.store_authority_snapshot_provider
-                is request.app.state.store_authority_snapshot_provider
-            ),
-            "raw_dependencies_hidden": (
-                not hasattr(request.state, "lab_tracker_repository")
-                and not hasattr(request.state, "db_session")
-            ),
-        }
-
-    with TestClient(app) as client:
-        response = client.get("/_test/handlers")
-
-    payload = response.json()
-    assert response.status_code == 200
-    assert payload["has_handlers"] is True
-    assert payload["shares_api"] is True
-    assert payload["shares_repository"] is True
-    assert payload["shares_session"] is True
-    assert payload["shares_store_authority_snapshot_provider"] is True
-    assert payload["raw_dependencies_hidden"] is True
+def _delete_project(database_url: str, project_id: str) -> None:
+    engine = get_engine(Settings(database_url=database_url, _env_file=None))
+    try:
+        with engine.begin() as connection:
+            result = connection.execute(
+                delete(ProjectModel).where(ProjectModel.project_id == project_id)
+            )
+            assert result.rowcount == 1
+    finally:
+        engine.dispose()
 
 
-def test_sqlite_engine_enforces_foreign_keys_and_busy_wal_pragmas(tmp_path):
+def test_sqlite_project_deletion_also_removes_its_questions(tmp_path):
     settings = Settings(
-        database_url=f"sqlite+pysqlite:///{tmp_path / 'sqlite-pragmas.db'}",
+        database_url=f"sqlite+pysqlite:///{tmp_path / 'project.db'}",
         environment="local",
         auth_enabled=False,
         _env_file=None,
@@ -323,23 +276,6 @@ def test_sqlite_engine_enforces_foreign_keys_and_busy_wal_pragmas(tmp_path):
     engine = get_engine(settings)
     try:
         Base.metadata.create_all(bind=engine)
-        stamp_schema_at_head(engine)
-
-        with engine.connect() as connection:
-            assert connection.exec_driver_sql("PRAGMA foreign_keys").scalar_one() == 1
-            assert connection.exec_driver_sql("PRAGMA busy_timeout").scalar_one() == 5000
-            assert connection.exec_driver_sql("PRAGMA journal_mode").scalar_one() == "wal"
-            driver_connection = connection.connection.driver_connection
-            legacy_transaction_control = getattr(
-                sqlite3,
-                "LEGACY_TRANSACTION_CONTROL",
-                None,
-            )
-            if legacy_transaction_control is not None:
-                assert driver_connection.autocommit == legacy_transaction_control
-            connection.exec_driver_sql("SELECT 1")
-            assert driver_connection.in_transaction is False
-
         project_id = str(uuid4())
         question_id = str(uuid4())
         with Session(engine) as session:
@@ -353,16 +289,16 @@ def test_sqlite_engine_enforces_foreign_keys_and_busy_wal_pragmas(tmp_path):
                 )
             )
             session.commit()
+            assert session.get(QuestionModel, question_id) is not None
 
-            session.execute(delete(ProjectModel).where(ProjectModel.project_id == project_id))
-            session.commit()
+        # The deleting process must not inherit any listeners installed by pytest.
+        engine.dispose()
+        with ProcessPoolExecutor(max_workers=1, mp_context=get_context("spawn")) as pool:
+            pool.submit(_delete_project, settings.database_url, project_id).result(timeout=30)
 
-            assert (
-                session.scalar(
-                    select(QuestionModel).where(QuestionModel.question_id == question_id)
-                )
-                is None
-            )
+        with Session(engine) as session:
+            assert session.get(ProjectModel, project_id) is None
+            assert session.get(QuestionModel, question_id) is None
     finally:
         engine.dispose()
 
@@ -371,62 +307,25 @@ def test_sqlite_engine_enforces_foreign_keys_and_busy_wal_pragmas(tmp_path):
     not hasattr(sqlite3.Connection, "autocommit"),
     reason="sqlite3 modern transaction control starts in Python 3.12",
 )
-def test_sqlite_connection_configuration_overrides_modern_transaction_mode() -> None:
-    connection = sqlite3.connect(":memory:", autocommit=False)
-    try:
-        assert connection.autocommit is False
-
+@pytest.mark.sqlite_modern
+def test_sqlite_connection_configuration_allows_a_write_after_a_read(tmp_path) -> None:
+    database = tmp_path / "modern.db"
+    with closing(sqlite3.connect(database, autocommit=False)) as connection:
         configure_sqlite_connection(connection)
+        connection.execute("CREATE TABLE records (value TEXT)")
+        connection.execute("INSERT INTO records VALUES ('original')")
+        connection.commit()
 
-        assert connection.autocommit == sqlite3.LEGACY_TRANSACTION_CONTROL
-        connection.execute("SELECT 1").fetchone()
-        assert connection.in_transaction is False
-    finally:
-        connection.close()
-
-
-class _ModernTransactionModeConnection:
-    """Stand-in for a Python 3.12+ sqlite3 connection opened with autocommit=False.
-
-    CI runs Python 3.10/3.11, whose sqlite3 has no ``autocommit`` attribute, so
-    the real-connection test above is skipped there. This fake keeps the
-    mode-pin branch of ``configure_sqlite_connection`` exercised everywhere.
-    """
-
-    def __init__(self) -> None:
-        self.autocommit: object = False
-        # PEP 249 mode opens a physical transaction as soon as it connects.
-        self.in_transaction = True
-        self.rollbacks = 0
-        self._real = sqlite3.connect(":memory:")
-
-    def rollback(self) -> None:
-        self.rollbacks += 1
-        self.in_transaction = False
-
-    def cursor(self) -> sqlite3.Cursor:
-        return self._real.cursor()
-
-    def close(self) -> None:
-        self._real.close()
-
-
-def test_sqlite_connection_configuration_pins_legacy_mode_on_every_python(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    legacy = object()
-    monkeypatch.setattr(sqlite3, "LEGACY_TRANSACTION_CONTROL", legacy, raising=False)
-    connection = _ModernTransactionModeConnection()
-    try:
-        configure_sqlite_connection(connection)  # type: ignore[arg-type]
-
-        assert connection.autocommit is legacy
-        assert connection.rollbacks == 1
-        assert connection.in_transaction is False
-        foreign_keys = connection.cursor().execute("PRAGMA foreign_keys").fetchone()
-        assert foreign_keys == (1,)
-    finally:
-        connection.close()
+        assert connection.execute("SELECT value FROM records").fetchone() == ("original",)
+        # A read must leave the writer free to acquire a fresh snapshot.
+        with closing(sqlite3.connect(database)) as other:
+            other.execute("UPDATE records SET value='newer'")
+            other.commit()
+        connection.execute("BEGIN IMMEDIATE")
+        assert connection.execute("SELECT value FROM records").fetchone() == ("newer",)
+        connection.execute("UPDATE records SET value='uncommitted'")
+        connection.rollback()
+        assert connection.execute("SELECT value FROM records").fetchone() == ("newer",)
 
 
 def test_startup_config_summary_logs_environment_db_backend_and_auth(
@@ -457,16 +356,21 @@ def test_startup_config_summary_logs_environment_db_backend_and_auth(
     ]
 
 
-def test_raw_sqlite_test_engines_enforce_foreign_keys_and_busy_wal_pragmas(tmp_path):
-    engine = create_engine(
-        f"sqlite+pysqlite:///{tmp_path / 'raw-sqlite-pragmas.db'}",
-        future=True,
-    )
+@pytest.mark.parametrize("source", ["app", "test"])
+def test_sqlite_connections_support_concurrent_readers_and_writers(tmp_path, source):
+    url = f"sqlite+pysqlite:///{tmp_path / 'reader.db'}"
+    if source == "app":
+        engine = get_engine(Settings(database_url=url, _env_file=None))
+    else:
+        engine = create_test_engine(url)
     try:
         with engine.connect() as connection:
             assert connection.exec_driver_sql("PRAGMA foreign_keys").scalar_one() == 1
             assert connection.exec_driver_sql("PRAGMA busy_timeout").scalar_one() == 5000
             assert connection.exec_driver_sql("PRAGMA journal_mode").scalar_one() == "wal"
+            connection.exec_driver_sql("SELECT 1").all()
+            connection.exec_driver_sql("BEGIN IMMEDIATE")
+            connection.rollback()
     finally:
         engine.dispose()
 

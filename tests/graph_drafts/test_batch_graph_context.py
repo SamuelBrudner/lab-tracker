@@ -17,14 +17,14 @@ from lab_tracker.services.graph_draft_context import (
     _bounded_batch_source_artifacts,
     _graph_batch_context_summary,
 )
-from tests.support.drafts import create_project
-from tests.support.drafts_context import (
+from tests.graph_drafts.context_helpers import (
     create_context_question,
     load_notes,
     request_api,
     set_note_created_at,
     set_question_timestamps,
 )
+from tests.support.drafts import create_project
 
 
 def _quick_capture(

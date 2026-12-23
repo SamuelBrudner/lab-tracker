@@ -23,13 +23,13 @@ from lab_tracker.services.graph_draft_context import (
     QUESTION_CONTEXT_LIMIT,
     _compact_recent_note,
 )
-from tests.support.drafts import create_project, me_user_id
-from tests.support.drafts_context import (
+from tests.graph_drafts.context_helpers import (
     batch_packet,
     create_context_question,
     request_api,
     set_question_timestamps,
 )
+from tests.support.drafts import create_project, me_user_id
 
 _SELECTION_REASONS = {"active_floor", "staged_fill", "recent", "alias_match"}
 

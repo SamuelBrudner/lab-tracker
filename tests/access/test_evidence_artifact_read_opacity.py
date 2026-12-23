@@ -379,6 +379,7 @@ def _create_evidence_artifact_records(
 
 @pytest.fixture()
 def evidence_artifact_records(
+    store_grant,
     client: TestClient,
     admin_auth_headers: dict[str, str],
     scoped_project_member,
@@ -1104,6 +1105,7 @@ def test_read_write_editor_and_admin_lpats_keep_resolver_access(
     assert body["detail"] == "Store artifact could not be resolved."
 
 
+@pytest.mark.usefixtures("store_grant")
 def test_group_read_all_inheritance_authorizes_every_frozen_read_mode(
     client: TestClient,
     admin_auth_headers: dict[str, str],

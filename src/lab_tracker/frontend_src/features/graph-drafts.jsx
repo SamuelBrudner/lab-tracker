@@ -125,7 +125,6 @@ function DraftReview({
     setFlash,
   });
   const dictation = useReviewDictation({
-    changeSetId,
     spokenReview: workflow.spokenReview,
     canEditDraft: workflow.canEditDraft,
     setFlash,
@@ -318,7 +317,7 @@ function DraftReview({
       attachments: dictation.reviseAttachments,
     });
     if (revised) {
-      dictation.resetReviseInputs();
+      dictation.clearSubmittedInputs();
     }
   }
 

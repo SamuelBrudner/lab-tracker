@@ -149,7 +149,7 @@ def sync_calendar(
     actor: AuthContext,
     now: datetime,
 ) -> BookingSyncResult:
-    """Fetch one feed and upsert its in-window bookings as staged notes."""
+    """Stage in-window bookings and follow moves of already staged slots."""
 
     raw = fetch(calendar.url)
     parsed = parse_events(
@@ -159,12 +159,12 @@ def sync_calendar(
     window_start, window_end = now - BOOKING_WINDOW_PAST, now + BOOKING_WINDOW_FUTURE
     in_window = [event for event in parsed.events if window_start <= event.start <= window_end]
     result.in_window = len(in_window)
-    events = in_window[:MAX_BOOKINGS_PER_FEED]
     # An override of the first occurrence replaces the master in the parsed
     # feed. Match either representation to the note for the original slot.
-    uids = list({event.uid for event in events})
+    uids = list({event.uid for event in parsed.events})
     masters: dict[str, str] = {}
     slots: dict[tuple[str, str], str] = {}
+    staged_starts: dict[str, str] = {}
     for note in api.notes.find_booking_notes(calendar.project_id, uids, actor=actor):
         uid = str(note.metadata["booking_uid"])
         recurrence = note.metadata.get("booking_recurrence_id")
@@ -186,16 +186,37 @@ def sync_calendar(
         if key not in (master, slot):
             continue
         slots[uid, str(original)] = key
+        if note.status == NoteStatus.STAGED:
+            staged_starts[key] = str(note.metadata.get("booking_start"))
         if key == master or not recurrence:
             masters[uid] = key
-    for event in events:
+
+    def existing_key(event: IcsEvent) -> str | None:
         stamp = _iso_utc(event.instance_start)
         key = slots.get((event.uid, stamp))
-        if not key:
-            if event.recurrence_id is not None:
-                key = stable_key("ics", calendar.instrument, event.uid, stamp)
+        if key or event.recurrence_id is not None:
+            return key
+        return masters.get(event.uid)
+
+    # A move can cross the edge of the creation window. Retire the stale
+    # suggestion even when the new date is too far away to stage a new note.
+    moved = [
+        event
+        for event in parsed.events
+        if not window_start <= event.start <= window_end
+        and (key := existing_key(event)) is not None
+        and key in staged_starts
+        and staged_starts[key] != _iso_utc(event.start)
+    ]
+    for event in (moved + in_window)[:MAX_BOOKINGS_PER_FEED]:
+        key = existing_key(event)
+        if key is None:
+            if event.recurrence_id is None:
+                key = stable_key("ics", calendar.instrument, event.uid)
             else:
-                key = masters.get(event.uid) or stable_key("ics", calendar.instrument, event.uid)
+                key = stable_key(
+                    "ics", calendar.instrument, event.uid, _iso_utc(event.recurrence_id)
+                )
         _upsert_booking(
             event, key=key, calendar=calendar, api=api, actor=actor, now=now, result=result
         )

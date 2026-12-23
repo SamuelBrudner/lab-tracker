@@ -1,4 +1,4 @@
-"""HTTP contract for claim reads (derived effective status) and claim-edge deletion."""
+"""Saving claims, reading effective status and deleting links through HTTP."""
 
 from __future__ import annotations
 
@@ -45,6 +45,65 @@ def _edge(
     )
     assert response.status_code == 201, response.text
     return response.json()["data"]
+
+
+def test_editing_confidence_then_clearing_the_plan_preserves_the_refuting_outcome(
+    client: TestClient, admin_auth_headers: dict[str, str]
+) -> None:
+    project_id = _project(client, admin_auth_headers)
+    client.headers.update(admin_auth_headers)
+    created = client.post(
+        "/claims",
+        json={
+            "project_id": project_id,
+            "statement": "The groups differ.",
+            "confidence": 50,
+            "falsification_criteria": "No difference in the repeat",
+            "verification_plan": "Repeat next week",
+            "refuting_outcome": "Equal averages",
+        },
+    )
+    assert created.status_code == 201, created.text
+    path = "/claims/" + created.json()["data"]["claim_id"]
+
+    def read_claim() -> dict:
+        response = client.get(path)
+        assert response.status_code == 200, response.text
+        return response.json()["data"]
+
+    original = read_claim()
+    assert original["verification_plan"] == "Repeat next week"
+    assert original["refuting_outcome"] == "Equal averages"
+    assert original["falsification_criteria"] == "No difference in the repeat"
+
+    edited = client.patch(path, json={"confidence": 60})
+    assert edited.status_code == 200, edited.text
+    updated = read_claim()
+    assert updated["confidence"] == 60
+    assert updated["verification_plan"] == original["verification_plan"]
+    assert updated["refuting_outcome"] == original["refuting_outcome"]
+
+    revised = client.patch(path, json={"verification_plan": "Repeat tomorrow"})
+    assert revised.status_code == 200, revised.text
+    assert read_claim()["verification_plan"] == "Repeat tomorrow"
+
+    cleared = client.patch(path, json={"verification_plan": None})
+    assert cleared.status_code == 200, cleared.text
+    assert cleared.json()["data"]["verification_plan"] is None
+    remaining = read_claim()
+    assert remaining["verification_plan"] is None
+    assert remaining["refuting_outcome"] == original["refuting_outcome"]
+    assert remaining["falsification_criteria"] == original["falsification_criteria"]
+
+    removed = client.patch(path, json={"refuting_outcome": None, "falsification_criteria": None})
+    assert removed.status_code == 200, removed.text
+    assert removed.json()["data"]["refuting_outcome"] is None
+    assert removed.json()["data"]["falsification_criteria"] is None
+    assert removed.json()["data"]["statement"] == "The groups differ."
+    final = read_claim()
+    assert final["refuting_outcome"] is None
+    assert final["falsification_criteria"] is None
+    assert final["statement"] == "The groups differ."
 
 
 def test_delete_claim_edge_route_returns_edge_then_404_on_repeat(

@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+import ast
 import json
 import os
+import posixpath
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -10,6 +13,7 @@ import zipfile
 from pathlib import Path, PurePosixPath
 
 import pytest
+import yaml
 from packaging.requirements import Requirement
 
 from lab_tracker.local_filesystem_operations import (
@@ -103,11 +107,7 @@ def _isolated_enumeration_helper_environment(
 ) -> dict[str, str]:
     payload: dict[str, object] = {
         "v": LOCAL_FILESYSTEM_PROTOCOL_VERSION,
-        "op": (
-            "enumerate-registered-files"
-            if store_root is not None
-            else "enumerate-files"
-        ),
+        "op": ("enumerate-registered-files" if store_root is not None else "enumerate-files"),
         "roots": [os.fspath(operator_root)],
         "target_name": "artifact.bin",
         "max_files": 4,
@@ -123,25 +123,23 @@ def _build_wheel(wheelhouse: Path) -> Path:
     if uv is None:
         pytest.skip("uv is required for the wheel smoke test")
 
-    build_dir = REPO_ROOT / "build"
-    had_build_dir = build_dir.exists()
-    try:
-        subprocess.run(
-            [
-                uv,
-                "build",
-                "--wheel",
-                "--out-dir",
-                str(wheelhouse),
-                str(REPO_ROOT),
-            ],
-            check=True,
-            capture_output=True,
-            text=True,
-        )
-    finally:
-        if not had_build_dir:
-            shutil.rmtree(build_dir, ignore_errors=True)
+    # Each worker builds in a fresh source tree. Setuptools can otherwise
+    # carry old files from build/lib into a wheel or race a second worker.
+    source = wheelhouse / "source"
+    shutil.copytree(
+        REPO_ROOT / "src",
+        source / "src",
+        ignore=shutil.ignore_patterns("__pycache__", "*.egg-info", "*.pyc"),
+    )
+    for name in ("pyproject.toml", "README.md"):
+        shutil.copy2(REPO_ROOT / name, source / name)
+    subprocess.run(
+        [uv, "build", "--wheel", "--out-dir", str(wheelhouse), str(source)],
+        cwd=source,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
     return next(wheelhouse.glob("lab_tracker-*.whl"))
 
 
@@ -193,8 +191,8 @@ def test_wheel_contains_all_frontend_bundle_files(built_wheel: Path):
     assert wheel_files == bundle_files
 
 
-@pytest.mark.slow
-def test_wheel_sets_up_r_autotrack_outside_the_checkout(tmp_path: Path, built_wheel: Path):
+@pytest.fixture
+def installed_r_autotrack(tmp_path: Path, built_wheel: Path):
     site = tmp_path / "site"
     with zipfile.ZipFile(built_wheel) as archive:
         archive.extractall(site)
@@ -216,23 +214,34 @@ def test_wheel_sets_up_r_autotrack_outside_the_checkout(tmp_path: Path, built_wh
         timeout=60,
     )
     assert setup.returncode == 0, setup.stderr
-    source = Path(json.loads(setup.stdout)["r_source"])
+    return env, Path(json.loads(setup.stdout)["r_source"])
+
+
+@pytest.mark.slow
+def test_wheel_sets_up_r_autotrack_outside_the_checkout(installed_r_autotrack):
+    env, source = installed_r_autotrack
+    site = Path(env["PYTHONPATH"])
+    profile = Path(env["R_PROFILE_USER"])
     assert source.resolve().is_relative_to(site.resolve())
     assert source.is_file() and source.stat().st_size > 0
     assert source.as_posix() in profile.read_text(encoding="utf-8")
 
-    # The capture CI job supplies R. Also check the wheel contents on hosts without it.
-    if rscript := shutil.which("Rscript"):
-        check = 'stopifnot("tools:labtracker" %in% search(), is_autotracking())'
-        session = subprocess.run(
-            [rscript, "-e", check],
-            cwd=tmp_path,
-            env=env,
-            text=True,
-            capture_output=True,
-            timeout=120,
-        )
-        assert session.returncode == 0, session.stdout + session.stderr
+
+@pytest.mark.slow
+@pytest.mark.rscript
+@pytest.mark.skipif(shutil.which("Rscript") is None, reason="Rscript is not installed")
+def test_r_starts_with_autotrack_from_installed_wheel(tmp_path, installed_r_autotrack):
+    env, _ = installed_r_autotrack
+    check = 'stopifnot("tools:labtracker" %in% search(), is_autotracking())'
+    session = subprocess.run(
+        ["Rscript", "-e", check],
+        cwd=tmp_path,
+        env=env,
+        text=True,
+        capture_output=True,
+        timeout=120,
+    )
+    assert session.returncode == 0, session.stdout + session.stderr
 
 
 @pytest.mark.slow
@@ -476,109 +485,142 @@ def test_client_toml_fallback_is_a_runtime_dependency_on_python_310() -> None:
     assert not marker.evaluate({"python_version": "3.11"})
 
 
-def _ci_job_blocks(workflow: str) -> dict[str, str]:
-    jobs_section = workflow.split("\njobs:\n", 1)[1]
-    blocks: dict[str, str] = {}
-    name: str | None = None
-    lines: list[str] = []
-    for line in jobs_section.splitlines():
-        if line.startswith("  ") and not line.startswith("   ") and line.endswith(":"):
-            if name is not None:
-                blocks[name] = "\n".join(lines)
-            name, lines = line.strip().rstrip(":"), []
-        else:
-            lines.append(line)
-    if name is not None:
-        blocks[name] = "\n".join(lines)
-    return blocks
+def _ci_jobs():
+    workflow = yaml.safe_load((REPO_ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8"))
+    return workflow["jobs"]
+
+
+def _ci_steps():
+    return {name: job.get("steps", []) for name, job in _ci_jobs().items()}
+
+
+def _uv_commands(steps):
+    for step in steps:
+        # Include multiline run blocks and leading environment assignments.
+        for line in step.get("run", "").splitlines():
+            match = re.match(r"^\s*(?:\w+=\S+\s+)*(uv\s+.*)", line)
+            if match:
+                yield step, shlex.split(match.group(1), comments=True)
 
 
 def test_ci_checks_lock_freshness_before_every_locked_install() -> None:
-    workflow = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
-    blocks = _ci_job_blocks(workflow)
-    installing_jobs = {name: body for name, body in blocks.items() if "uv sync" in body}
-
+    installing_jobs = set()
+    for name, steps in _ci_steps().items():
+        checked = False
+        for step, command in _uv_commands(steps):
+            if (
+                command == ["uv", "lock", "--check"]
+                and step.get("if", True) is True
+                and not step.get("continue-on-error")
+            ):
+                checked = True
+            if command[:2] == ["uv", "sync"]:
+                installing_jobs.add(name)
+                assert checked, f"{name} installs before checking the lock"
+                assert "--frozen" in command, name
     assert "test" in installing_jobs
-    for name, body in installing_jobs.items():
-        assert "run: uv lock --check" in body, name
-        assert body.index("run: uv lock --check") < body.index("uv sync"), name
 
 
 def test_docker_and_ci_pin_one_exact_uv_version() -> None:
     """``uv sync --frozen`` and lock handling depend on the uv release itself."""
     dockerfile = (REPO_ROOT / "Dockerfile").read_text(encoding="utf-8")
-    workflow = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
 
     docker_pins = re.findall(r"pip install --no-cache-dir uv==(\d+\.\d+\.\d+)\b", dockerfile)
     assert len(docker_pins) == 1, "Dockerfile must install one exact uv version"
     pip_installs = [line.strip() for line in re.findall(r"\bpip install\b[^\n\\]*", dockerfile)]
     assert pip_installs == [f"pip install --no-cache-dir uv=={docker_pins[0]}"]
 
-    setup_steps = re.findall(
-        r"- uses: astral-sh/setup-uv@\S+\n((?: {8,}\S.*\n)*)", workflow
-    )
+    setup_steps = [
+        step
+        for steps in _ci_steps().values()
+        for step in steps
+        if step.get("uses", "").startswith("astral-sh/setup-uv@")
+    ]
     assert setup_steps, "CI must install uv with astral-sh/setup-uv"
-    assert workflow.count("astral-sh/setup-uv@") == len(setup_steps)
     for step in setup_steps:
-        assert f'version: "{docker_pins[0]}"' in step, step
+        assert step["with"]["version"] == docker_pins[0], step
 
 
 def test_render_blueprint_matches_the_image() -> None:
-    blueprint = (REPO_ROOT / "render.yaml").read_text(encoding="utf-8")
-    dockerfile = (REPO_ROOT / "Dockerfile").read_text(encoding="utf-8")
-
-    dockerfile_path = re.search(r"^\s+dockerfilePath: (\S+)$", blueprint, re.MULTILINE)
-    assert dockerfile_path is not None
-    assert (REPO_ROOT / dockerfile_path.group(1)).is_file()
-    assert re.search(r"^\s+dockerContext: \.$", blueprint, re.MULTILINE)
-    assert "    healthCheckPath: /health\n" in blueprint
+    blueprint = yaml.safe_load((REPO_ROOT / "render.yaml").read_text(encoding="utf-8"))
+    [service] = [item for item in blueprint["services"] if item["name"] == "lab-tracker"]
+    assert service["runtime"] == "docker"
+    assert service["dockerContext"] == "."
+    dockerfile = (REPO_ROOT / service["dockerfilePath"]).read_text(encoding="utf-8")
+    assert service["healthCheckPath"] == "/health"
     assert "http://127.0.0.1:8000/health" in dockerfile
 
-    mount = re.search(r"^\s+mountPath: (\S+)$", blueprint, re.MULTILINE)
-    assert mount is not None
-    assert f"mkdir -p /app/data {mount.group(1)}" in dockerfile
-    assert f"chown -R labtracker:labtracker /app {mount.group(1)}" in dockerfile
-    storage_keys = (
+    mount = PurePosixPath(posixpath.normpath(service["disk"]["mountPath"]))
+    assert mount.is_absolute() and mount != PurePosixPath("/")
+    assert f"mkdir -p /app/data {mount}" in dockerfile
+    assert f"chown -R labtracker:labtracker /app {mount}" in dockerfile
+    environment = {var["key"]: var.get("value") for var in service["envVars"]}
+    for key in (
         "LAB_TRACKER_FILE_STORAGE_PATH",
         "LAB_TRACKER_NOTE_STORAGE_PATH",
         "LAB_TRACKER_RUNTIME_ENV_DIR",
-    )
-    for key in storage_keys:
-        value = re.search(
-            rf"- key: {key}\n\s+value: (\S+)\n", blueprint
-        )
-        assert value is not None, key
-        assert value.group(1).startswith(f"{mount.group(1)}/"), key
+    ):
+        destination = PurePosixPath(posixpath.normpath(environment[key]))
+        assert mount in destination.parents, f"{key} points outside {mount}: {destination}"
 
 
 def test_ci_runs_project_commands_without_relocking() -> None:
-    workflow = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
-
-    unfrozen = re.findall(r"\buv run\b(?! --frozen\b).*", workflow)
-    assert "uv run --frozen" in workflow
-    assert not unfrozen, unfrozen
+    commands = [
+        command
+        for steps in _ci_steps().values()
+        for _, command in _uv_commands(steps)
+        if command[:2] == ["uv", "run"]
+    ]
+    assert commands
+    for command in commands:
+        assert "--frozen" in command, command
 
 
 def test_ci_smoke_tests_an_install_resolved_from_declared_ranges() -> None:
-    """pip and ``uv tool install`` users resolve pyproject ranges, not uv.lock."""
-    workflow = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
-    body = _ci_job_blocks(workflow)["unlocked-install"]
-
-    assert "uv sync" not in body
-    assert "uv pip install --python" in body
-    assert "import lab_tracker.mcp_server" in body
-    assert "bin/lt-mcp" in body
+    """CI must run the installed entry point outside the source checkout."""
+    job = _ci_jobs()["unlocked-install"]
+    assert job.get("if", True) is True and not job.get("continue-on-error")
+    steps = job["steps"]
+    commands = [
+        (step.get("working-directory"), argv)
+        for step in steps
+        if step.get("if", True) is True and not step.get("continue-on-error")
+        for line in step.get("run", "").splitlines()
+        if (argv := shlex.split(line, comments=True))
+    ]
+    assert all(args[:2] != ["uv", "sync"] for _, args in commands)
+    python = "${RUNNER_TEMP}/unlocked/bin/python"
+    install_command = (None, ["uv", "pip", "install", "--python", python, "."])
+    assert install_command in commands, "Missing active installation from declared ranges"
+    install = commands.index(install_command)
+    outside = [args for cwd, args in commands[install + 1 :] if cwd == "${{ runner.temp }}"]
+    imports = {
+        name.name
+        for args in outside
+        if args[:2] == [python, "-c"]
+        for statement in ast.parse(args[2]).body
+        if isinstance(statement, ast.Import)
+        for name in statement.names
+    }
+    assert {"lab_tracker.mcp_server", "lab_tracker.cli", "lab_tracker_client.cli"} <= imports
+    for executable in ("lt", "lab-tracker", "lab_tracker"):
+        assert [f"${{RUNNER_TEMP}}/unlocked/bin/{executable}", "--version"] in outside
+    assert [
+        python,
+        "-I",
+        "${GITHUB_WORKSPACE}/scripts/check_mcp_launch.py",
+        "${RUNNER_TEMP}/unlocked/bin/lt-mcp",
+    ] in outside
 
 
 def test_dependabot_updates_python_dependencies_with_the_lockfile() -> None:
-    config = (REPO_ROOT / ".github" / "dependabot.yml").read_text(encoding="utf-8")
-    entries = config.split("  - package-ecosystem: ")[1:]
-    ecosystems = {entry.split("\n", 1)[0].strip().strip('"'): entry for entry in entries}
-
+    config = yaml.safe_load((REPO_ROOT / ".github/dependabot.yml").read_text(encoding="utf-8"))
+    ecosystems = {entry["package-ecosystem"]: entry for entry in config["updates"]}
     assert "pip" not in ecosystems
-    uv_entry = ecosystems["uv"]
-    assert 'dependency-name: "mcp"' in uv_entry
-    assert "version-update:semver-major" in uv_entry
+    assert any(
+        rule["dependency-name"] == "mcp" and "version-update:semver-major" in rule["update-types"]
+        for rule in ecosystems["uv"]["ignore"]
+    )
 
 
 def test_contributor_install_commands_respect_the_lockfile() -> None:

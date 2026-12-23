@@ -7,13 +7,13 @@ from uuid import uuid4
 import pytest
 import sqlalchemy
 from alembic import command
-from sqlalchemy import create_engine, inspect, text
+from sqlalchemy import inspect, text
 from sqlalchemy.dialects import postgresql, sqlite
 from sqlalchemy.exc import IntegrityError, OperationalError
 
 import lab_tracker.db as lab_db
 from lab_tracker.db_models import DataStoreModel
-from tests.support.database import alembic_config
+from tests.support.database import alembic_config, create_test_engine
 
 _REVISION = "0058_data_store_authority_bindings"
 _PREVIOUS_REVISION = "0057_review_email_outbox"
@@ -86,6 +86,7 @@ def _seed_store(
     not hasattr(sqlite3.Connection, "autocommit"),
     reason="sqlite3 modern transaction control starts in Python 3.12",
 )
+@pytest.mark.sqlite_modern
 def test_alembic_sqlite_engine_overrides_modern_transaction_mode(
     monkeypatch,
     tmp_path,
@@ -110,7 +111,7 @@ def test_alembic_sqlite_engine_overrides_modern_transaction_mode(
 
     command.upgrade(alembic_config(), _REVISION)
 
-    engine = create_engine(database_url, future=True)
+    engine = create_test_engine(database_url, future=True)
     try:
         assert inspect(engine).has_table("data_stores")
         with engine.connect() as connection:
@@ -149,7 +150,7 @@ def test_0058_preserves_legacy_rows_without_inferred_binding_across_cycle(
     _set_database_url(monkeypatch, database_url)
     config = alembic_config()
     command.upgrade(config, _PREVIOUS_REVISION)
-    engine = create_engine(database_url, future=True)
+    engine = create_test_engine(database_url, future=True)
     project_id = str(uuid4())
     legacy_store_id = str(uuid4())
     try:
@@ -240,7 +241,7 @@ def test_0058_sqlite_checks_reject_invalid_bindings(
     database_url = f"sqlite+pysqlite:///{tmp_path / f'{constraint_name}.db'}"
     _set_database_url(monkeypatch, database_url)
     command.upgrade(alembic_config(), _REVISION)
-    engine = create_engine(database_url, future=True)
+    engine = create_test_engine(database_url, future=True)
     project_id = str(uuid4())
     try:
         with engine.begin() as connection:
@@ -278,7 +279,7 @@ def test_0058_sqlite_schema_uses_shallow_dialect_compiled_format_checks(
 
     command.upgrade(alembic_config(), _REVISION)
 
-    engine = create_engine(database_url, future=True)
+    engine = create_test_engine(database_url, future=True)
     try:
         with engine.connect() as connection:
             schema = connection.scalar(
@@ -344,7 +345,7 @@ def test_0058_preflight_reports_only_safe_scope_diagnostics(
     _set_database_url(monkeypatch, database_url)
     config = alembic_config()
     command.upgrade(config, _PREVIOUS_REVISION)
-    engine = create_engine(database_url, future=True)
+    engine = create_test_engine(database_url, future=True)
     project_id = str(uuid4())
     group_id = str(uuid4())
     store_id = str(uuid4())
@@ -390,7 +391,7 @@ def test_0058_sqlite_writer_fence_reserves_database_before_preflight(
     database_url = f"sqlite+pysqlite:///{tmp_path / 'writer-fence.db'}"
     _set_database_url(monkeypatch, database_url)
     command.upgrade(alembic_config(), _PREVIOUS_REVISION)
-    engine = create_engine(database_url, future=True)
+    engine = create_test_engine(database_url, future=True)
     project_id = str(uuid4())
     migration = importlib.import_module(
         "lab_tracker.alembic.versions.0058_data_store_authority_bindings"
@@ -423,7 +424,7 @@ def test_0058_postgres_preserves_legacy_rows_across_real_upgrade_downgrade(
 ) -> None:
     config = alembic_config()
     command.downgrade(config, _PREVIOUS_REVISION)
-    engine = create_engine(migrated_postgres_database_url, future=True)
+    engine = create_test_engine(migrated_postgres_database_url, future=True)
     project_id = str(uuid4())
     legacy_store_id = str(uuid4())
     try:
@@ -466,7 +467,7 @@ def test_0058_postgres_preserves_legacy_rows_across_real_upgrade_downgrade(
 def test_0058_postgres_checks_reject_non_ascii_and_newline_bindings(
     migrated_postgres_database_url: str,
 ) -> None:
-    engine = create_engine(migrated_postgres_database_url, future=True)
+    engine = create_test_engine(migrated_postgres_database_url, future=True)
     project_id = str(uuid4())
     invalid_bindings = (
         (
@@ -519,7 +520,7 @@ def test_0058_postgres_writer_fence_blocks_concurrent_registration(
     migrated_postgres_database_url: str,
     monkeypatch,
 ) -> None:
-    engine = create_engine(migrated_postgres_database_url, future=True)
+    engine = create_test_engine(migrated_postgres_database_url, future=True)
     project_id = str(uuid4())
     store_id = str(uuid4())
     migration = importlib.import_module(

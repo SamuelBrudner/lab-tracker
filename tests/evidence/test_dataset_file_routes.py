@@ -5,45 +5,16 @@ from pathlib import Path
 from uuid import uuid4
 
 from fastapi.testclient import TestClient
-from sqlalchemy.orm import Session
 
 from lab_tracker.auth import Role
+from tests.support.accounts import register_test_user
+from tests.support.database import fail_next_commit
 
 
 def _count_suffix(root: Path, suffix: str) -> int:
     if not root.exists():
         return 0
     return sum(1 for _ in root.rglob(f"*{suffix}"))
-
-
-def _admin_headers(client: TestClient) -> dict[str, str]:
-    username = f"admin-{uuid4().hex[:8]}"
-    password = "secret"
-    client.app.state.auth_service.register_user(
-        username=username,
-        password=password,
-        role=Role.ADMIN,
-    )
-    response = client.post(
-        "/auth/login",
-        json={"username": username, "password": password},
-    )
-    assert response.status_code == 200
-    token = response.json()["data"]["access_token"]
-    return {"Authorization": f"Bearer {token}"}
-
-
-def _fail_next_commit(monkeypatch) -> None:
-    original_commit = Session.commit
-    state = {"failed": False}
-
-    def _commit_once(self, *args, **kwargs):  # noqa: ANN001, ANN202
-        if not state["failed"]:
-            state["failed"] = True
-            raise RuntimeError("forced commit failure")
-        return original_commit(self, *args, **kwargs)
-
-    monkeypatch.setattr(Session, "commit", _commit_once)
 
 
 def test_dataset_file_upload_list_delete_flow(
@@ -554,7 +525,7 @@ def test_dataset_file_upload_requires_staged_dataset(
 
 def test_dataset_file_upload_cleans_up_storage_when_request_commit_fails(app, monkeypatch):
     with TestClient(app, raise_server_exceptions=False) as client:
-        headers = _admin_headers(client)
+        headers = register_test_user(client, role=Role.ADMIN).headers
         project_id = client.post(
             "/projects",
             json={"name": "Upload rollback"},
@@ -576,7 +547,7 @@ def test_dataset_file_upload_cleans_up_storage_when_request_commit_fails(app, mo
         ).json()["data"]["dataset_id"]
 
         storage_root = Path(client.app.state.file_storage_backend.base_path)
-        _fail_next_commit(monkeypatch)
+        fail_next_commit(monkeypatch)
 
         response = client.post(
             f"/datasets/{dataset_id}/files",
@@ -595,7 +566,7 @@ def test_dataset_file_upload_cleans_up_storage_when_request_commit_fails(app, mo
 
 def test_dataset_file_delete_preserves_storage_when_request_commit_fails(app, monkeypatch):
     with TestClient(app, raise_server_exceptions=False) as client:
-        headers = _admin_headers(client)
+        headers = register_test_user(client, role=Role.ADMIN).headers
         project_id = client.post(
             "/projects",
             json={"name": "Delete rollback"},
@@ -627,7 +598,7 @@ def test_dataset_file_delete_preserves_storage_when_request_commit_fails(app, mo
         assert _count_suffix(storage_root, ".bin") == 1
         assert _count_suffix(storage_root, ".json") == 1
 
-        _fail_next_commit(monkeypatch)
+        fail_next_commit(monkeypatch)
         response = client.delete(
             f"/datasets/{dataset_id}/files/{file_id}",
             headers=headers,

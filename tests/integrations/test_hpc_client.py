@@ -26,6 +26,8 @@ from lab_tracker_client.hpc import (
     validate_event,
     watch_manifests,
 )
+from tests.support.capture import in_process_tracker
+from tests.support.project_graph import two_results
 
 
 def _json_response(status_code: int, payload: dict) -> httpx.Response:
@@ -501,40 +503,24 @@ def test_event_metadata_omits_source_for_legacy_event(tmp_path, monkeypatch) -> 
     assert "declared_target_source" not in metadata
 
 
-def test_sync_outbox_passes_declared_targets_and_source(tmp_path, monkeypatch) -> None:
+def test_sync_outbox_saves_the_configured_question_and_selected_dataset(
+    tmp_path, monkeypatch, client, admin_auth_headers
+) -> None:
     _clear_hpc_env(monkeypatch)
     monkeypatch.chdir(tmp_path)
-    config = init_config(project_id="project-1", cluster="bouchet", default_question_id="q-default")
-    finish_event(config, run_id="run-1", exit_code=0, dataset_ids=["ds-1"])
-    uploads: list[bytes] = []
+    project, chosen, _ = two_results(client, admin_auth_headers)
+    question, dataset = chosen["question_id"], chosen["dataset_id"]
+    config = init_config(project_id=project, cluster="bouchet", default_question_id=question)
+    finish_event(config, run_id="run-1", exit_code=0, dataset_ids=[dataset])
 
-    def handler(request: httpx.Request) -> httpx.Response:
-        if request.method == "GET" and request.url.path == "/notes":
-            return _json_response(
-                200,
-                {"data": [], "meta": {"limit": 200, "offset": 0, "total": 0}},
-            )
-        if request.method == "POST" and request.url.path == "/notes/upload-file":
-            uploads.append(request.content)
-            return _json_response(
-                201,
-                {"data": {"note_id": "note-hpc", "project_id": "project-1", "status": "staged"}},
-            )
-        return _json_response(500, {"error": {"message": "unexpected request"}})
-
-    with LabTracker(base_url="http://testserver", transport=httpx.MockTransport(handler)) as lt:
-        summary = sync_outbox(lt, config)
-
-    assert summary["errors"] == []
-    assert len(uploads) == 1
-    body = uploads[0]
-    assert b'name="targets"' in body
-    assert b'"entity_type": "question"' in body
-    assert b'"entity_id": "q-default"' in body
-    assert b'"entity_type": "dataset"' in body
-    assert b'"entity_id": "ds-1"' in body
-    assert b"declared_target_source" in body
-    assert b"config_default" in body
+    with in_process_tracker(client, admin_auth_headers) as lt:
+        assert sync_outbox(lt, config)["errors"] == []
+        [saved] = lt.list_notes(project_id=project)
+    assert saved["metadata"]["declared_target_source"] == "config_default"
+    assert sorted((t["entity_type"], t["entity_id"]) for t in saved["targets"]) == [
+        ("dataset", dataset),
+        ("question", question),
+    ]
 
 
 # --- outbox resolution + path-taking drain -----------------------------------

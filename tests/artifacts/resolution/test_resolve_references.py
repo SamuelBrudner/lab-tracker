@@ -38,7 +38,7 @@ from lab_tracker.store_authority_use import (
     StoreAuthorityBindingIdentity,
     StoreAuthorityUseProof,
 )
-from tests.support.artifact_resolution import (
+from tests.artifacts.resolution.helpers import (
     _GIT_REMOTE,
     _data_store,
     _fake_git_runner,

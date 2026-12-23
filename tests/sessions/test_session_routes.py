@@ -10,13 +10,9 @@ import pytest
 from fastapi.testclient import TestClient
 
 from lab_tracker.models import encode_session_link_code
+from tests.support.concurrent_edits import pending_update
+from tests.support.project_graph import create_project
 from tests.support.qr import scan_qr_url
-
-
-def _create_project(client: TestClient, headers: dict[str, str], name: str) -> str:
-    response = client.post("/projects", json={"name": name}, headers=headers)
-    assert response.status_code == 201
-    return response.json()["data"]["project_id"]
 
 
 def _create_question(
@@ -57,7 +53,7 @@ def _create_operational_session(
 def test_session_list_filters_by_creator_and_start_time(
     client: TestClient, admin_auth_headers: dict[str, str], viewer_user
 ) -> None:
-    project_id = _create_project(client, admin_auth_headers, "Session activity")
+    project_id = create_project(client, admin_auth_headers, "Session activity")
     member = client.post(
         f"/projects/{project_id}/members",
         json={"user_id": viewer_user.user_id, "role": "contributor"},
@@ -95,6 +91,38 @@ def test_session_list_filters_by_creator_and_start_time(
         assert response.status_code == 200, response.text
         assert [item["session_id"] for item in response.json()["data"]] == expected
         assert response.json()["meta"]["total"] == len(expected)
+
+
+def test_session_output_pages_include_each_file_once(
+    client: TestClient, admin_auth_headers: dict[str, str]
+) -> None:
+    project = create_project(client, admin_auth_headers, "Session files")
+    session = _create_operational_session(client, admin_auth_headers, project)
+    path = f"/sessions/{session['session_id']}/outputs"
+    files = {}
+    for label in ("east", "west"):
+        filename = f"{label}.csv"
+        saved = client.post(
+            path,
+            json={"file_path": filename, "checksum": f"sha256:{label}"},
+            headers=admin_auth_headers,
+        )
+        assert saved.status_code == 201, saved.text
+        files[saved.json()["data"]["output_id"]] = filename
+    assert len(files) == 2
+
+    seen = {}
+    for offset, size in enumerate((1, 1, 0)):
+        response = client.get(
+            path, params={"limit": 1, "offset": offset}, headers=admin_auth_headers
+        )
+        assert response.status_code == 200, response.text
+        page = response.json()
+        assert page["meta"]["total"] == 2
+        assert len(page["data"]) == size
+        for row in page["data"]:
+            seen[row["output_id"]] = row["file_path"]
+    assert seen == files
 
 
 def test_get_session_by_link_is_opaque_to_outsiders(
@@ -178,7 +206,7 @@ def test_session_capture_link_honors_base_url_override(
     client: TestClient,
     admin_auth_headers: dict[str, str],
 ) -> None:
-    project_id = _create_project(client, admin_auth_headers, "Capture link base URL")
+    project_id = create_project(client, admin_auth_headers, "Capture link base URL")
     session = _create_operational_session(client, admin_auth_headers, project_id)
     client.app.state.settings.base_url = "https://lab.example.com"
     try:
@@ -194,11 +222,47 @@ def test_session_capture_link_honors_base_url_override(
     assert scan_qr_url(data["capture_qr_svg"], width=224) == data["capture_url"]
 
 
+@pytest.mark.parametrize("competing_action", ["promote", "delete"])
+def test_delayed_close_cannot_undo_a_promotion_or_restore_a_deleted_session(
+    client, admin_auth_headers, competing_action
+):
+    headers = admin_auth_headers
+    project = create_project(client, headers, "Concurrent session edits")
+    question = _create_question(client, headers, project)
+    session = _create_operational_session(client, headers, project)
+    path = f"/sessions/{session['session_id']}"
+
+    def close():
+        return client.patch(path, json={"status": "closed"}, headers=headers)
+
+    with pending_update(client.app.state.db_engine, "sessions", close) as delayed:
+        if competing_action == "delete":
+            assert client.delete(path, headers=headers).status_code == 200
+            assert client.get(path, headers=headers).status_code == 404
+        else:
+            promoted = client.post(
+                f"{path}/promote", json={"primary_question_id": question}, headers=headers
+            )
+            assert promoted.status_code == 200, promoted.text
+
+    assert delayed.result().status_code == 409
+    current = client.get(path, headers=headers)
+    if competing_action == "delete":
+        assert current.status_code == 404
+    else:
+        assert current.json()["data"]["primary_question_id"] == question
+        assert close().status_code == 200
+        closed = client.get(path, headers=headers).json()["data"]
+        assert closed["status"] == "closed"
+        assert closed["session_type"] == "scientific"
+        assert closed["primary_question_id"] == question
+
+
 def test_promote_operational_session_to_scientific_over_http(
     client: TestClient,
     admin_auth_headers: dict[str, str],
 ) -> None:
-    project_id = _create_project(client, admin_auth_headers, "HTTP session promote")
+    project_id = create_project(client, admin_auth_headers, "HTTP session promote")
     question_id = _create_question(client, admin_auth_headers, project_id)
     session = _create_operational_session(client, admin_auth_headers, project_id)
 
@@ -221,7 +285,7 @@ def test_promote_operational_session_to_dataset_over_http(
     client: TestClient,
     admin_auth_headers: dict[str, str],
 ) -> None:
-    project_id = _create_project(client, admin_auth_headers, "HTTP session dataset")
+    project_id = create_project(client, admin_auth_headers, "HTTP session dataset")
     question_id = _create_question(client, admin_auth_headers, project_id)
     session = _create_operational_session(client, admin_auth_headers, project_id)
     secondary = _create_question(client, admin_auth_headers, project_id, text="Any drift?")
@@ -292,7 +356,7 @@ def test_delete_session_rejects_promoted_dataset_source(
     client: TestClient,
     admin_auth_headers: dict[str, str],
 ) -> None:
-    project_id = _create_project(client, admin_auth_headers, "HTTP session source guard")
+    project_id = create_project(client, admin_auth_headers, "HTTP session source guard")
     question_id = _create_question(client, admin_auth_headers, project_id)
     session = _create_operational_session(client, admin_auth_headers, project_id)
     output = client.post(
@@ -330,7 +394,7 @@ def test_session_close_and_edits_compare_actual_instants(
     client: TestClient, admin_auth_headers: dict[str, str]
 ) -> None:
     headers = admin_auth_headers
-    project_id = _create_project(client, headers, "Session timing")
+    project_id = create_project(client, headers, "Session timing")
     session = client.post(
         "/sessions",
         json={
@@ -362,7 +426,7 @@ def test_auto_close_handles_a_client_clock_ahead_of_the_server(
     client: TestClient, admin_auth_headers: dict[str, str]
 ) -> None:
     headers = admin_auth_headers
-    project_id = _create_project(client, headers, "Clock skew")
+    project_id = create_project(client, headers, "Clock skew")
     start = datetime.now(timezone.utc) + timedelta(minutes=2)
     session = client.post(
         "/sessions",
@@ -384,7 +448,7 @@ def test_close_and_delete_session_over_http(
     client: TestClient,
     admin_auth_headers: dict[str, str],
 ) -> None:
-    project_id = _create_project(client, admin_auth_headers, "HTTP close delete")
+    project_id = create_project(client, admin_auth_headers, "HTTP close delete")
     session_to_close = _create_operational_session(client, admin_auth_headers, project_id)
     session_to_delete = _create_operational_session(client, admin_auth_headers, project_id)
 
@@ -416,7 +480,7 @@ def test_session_lifecycle_routes_reject_non_member(
     admin_auth_headers: dict[str, str],
     viewer_user,
 ) -> None:
-    project_id = _create_project(client, admin_auth_headers, "HTTP session denied")
+    project_id = create_project(client, admin_auth_headers, "HTTP session denied")
     question_id = _create_question(client, admin_auth_headers, project_id)
     session = _create_operational_session(client, admin_auth_headers, project_id)
 

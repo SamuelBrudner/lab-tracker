@@ -40,6 +40,36 @@ describe("GraphDraftDetailCard route identity", () => {
     expect(screen.getByRole("button", { name: "Accept" })).toBeEnabled();
   });
 
+  it("keeps feedback and notices with the review they belong to", async () => {
+    const first = draftFixture({ change_set_id: ID_A, draft_mode: "graph_context" });
+    const second = draftFixture({ change_set_id: ID_B, draft_mode: "graph_context", summary: "Second draft" });
+    const revision = Promise.withResolvers();
+    const notices = [];
+    const setFlash = (...messages) => notices.push(...messages.filter(Boolean));
+    const view = renderDraft(first, {
+      setFlash,
+      routes: [
+        { match: `/graph-drafts/${ID_A}/revise`, method: "POST", response: () => revision.promise },
+        { match: `/graph-drafts/${ID_B}`, response: apiResponse(second) },
+      ],
+    });
+    fireEvent.click(await screen.findByText("Type feedback or attach an image"));
+    const feedback = () => screen.getByPlaceholderText(/Tell the AI how to revise/);
+    fireEvent.change(feedback(), { target: { value: "Correct first review" } });
+    const revise = screen.getByRole("button", { name: "Revise with AI" });
+    fireEvent.click(revise);
+    await waitFor(() => expect(revise).toBeDisabled());
+
+    view.rerender(draftCard(ID_B, { setFlash }));
+    fireEvent.click(await screen.findByText("Type feedback or attach an image"));
+    expect(feedback()).toHaveValue("");
+    fireEvent.change(feedback(), { target: { value: "Edit second review" } });
+    await act(async () => revision.resolve(apiResponse({ ...first, summary: "First review revised" })));
+    expect(screen.getByText("Second draft")).toBeVisible();
+    expect(feedback()).toHaveValue("Edit second review");
+    expect(notices).toEqual([]);
+  });
+
   it("ignores a stale draft response after navigating to a different draft", async () => {
     const draftA = draftFixture({ change_set_id: ID_A, summary: "Draft A summary." });
     const draftB = draftFixture({ change_set_id: ID_B, summary: "Draft B summary." });

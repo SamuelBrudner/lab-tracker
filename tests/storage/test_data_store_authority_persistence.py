@@ -5,11 +5,9 @@ from uuid import UUID, uuid4
 
 import pytest
 from pydantic import ValidationError as PydanticValidationError
-from sqlalchemy import create_engine, event, text
+from sqlalchemy import event, text
 from sqlalchemy.exc import IntegrityError, OperationalError
-from sqlalchemy.orm import sessionmaker
 
-from lab_tracker.db import Base
 from lab_tracker.db_models import DataStoreModel
 from lab_tracker.models import (
     DataStore,
@@ -80,24 +78,6 @@ def _store(
     }
     fields.update(overrides)
     return DataStore(**fields)
-
-
-@pytest.fixture()
-def db_session():
-    engine = create_engine("sqlite+pysqlite:///:memory:", future=True)
-    Base.metadata.create_all(bind=engine)
-    factory = sessionmaker(
-        bind=engine,
-        autoflush=False,
-        autocommit=False,
-        future=True,
-    )
-    session = factory()
-    try:
-        yield session
-    finally:
-        session.close()
-        engine.dispose()
 
 
 def test_data_store_authority_binding_is_nullable_but_strictly_paired() -> None:

@@ -4,7 +4,7 @@ from uuid import uuid4
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import create_engine, text
+from sqlalchemy import text
 
 from lab_tracker.api import LabTrackerAPI
 from lab_tracker.app import create_app
@@ -28,6 +28,7 @@ from lab_tracker.models import (
 )
 from lab_tracker.sqlalchemy_repository import SQLAlchemyLabTrackerRepository
 from tests.support.api import repository_backed_api, stamp_schema_at_head
+from tests.support.database import create_test_engine
 
 
 def _actor() -> AuthContext:
@@ -182,7 +183,7 @@ class _SpyQueryRepository(SQLAlchemyLabTrackerRepository):
 
 def test_repository_backed_api_persists_core_entities(tmp_path):
     db_path = tmp_path / "api-persistence.db"
-    engine = create_engine(
+    engine = create_test_engine(
         f"sqlite+pysqlite:///{db_path}",
         future=True,
         connect_args={"check_same_thread": False},
@@ -245,7 +246,7 @@ def test_repository_backed_api_persists_core_entities(tmp_path):
 
 def test_repository_backed_api_dual_writes_attribution_user_fk_columns(tmp_path):
     db_path = tmp_path / "api-attribution-fks.db"
-    engine = create_engine(
+    engine = create_test_engine(
         f"sqlite+pysqlite:///{db_path}",
         future=True,
         connect_args={"check_same_thread": False},
@@ -400,7 +401,7 @@ def test_repository_backed_api_dual_writes_attribution_user_fk_columns(tmp_path)
 
 def test_repository_backed_api_leaves_local_attribution_fk_null(tmp_path):
     db_path = tmp_path / "api-local-attribution.db"
-    engine = create_engine(
+    engine = create_test_engine(
         f"sqlite+pysqlite:///{db_path}",
         future=True,
         connect_args={"check_same_thread": False},
@@ -432,7 +433,7 @@ def test_repository_backed_api_leaves_local_attribution_fk_null(tmp_path):
 
 def test_repository_backed_api_updates_existing_acquisition_output_without_store_cache(tmp_path):
     db_path = tmp_path / "api-output-upsert.db"
-    engine = create_engine(
+    engine = create_test_engine(
         f"sqlite+pysqlite:///{db_path}",
         future=True,
         connect_args={"check_same_thread": False},
@@ -475,7 +476,7 @@ def test_repository_backed_api_updates_existing_acquisition_output_without_store
 
 def test_repository_backed_api_rejects_question_parent_cycles_without_store_cache(tmp_path):
     db_path = tmp_path / "api-question-cycles.db"
-    engine = create_engine(
+    engine = create_test_engine(
         f"sqlite+pysqlite:///{db_path}",
         future=True,
         connect_args={"check_same_thread": False},
@@ -514,7 +515,7 @@ def test_repository_backed_api_rejects_question_parent_cycles_without_store_cach
 
 def test_repository_backed_api_search_helpers_delegate_to_repository_queries(tmp_path):
     db_path = tmp_path / "api-search.db"
-    engine = create_engine(
+    engine = create_test_engine(
         f"sqlite+pysqlite:///{db_path}",
         future=True,
         connect_args={"check_same_thread": False},
@@ -609,7 +610,7 @@ def test_repository_backed_api_search_helpers_delegate_to_repository_queries(tmp
 
 def test_repository_backed_api_list_helpers_delegate_to_repository_queries(tmp_path):
     db_path = tmp_path / "api-list-queries.db"
-    engine = create_engine(
+    engine = create_test_engine(
         f"sqlite+pysqlite:///{db_path}",
         future=True,
         connect_args={"check_same_thread": False},
@@ -857,7 +858,7 @@ def test_fastapi_routes_persist_across_app_restarts(monkeypatch, tmp_path):
     monkeypatch.setenv("LAB_TRACKER_DATABASE_URL", database_url)
     monkeypatch.setenv("LAB_TRACKER_NOTE_STORAGE_PATH", str(tmp_path / "note-storage"))
 
-    engine = create_engine(
+    engine = create_test_engine(
         database_url,
         future=True,
         connect_args={"check_same_thread": False},
@@ -970,7 +971,7 @@ def test_fastapi_routes_read_database_changes_after_app_start(monkeypatch, tmp_p
     database_url = f"sqlite+pysqlite:///{db_path}"
     monkeypatch.setenv("LAB_TRACKER_DATABASE_URL", database_url)
 
-    engine = create_engine(
+    engine = create_test_engine(
         database_url,
         future=True,
         connect_args={"check_same_thread": False},
@@ -1014,7 +1015,7 @@ def test_fastapi_search_reads_database_changes_after_app_start(monkeypatch, tmp_
     monkeypatch.setenv("LAB_TRACKER_FILE_STORAGE_PATH", str(tmp_path / "file-storage"))
     monkeypatch.setenv("LAB_TRACKER_NOTE_STORAGE_PATH", str(tmp_path / "note-storage"))
 
-    engine = create_engine(
+    engine = create_test_engine(
         database_url,
         future=True,
         connect_args={"check_same_thread": False},
@@ -1082,7 +1083,7 @@ def test_note_transcribed_text_search_survives_app_restart(monkeypatch, tmp_path
     monkeypatch.setenv("LAB_TRACKER_FILE_STORAGE_PATH", str(tmp_path / "file-storage"))
     monkeypatch.setenv("LAB_TRACKER_NOTE_STORAGE_PATH", str(tmp_path / "note-storage"))
 
-    engine = create_engine(
+    engine = create_test_engine(
         database_url,
         future=True,
         connect_args={"check_same_thread": False},

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any, Final, Protocol
@@ -247,22 +248,14 @@ def default_batch_settings(
 
 
 def validate_run_at_local_time(value: str) -> None:
-    parts = value.split(":")
-    if len(parts) != 2:
-        raise ValidationError("run_at_local_time must be HH:MM.")
-    try:
-        hour = int(parts[0])
-        minute = int(parts[1])
-    except ValueError as exc:
-        raise ValidationError("run_at_local_time must be HH:MM.") from exc
-    if hour < 0 or hour > 23 or minute < 0 or minute > 59:
+    if not re.fullmatch(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]", value):
         raise ValidationError("run_at_local_time must be a valid 24-hour HH:MM time.")
 
 
 def zoneinfo_for(timezone_name: str) -> ZoneInfo:
     try:
         return ZoneInfo(timezone_name)
-    except ZoneInfoNotFoundError as exc:
+    except (ZoneInfoNotFoundError, ValueError) as exc:
         raise ValidationError(f"Unknown timezone: {timezone_name}") from exc
 
 
@@ -272,14 +265,29 @@ def next_run_at(
     run_at_local_time: str,
     timezone_name: str,
     now: datetime | None = None,
+    previous_due: datetime | None = None,
 ) -> datetime:
-    validate_run_at_local_time(run_at_local_time)
-    zone = zoneinfo_for(timezone_name)
-    current = as_utc(now or utc_now()).astimezone(zone)
-    hour, minute = (int(part) for part in run_at_local_time.split(":"))
-    candidate = current.replace(hour=hour, minute=minute, second=0, microsecond=0)
+    current_utc = as_utc(now or utc_now())
     cadence = timedelta(minutes=cadence_minutes)
-    while candidate <= current:
+    zone = zoneinfo_for(timezone_name)
+    current = current_utc.astimezone(zone)
+    # Older settings may have stored a time without leading zeros.
+    hour, minute = (int(part) for part in run_at_local_time.split(":"))
+    local_start = current if previous_due is None else as_utc(previous_due).astimezone(zone)
+    candidate = local_start.replace(hour=hour, minute=minute, second=0, microsecond=0)
+    # For fixed intervals count elapsed minutes, even across clock changes.
+    if cadence_minutes % (24 * 60):
+        anchor = as_utc(previous_due or candidate)
+        if cadence_minutes > 24 * 60 and anchor > current_utc:
+            return anchor
+        return anchor + ((current_utc - anchor) // cadence + 1) * cadence
+
+    # Count whole local days from the scheduled date, not the poll date.
+    # Compare instants in UTC so a repeated hour cannot run a review twice.
+    if previous_due is not None:
+        periods = (current.date() - local_start.date()).days // cadence.days
+        candidate += max(1, periods) * cadence
+    if candidate.astimezone(timezone.utc) <= current_utc:
         candidate += cadence
     return candidate.astimezone(timezone.utc)
 

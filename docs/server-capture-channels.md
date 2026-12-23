@@ -217,7 +217,10 @@ are never read.
   `captured_at` (the `Date` header), `evidence_source_provider=email`.
 
 The notes' `client_capture_id` derives from the `Message-ID` (or the message's
-SHA-256 when absent), so re-reading a message stages nothing twice. After
+SHA-256 when absent). The poller matches saved files by filename and
+checksum, counting repeated attachments separately. A retry after an upload
+limit increase can fill an unused slot without duplicating earlier saves.
+The original text note keeps its attachment references. After
 storing or rejecting a message, the poller moves it to
 `LAB_TRACKER_EMAIL_CAPTURE_PROCESSED_FOLDER` if set. If the server needs a
 copy first, the poller marks the original as seen and deleted only after
@@ -260,7 +263,8 @@ typically do). Unknown `TZID`s skip that event.
 
 Each booking whose start lies in `[now − 1 day, now + 7 days]` is upserted as
 one staged note per instrument and UID. Moving a single booking updates that
-note and its suggestion. For repeats, the `RECURRENCE-ID` distinguishes each
+note and its suggestion even if the new time falls outside this window.
+The poller skips new bookings outside the window. For repeats, the `RECURRENCE-ID` distinguishes each
 occurrence even if its start time changes. Date-only bookings without an end
 finish at the next local midnight, including on clock-change days. Notes are
 authored by `SYSTEM` with `origin_provider=ics` and metadata:
@@ -376,8 +380,12 @@ guessed. The note never carries the bytes.
   the group's), the next run records a fresh baseline (apart from the one-time
   upgrade adoption below). A refused scan records no baseline and stages
   nothing.
-- A file is identified by store, path, size, and modification time
-  (`client_capture_id`), so a file that is rewritten becomes a new capture.
+- The capture ID uses the store registration, path, size, and modification
+  time, including any fractions of a second the store reports. Two stores
+  with the same name can each supply a file at the same path.
+  Older scans recorded whole seconds. The first scan after an upgrade
+  still recognizes those records. An old file and a same-size rewrite in
+  that same second can look identical without a changed provider checksum.
 - A file modified within the last two minutes is still settling and waits for
   a later poll, so a growing acquisition is captured once, finished.
 - At most 100 new files are staged per scan per poll; the rest follow.
@@ -404,8 +412,8 @@ records a fresh baseline, so files that arrived while the old scan was refused
 are absorbed into it and not staged. To stage them, set `"include_existing":
 true` on the re-pointed scan before its first run. That stages every matching
 file under the prefix, not only those that arrived in the gap (at most 100 per
-poll), and because a file's `client_capture_id` includes the store name,
-files already staged under the old name are staged again under the new one.
+poll). A new store registration has its own capture IDs, so files already
+staged under the previous registration can be staged again.
 
 What remains deferred: `local_fs` scans and local-store health, until the
 retained grant boundary reaches the local filesystem helper; native

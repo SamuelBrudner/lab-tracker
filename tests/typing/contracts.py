@@ -135,7 +135,9 @@ def repository_contracts(repository: SQLAlchemyLabTrackerRepository) -> None:
 
 
 def _requires_catalog_access(value: CatalogAccess) -> None:
-    pass
+    # A consumer of the narrow port must not be able to reach the repository.
+    # Strict mypy reports an unused ignore if that access becomes possible.
+    _ = value.repository  # type: ignore[attr-defined]
 
 
 def _requires_context_access(value: ContextAccess) -> None:

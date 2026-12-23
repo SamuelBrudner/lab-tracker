@@ -1,25 +1,19 @@
 import pytest
 
 from lab_tracker.artifact_resolution import (
-    GitResolver,
-    LocalFilesystemResolver,
     RcloneCompleted,
     RcloneResolver,
     ResolutionStatus,
     default_registry,
     registry_from_env,
 )
-from lab_tracker.local_filesystem_operations import (
-    BoundedLocalFilesystemOperations,
-)
 from lab_tracker.models import ExternalArtifactReference
-from lab_tracker.outbound_http import (
-    OutboundHttpPolicy,
-)
 from lab_tracker.rclone_remote_policy import RcloneRemotePolicy
-from tests.support.artifact_resolution import (
+from tests.artifacts.resolution.helpers import (
     _fake_rclone_runner,
     _FakeProcessExecutor,
+    _FalseyProcessExecutor,
+    _forbid_real_processes,
     _rclone_policy,
     _rclone_store_target,
     _sha256,
@@ -414,13 +408,12 @@ def test_rclone_resolver_refuses_remote_not_in_typed_policy():
 
     result = resolver.resolve(_rclone_ref("rclone://other-remote/exp/x.bin", _sha256(b"data")))
 
-    assert resolver._remote_policy is policy
     assert result.status is ResolutionStatus.UNRESOLVED
     assert "allowlist" in (result.detail or "")
     assert runner.calls == []
 
 
-def test_rclone_resolver_preserves_typed_policy_identity_and_allows_exact_remote():
+def test_rclone_resolver_allows_exact_remote():
     data = b"allowed remote payload"
     runner = _fake_rclone_runner(size_bytes=len(data), body=data)
     policy = _rclone_policy("lab-onedrive")
@@ -428,104 +421,58 @@ def test_rclone_resolver_preserves_typed_policy_identity_and_allows_exact_remote
 
     result = resolver.resolve(_rclone_ref("rclone://lab-onedrive/exp/x.bin", _sha256(data)))
 
-    assert resolver._remote_policy is policy
     assert result.status is ResolutionStatus.VERIFIED
     assert result.content == data
 
 
-def test_default_registry_preserves_explicit_rclone_policy_identity():
-    policy = _rclone_policy("lab-onedrive")
+class _FalseyRclonePolicy(RcloneRemotePolicy):
+    def __bool__(self):
+        return False
 
-    registry = default_registry(rclone_remote_policy=policy)
 
-    resolver = next(
-        candidate for candidate in registry._resolvers if isinstance(candidate, RcloneResolver)
+def _assert_rclone_permissions(registry, executor):
+    denied = registry.resolve_rclone_store(_rclone_store_target(remote="other"))
+    assert denied.status is ResolutionStatus.UNRESOLVED
+    assert denied.content is None
+    assert executor.calls == []
+
+    result = registry.resolve_rclone_store(_rclone_store_target())
+    assert result.status is ResolutionStatus.VERIFIED
+    assert result.content == b"x"
+    assert executor.calls
+    for call in executor.calls:
+        assert "lab-onedrive:experiments/001/x.fcs" in call["command"]
+
+
+@pytest.mark.parametrize("factory", [default_registry, registry_from_env])
+@pytest.mark.parametrize("policy_type", [RcloneRemotePolicy, _FalseyRclonePolicy])
+def test_registry_runs_rclone_only_for_explicitly_approved_remote(
+    monkeypatch, policy_type, factory
+):
+    _forbid_real_processes(monkeypatch)
+    monkeypatch.setenv("LAB_TRACKER_RCLONE_ALLOWED_REMOTES", "invalid/environment/value")
+    executor = _FalseyProcessExecutor([(0, (b'{"bytes":1}',), b""), (0, (b"x",), b"")])
+    registry = factory(
+        rclone_remote_policy=policy_type.from_config("lab-onedrive"),
+        process_executor=executor,
     )
-    assert resolver._remote_policy is policy
-
-
-def test_default_registry_preserves_even_a_falsey_rclone_policy_identity():
-    class FalseyRclonePolicy(RcloneRemotePolicy):
-        def __bool__(self):
-            return False
-
-    policy = FalseyRclonePolicy.from_config("lab-onedrive")
-
-    registry = default_registry(rclone_remote_policy=policy)
-
-    resolver = next(
-        candidate for candidate in registry._resolvers if isinstance(candidate, RcloneResolver)
-    )
-    assert resolver._remote_policy is policy
-
-
-def test_default_registry_shares_even_a_falsey_process_executor():
-    class FalseyExecutor:
-        def __bool__(self):
-            return False
-
-    executor = FalseyExecutor()
-    registry = default_registry(process_executor=executor)  # type: ignore[arg-type]
-    rclone = next(
-        candidate for candidate in registry._resolvers if isinstance(candidate, RcloneResolver)
-    )
-    git = next(candidate for candidate in registry._resolvers if isinstance(candidate, GitResolver))
-    local = next(
-        candidate
-        for candidate in registry._resolvers
-        if isinstance(candidate, LocalFilesystemResolver)
-    )
-
-    assert rclone._executor is executor
-    assert git._executor is executor
-    assert isinstance(local._file_reader, BoundedLocalFilesystemOperations)
-    assert local._file_reader.executor is executor
+    _assert_rclone_permissions(registry, executor)
 
 
 def test_registry_from_env_rclone_denies_remotes_by_default(monkeypatch):
+    _forbid_real_processes(monkeypatch)
     monkeypatch.delenv("LAB_TRACKER_RCLONE_ALLOWED_REMOTES", raising=False)
-
-    registry = registry_from_env()
-    resolver = next(
-        candidate for candidate in registry._resolvers if isinstance(candidate, RcloneResolver)
-    )
-    result = resolver.resolve(_rclone_ref("rclone://any-remote/x.bin", _sha256(b"x")))
-
+    executor = _FakeProcessExecutor([])
+    registry = registry_from_env(process_executor=executor)
+    result = registry.resolve_rclone_store(_rclone_store_target())
     assert result.status is ResolutionStatus.UNRESOLVED
-    assert "allowlist" in (result.detail or "")
-
-
-def test_registry_from_env_explicit_rclone_policy_overrides_environment(monkeypatch):
-    policy = _rclone_policy("lab-onedrive")
-    monkeypatch.setenv(
-        "LAB_TRACKER_RCLONE_ALLOWED_REMOTES",
-        "this/environment/value/is/intentionally/invalid",
-    )
-
-    registry = registry_from_env(
-        rclone_remote_policy=policy,
-        http_policy=OutboundHttpPolicy(),
-    )
-
-    resolver = next(
-        candidate for candidate in registry._resolvers if isinstance(candidate, RcloneResolver)
-    )
-    assert resolver._remote_policy is policy
+    assert result.content is None
+    assert executor.calls == []
 
 
 def test_registry_from_env_rclone_allowlist_admits_named_remote(monkeypatch):
+    _forbid_real_processes(monkeypatch)
     monkeypatch.setenv("LAB_TRACKER_RCLONE_ALLOWED_REMOTES", "lab-onedrive,backup")
-
-    registry = registry_from_env()
-    resolver = next(
-        candidate for candidate in registry._resolvers if isinstance(candidate, RcloneResolver)
-    )
-    denied = resolver.resolve(_rclone_ref("rclone://other/x.bin", _sha256(b"x")))
-
-    assert denied.status is ResolutionStatus.UNRESOLVED
-    assert "allowlist" in (denied.detail or "")
-    # A listed remote passes the allowlist gate (and then fails on the real
-    # rclone binary being absent/unreachable in this environment, which is a
-    # different detail message).
-    allowed = resolver.resolve(_rclone_ref("rclone://lab-onedrive/x.bin", _sha256(b"x")))
-    assert "allowlist" not in (allowed.detail or "")
+    executor = _FakeProcessExecutor([(0, (b'{"bytes":1}',), b""), (0, (b"x",), b"")])
+    registry = registry_from_env(process_executor=executor)
+    _assert_rclone_permissions(registry, executor)

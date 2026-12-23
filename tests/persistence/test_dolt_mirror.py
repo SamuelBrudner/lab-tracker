@@ -8,19 +8,20 @@ import warnings
 from pathlib import Path
 
 import pytest
-from sqlalchemy import create_engine, insert
+from sqlalchemy import insert
 from sqlalchemy.exc import SAWarning
 
 from lab_tracker import dolt_mirror
 from lab_tracker.db import Base
 from lab_tracker.db_models import ProjectModel, QuestionModel
+from tests.support.database import create_test_engine
 
 
 def _bootstrap_db(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> str:
     database_url = f"sqlite+pysqlite:///{tmp_path / 'mirror.db'}"
     monkeypatch.setenv("LAB_TRACKER_DATABASE_URL", database_url)
     monkeypatch.setenv("LAB_TRACKER_AUTH_SECRET_KEY", "test-secret")
-    engine = create_engine(
+    engine = create_test_engine(
         database_url,
         future=True,
         connect_args={"check_same_thread": False},
@@ -222,7 +223,7 @@ def test_mirror_preserves_empty_and_missing_text_and_refuses_a_literal_null_mark
     database_url = _bootstrap_db(monkeypatch, tmp_path)
 
     def add_hypotheses(values):
-        engine = create_engine(database_url)
+        engine = create_test_engine(database_url)
         try:
             with engine.begin() as db:
                 db.execute(

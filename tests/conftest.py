@@ -1,29 +1,73 @@
 from __future__ import annotations
 
 import os
-import sqlite3
 from collections.abc import Iterator
 from dataclasses import dataclass
+from pathlib import Path
 from uuid import uuid4
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import create_engine, event, text
-from sqlalchemy.engine import Engine
+from sqlalchemy import create_engine, text
 from sqlalchemy.engine.url import make_url
 
 from lab_tracker.app import create_app
 from lab_tracker.auth import Role
 from lab_tracker.config import Settings
 from tests.support.accounts import TestUser, register_test_user
-from tests.support.database import migrate_app_database
+from tests.support.database import (
+    configure_app_database,
+    copy_app_database,
+    migrate_app_database,
+)
+from tests.support.database import (
+    db_session as db_session,
+)
+from tests.support.database import (
+    session_factory as session_factory,
+)
+
+
+@pytest.hookimpl(tryfirst=True)
+def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
+    """Check indirect fixture use before -k or -m can hide a missing CI marker."""
+    unmarked = [
+        item.nodeid
+        for item in items
+        if "migrated_postgres_database_url" in getattr(item, "fixturenames", ())
+        and item.get_closest_marker("postgres") is None
+    ]
+    if unmarked:
+        raise pytest.UsageError("Add @pytest.mark.postgres to " + ", ".join(unmarked))
 
 
 @pytest.fixture(autouse=True)
-def _isolate_operator_dotenv(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Ignore the developer's default .env; dotenv tests select their own file."""
+def _isolate_operator_settings(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep local settings out of the app. Tests can opt into background processing."""
 
     monkeypatch.setitem(Settings.model_config, "env_file", None)
+    # A developer's MCP token, target and hosted write policy must never reach
+    # a test client or a subprocess. Each test opts in to its own settings.
+    for name in list(os.environ):
+        if name.startswith("LAB_TRACKER_MCP_"):
+            monkeypatch.delenv(name)
+    # A real shell overrides even an explicit test dotenv file. Do not
+    # disturb per-test config and skill homes, or the native runner inputs.
+    for suffix in (
+        "GRAPH_DRAFT_BACKGROUND_ENABLED",
+        "BASE_URL",
+        "PUBLIC_BASE_URL",
+        "CANONICAL_BASE_URL",
+        "AUTH_PUBLIC_VIEWER_REGISTRATION_ENABLED",
+        "AUTH_RATE_LIMIT_ATTEMPTS",
+        "AUTH_RATE_LIMIT_WINDOW_SECONDS",
+        "BOOTSTRAP_ADMIN_TOKEN_DISCLOSURE",
+        "RESOLVER_HTTP_ALLOWED_AUTHORITIES",
+        "RESOLVER_HTTP_ALLOWED_NETWORKS",
+        "RESOLVER_HTTP_DEADLINE_SECONDS",
+        "RESOLVER_SUBPROCESS_DEADLINE_SECONDS",
+    ):
+        monkeypatch.delenv(f"LAB_TRACKER_{suffix}", raising=False)
 
 
 @pytest.fixture(autouse=True)
@@ -54,6 +98,20 @@ def _isolate_lab_tracker_home(tmp_path_factory, monkeypatch):
     """
 
     home = tmp_path_factory.mktemp("lt-isolated-home")
+    # Git commands in a throwaway repo can still install hooks in a shared
+    # core.hooksPath. Never inherit the operator's config or repository.
+    for key in (
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_COMMON_DIR",
+        "GIT_CONFIG",
+        "GIT_CONFIG_PARAMETERS",
+        "GIT_CONFIG_COUNT",
+    ):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(home / "gitconfig"))
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
     monkeypatch.setenv("LAB_TRACKER_CONFIG_DIR", str(home / "lab-tracker"))
     monkeypatch.setenv("LAB_TRACKER_SKILLS_HOME", str(home / "skills"))
 
@@ -98,31 +156,6 @@ def _create_test_project(
     response = client.post("/projects", json={"name": name}, headers=headers)
     assert response.status_code == 201
     return response.json()["data"]["project_id"]
-
-
-@pytest.fixture(scope="session", autouse=True)
-def raw_sqlite_test_engines_use_production_pragmas() -> Iterator[None]:
-    def _set_sqlite_pragmas(dbapi_connection, _connection_record) -> None:  # noqa: ANN001
-        if not isinstance(dbapi_connection, sqlite3.Connection):
-            return
-        # Do not mask or precede the production listener when a focused test
-        # deliberately constructs a modern-mode connection. Raw test engines
-        # use the driver's supported legacy default.
-        if getattr(dbapi_connection, "autocommit", None) is False:
-            return
-        cursor = dbapi_connection.cursor()
-        try:
-            cursor.execute("PRAGMA foreign_keys=ON")
-            cursor.execute("PRAGMA journal_mode=WAL")
-            cursor.execute("PRAGMA busy_timeout=5000")
-        finally:
-            cursor.close()
-
-    event.listen(Engine, "connect", _set_sqlite_pragmas)
-    try:
-        yield
-    finally:
-        event.remove(Engine, "connect", _set_sqlite_pragmas)
 
 
 @pytest.fixture()
@@ -216,16 +249,27 @@ def _app_with_disposed_engine(application):
                 cleanup_git_health_workdir()
 
 
+@pytest.fixture(scope="session")
+def _empty_app_database(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """Migrate once in each worker. No test opens the template as its app database."""
+    folder = tmp_path_factory.mktemp("app-template")
+    template = folder / "template.db"
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setitem(Settings.model_config, "env_file", None)
+        migrate_app_database(patch, folder, f"sqlite+pysqlite:///{template}")
+    return template
+
+
 @pytest.fixture()
-def app(migrated_sqlite_database_url: str):
+def app(_empty_app_database: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    database = tmp_path / "integration.db"
+    copy_app_database(_empty_app_database, database)
+    configure_app_database(monkeypatch, tmp_path, f"sqlite+pysqlite:///{database}")
     yield from _app_with_disposed_engine(create_app())
 
 
 @pytest.fixture()
 def client(app):
-    from tests.support.api import install_exact_candidate_store_authority
-
-    install_exact_candidate_store_authority(app)
     with TestClient(app) as test_client:
         yield test_client
 
@@ -237,11 +281,23 @@ def postgres_app(migrated_postgres_database_url: str):
 
 @pytest.fixture()
 def postgres_client(postgres_app):
+    with TestClient(postgres_app) as test_client:
+        yield test_client
+
+
+@pytest.fixture()
+def store_grant(app) -> None:
+    """Authorize the exact store declared by a test using the test grant ID."""
+    from tests.support.api import install_exact_candidate_store_authority
+
+    install_exact_candidate_store_authority(app)
+
+
+@pytest.fixture()
+def postgres_store_grant(postgres_app) -> None:
     from tests.support.api import install_exact_candidate_store_authority
 
     install_exact_candidate_store_authority(postgres_app)
-    with TestClient(postgres_app) as test_client:
-        yield test_client
 
 
 @pytest.fixture()

@@ -72,9 +72,8 @@ def _for_reviewer(
     )
 
 
-def settings_to_model(settings: GraphDraftBatchSettings) -> GraphDraftBatchSettingsModel:
-    return GraphDraftBatchSettingsModel(
-        settings_id=str(settings.settings_id),
+def _settings_values(settings: GraphDraftBatchSettings) -> dict[str, Any]:
+    return dict(
         project_id=str(settings.project_id),
         user_id=_uuid_str(settings.user_id),
         enabled=settings.enabled,
@@ -97,29 +96,18 @@ def settings_to_model(settings: GraphDraftBatchSettings) -> GraphDraftBatchSetti
     )
 
 
+def settings_to_model(settings: GraphDraftBatchSettings) -> GraphDraftBatchSettingsModel:
+    return GraphDraftBatchSettingsModel(
+        settings_id=str(settings.settings_id), **_settings_values(settings)
+    )
+
+
 def apply_settings_to_model(
     row: GraphDraftBatchSettingsModel,
     settings: GraphDraftBatchSettings,
 ) -> None:
-    row.project_id = str(settings.project_id)
-    row.user_id = _uuid_str(settings.user_id)
-    row.enabled = settings.enabled
-    row.cadence_minutes = settings.cadence_minutes
-    row.run_at_local_time = settings.run_at_local_time
-    row.timezone_name = settings.timezone_name
-    row.next_run_at = settings.next_run_at
-    row.email_notifications_enabled = settings.email_notifications_enabled
-    row.notification_email = settings.notification_email
-    row.notification_email_confirmed_at = settings.notification_email_confirmed_at
-    row.external_context_policy = settings.external_context_policy.value
-    row.external_provider_acknowledged_at = settings.external_provider_acknowledged_at
-    row.external_provider_acknowledged_by = settings.external_provider_acknowledged_by
-    row.delegated_curation = settings.delegated_curation.value
-    row.delegated_curation_granted_at = settings.delegated_curation_granted_at
-    row.delegated_curation_granted_by = settings.delegated_curation_granted_by
-    row.created_at = settings.created_at
-    row.updated_at = settings.updated_at
-    row.updated_by = settings.updated_by
+    for name, value in _settings_values(settings).items():
+        setattr(row, name, value)
 
 
 def settings_from_model(row: GraphDraftBatchSettingsModel) -> GraphDraftBatchSettings:
@@ -402,6 +390,19 @@ class SQLAlchemyGraphDraftBatchSettingsRepository(
         self._session.refresh(row)
         return settings_from_model(row)
 
+    def update_if_current(
+        self, entity: GraphDraftBatchSettings, *, expected_updated_at: datetime
+    ) -> bool:
+        result = self._session.execute(
+            update(GraphDraftBatchSettingsModel)
+            .where(
+                GraphDraftBatchSettingsModel.settings_id == entity.settings_id,
+                GraphDraftBatchSettingsModel.updated_at == expected_updated_at,
+            )
+            .values(**_settings_values(entity))
+        )
+        return result.rowcount == 1
+
     def save(self, entity: GraphDraftBatchSettings) -> None:
         self._session.flush()
         row = self._session.get(GraphDraftBatchSettingsModel, str(entity.settings_id))
@@ -458,6 +459,30 @@ class SQLAlchemyReviewEmailOutboxRepository(ReviewEmailOutboxRepository):
             self._session.add(email_delivery_to_model(entity))
         else:
             apply_email_delivery_to_model(row, entity)
+
+    def finish_claim(self, delivery: ReviewEmailDelivery, *, claim_token: UUID) -> bool:
+        # Another worker can reclaim the lease between reading it and reporting
+        # the result. Check the token in the write and preserve its attempt count.
+        result = self._session.execute(
+            update(ReviewEmailOutboxModel)
+            .where(
+                ReviewEmailOutboxModel.delivery_id == delivery.delivery_id,
+                ReviewEmailOutboxModel.status == ReviewEmailDeliveryStatus.SENDING,
+                ReviewEmailOutboxModel.claim_token == claim_token,
+            )
+            .values(
+                status=delivery.status,
+                next_attempt_at=delivery.next_attempt_at,
+                claim_token=None,
+                claimed_at=None,
+                lease_expires_at=None,
+                provider_message_id=delivery.provider_message_id,
+                last_error=delivery.last_error,
+                updated_at=delivery.updated_at,
+                accepted_at=delivery.accepted_at,
+            )
+        )
+        return result.rowcount == 1
 
     def get_by_idempotency_key(
         self,

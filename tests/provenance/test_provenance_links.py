@@ -8,8 +8,6 @@ from uuid import UUID, uuid4
 import pytest
 from fastapi.testclient import TestClient
 
-from lab_tracker.api import LabTrackerAPI
-from lab_tracker.app_parts.middleware import system_auth_context
 from lab_tracker.models import (
     ContentHashCarrier,
     EntityRef,
@@ -28,6 +26,7 @@ from lab_tracker.services.provenance_link_service import (
     group_content_hash_carriers,
 )
 from lab_tracker.sqlalchemy_repository_parts.repository import SQLAlchemyLabTrackerRepository
+from tests.support.drafts import process_next_background_run
 
 
 def _find_node_with_id_suffix(document: object, suffix: str) -> dict[str, Any] | None:
@@ -46,6 +45,7 @@ def _find_node_with_id_suffix(document: object, suffix: str) -> dict[str, Any] |
             if found is not None:
                 return found
     return None
+
 
 # --- Unit: hash derivation and the pure grouping helper ------------------
 
@@ -217,21 +217,6 @@ def _enqueue_detection(
     return response.json()["data"]
 
 
-def _process_next_background_run(client: TestClient):
-    with client.app.state.db_session_factory() as session:
-        api = LabTrackerAPI(
-            raw_storage=client.app.state.raw_note_storage,
-            repository=SQLAlchemyLabTrackerRepository(session),
-            settings=client.app.state.settings,
-            surface="background",
-        )
-        return api.process_next_graph_draft_batch_run(
-            draft_client_factory=client.app.state.graph_draft_client_factory,
-            app_settings=client.app.state.settings,
-            actor=system_auth_context(),
-        )
-
-
 def _links(client: TestClient, headers: dict[str, str], project_id: str) -> list[dict[str, Any]]:
     response = client.get(f"/provenance-links?project_id={project_id}", headers=headers)
     assert response.status_code == 200
@@ -389,9 +374,7 @@ def test_reject_clears_acceptance_and_is_not_reproposed(
     assert statuses == ["rejected"]
 
 
-def test_detection_is_idempotent(
-    client: TestClient, admin_auth_headers: dict[str, str]
-) -> None:
+def test_detection_is_idempotent(client: TestClient, admin_auth_headers: dict[str, str]) -> None:
     project_id = _project(client, admin_auth_headers)
     _note_with_hash(client, admin_auth_headers, project_id, "a", "h")
     _note_with_hash(client, admin_auth_headers, project_id, "b", "h")
@@ -416,9 +399,7 @@ def test_three_notes_same_hash_use_star_topology(
     assert all(link["target"]["entity_id"] == first for link in links)
 
 
-def test_no_public_create_endpoint(
-    client: TestClient, admin_auth_headers: dict[str, str]
-) -> None:
+def test_no_public_create_endpoint(client: TestClient, admin_auth_headers: dict[str, str]) -> None:
     project_id = _project(client, admin_auth_headers)
     response = client.post(
         "/provenance-links",
@@ -534,7 +515,7 @@ def test_detector_runs_on_the_queued_worker_path(
     # Enqueuing only reserves the run; nothing is proposed until it executes.
     assert _links(client, admin_auth_headers, project_id) == []
 
-    processed = _process_next_background_run(client)
+    processed = process_next_background_run(client)
 
     assert processed is not None
     assert processed.status.value == "ready"
@@ -556,7 +537,7 @@ def test_detector_failure_never_fails_the_queued_run(
     monkeypatch.setattr(ProvenanceLinkService, "propose_links_from_content_hash", _explode)
     _enqueue_detection(client, admin_auth_headers, project_id)
 
-    processed = _process_next_background_run(client)
+    processed = process_next_background_run(client)
 
     assert processed is not None
     assert processed.status.value == "ready"

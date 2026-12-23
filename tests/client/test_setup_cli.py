@@ -933,6 +933,7 @@ def test_setup_status_watch_guidance_is_optional_when_commit_hook_active(
     assert "artifacts" in watch_suggestions[0]
 
 
+@pytest.mark.slow
 def test_setup_status_reports_repo_hook_and_suggests_legacy_migration(
     config_home, tmp_path, monkeypatch, capsys
 ) -> None:

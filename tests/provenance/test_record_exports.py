@@ -497,7 +497,7 @@ def test_record_export_returns_not_found_for_missing_user(
     assert response.status_code == 404
 
 
-def _goal_with_one_claim(client, headers, project_id, claim_id):
+def _create_goal_for_claim(client, headers, project_id, claim_id):
     goal = client.post(
         f"/projects/{project_id}/goals",
         headers=headers,
@@ -514,9 +514,60 @@ def _goal_with_one_claim(client, headers, project_id, claim_id):
         },
     )
     assert response.status_code == 201, response.text
+    return goal
+
+
+def _goal_with_one_claim(client, headers, project_id, claim_id):
+    goal = _create_goal_for_claim(client, headers, project_id, claim_id)
     artifact = client.get(f"/goals/{goal}/ara-artifact", headers=headers)
     assert artifact.status_code == 200, artifact.text
     return artifact.json()
+
+
+def test_goal_export_follows_both_note_and_session_evidence_of_a_decision(
+    client, admin_auth_headers
+):
+    client.headers.update(admin_auth_headers)
+
+    def create(path, **fields):
+        response = client.post(path, json=fields)
+        assert response.status_code == 201, response.text
+        return response.json()["data"]
+
+    project = create("/projects", name="Decision evidence")["project_id"]
+    claim = create("/claims", project_id=project, statement="Signal", confidence=50)["claim_id"]
+    cited, other = [
+        create("/sessions", project_id=project, session_type="operational")["session_id"]
+        for _ in range(2)
+    ]
+    note = create("/notes", project_id=project, raw_content="Clarification")["note_id"]
+    decision = create(
+        "/exploration-nodes",
+        project_id=project,
+        node_type="decision",
+        title="Repeat the observation",
+        choice="Repeat",
+        alternatives_considered=["Stop"],
+        rationale="Check the signal",
+        target={"entity_type": "claim", "entity_id": claim},
+        evidence_refs=[
+            {"entity_type": "note", "entity_id": note},
+            {"entity_type": "session", "entity_id": cited},
+        ],
+        status="committed",
+    )["node_id"]
+    goal = _create_goal_for_claim(client, admin_auth_headers, project, claim)
+    path = f"/goals/{goal}/ara-artifact"
+    full = client.get(path)
+    separate = client.get(f"{path}/evidence")
+    assert full.status_code == separate.status_code == 200
+    for layer in (full.json()["layers"]["evidence"], separate.json()):
+        nodes = {row["@id"]: row for row in layer["@graph"]}
+        links = nodes[f"http://testserver/exploration-nodes/{decision}"]["evidence"]
+        linked = {link["@id"] for link in links}
+        assert linked == {f"http://testserver/notes/{note}", f"http://testserver/sessions/{cited}"}
+        assert linked <= nodes.keys()
+        assert f"http://testserver/sessions/{other}" not in nodes
 
 
 def test_figure_reached_through_a_claim_keeps_its_analysis_and_inputs(client, admin_auth_headers):

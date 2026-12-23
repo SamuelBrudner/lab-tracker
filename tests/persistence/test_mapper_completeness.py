@@ -1,4 +1,4 @@
-"""Check column coverage separately for each read, insert and update mapper.
+"""Inventory column names referenced by each read, insert and update mapper.
 
 This catches schema drift. Value and relationship round trips are exercised in
 test_sqlalchemy_mappers.py and test_sqlalchemy_repository.py.
@@ -6,11 +6,12 @@ test_sqlalchemy_mappers.py and test_sqlalchemy_repository.py.
 
 from __future__ import annotations
 
+import ast
 import inspect
 import re
 from collections.abc import Callable
 from functools import cache
-from types import ModuleType
+from textwrap import dedent
 from typing import Any
 
 import pytest
@@ -151,21 +152,34 @@ _UNGUARDED_MODELS: dict[str, str] = {
 
 
 @cache
-def _module_helpers(module: ModuleType) -> dict[str, str]:
-    return {
-        name: inspect.getsource(obj)
-        for name, obj in inspect.getmembers(module, inspect.isfunction)
-        if obj.__module__ == module.__name__
-    }
+def _field_references(function: Callable[..., Any]) -> set[str]:
+    """Collect attribute and keyword names, ignoring comments and docstrings."""
+    fields = set()
+    for node in ast.walk(ast.parse(dedent(inspect.getsource(function)))):
+        if isinstance(node, ast.Attribute):
+            fields.add(node.attr)
+        elif isinstance(node, ast.keyword) and node.arg:
+            fields.add(node.arg)
+        elif (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "getattr"
+            and len(node.args) >= 2
+            and isinstance(node.args[1], ast.Constant)
+            and isinstance(node.args[1].value, str)
+        ):
+            fields.add(node.args[1].value)
+    return fields
 
 
-def _mapper_source(function: Callable[..., Any]) -> str:
+def _mapper_fields(function: Callable[..., Any]) -> set[str]:
     """Include the immediate helpers used by this direction only."""
-    source = inspect.getsource(function)
-    module = inspect.getmodule(function)
-    assert module is not None
-    helpers = _module_helpers(module)
-    return "\n".join([source, *(helpers[n] for n in function.__code__.co_names if n in helpers)])
+    fields = _field_references(function).copy()
+    for name in function.__code__.co_names:
+        helper = function.__globals__.get(name)
+        if inspect.isfunction(helper) and helper.__module__ == function.__module__:
+            fields.update(_field_references(helper))
+    return fields
 
 
 def _mappers_for(model_name: str) -> tuple[Callable[..., Any], ...]:
@@ -209,15 +223,15 @@ def test_every_orm_model_is_guarded_or_explicitly_unguarded() -> None:
         for mapper in _mappers_for(name)
     ],
 )
-def test_each_mapper_covers_its_columns(model_name: str, mapper: Callable[..., Any]) -> None:
+def test_each_mapper_references_its_columns(model_name: str, mapper: Callable[..., Any]) -> None:
     model = _all_orm_models()[model_name]
-    source = _mapper_source(mapper)
+    fields = _mapper_fields(mapper)
     updating = mapper.__name__.lstrip("_").startswith("apply_")
     missing = [
         col.key
         for col in model.__table__.columns
         if not (updating and col.primary_key)
         and col.key not in _ALLOW.get(mapper.__name__, set())
-        and not re.search(rf"\b{re.escape(col.key)}\b", source)
+        and col.key not in fields
     ]
     assert not missing, f"{model_name} via {mapper.__qualname__}: missing {missing}"

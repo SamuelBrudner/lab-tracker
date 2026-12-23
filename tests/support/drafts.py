@@ -7,14 +7,27 @@ from typing import Any
 import httpx
 from fastapi.testclient import TestClient
 
+from lab_tracker.api import LabTrackerAPI
+from lab_tracker.app_parts.middleware import system_auth_context
+from lab_tracker.sqlalchemy_repository import SQLAlchemyLabTrackerRepository
 from tests.support.drafts_patches import draft_patch
 from tests.support.drafts_providers import FakeDraftClient
+from tests.support.project_graph import create_project
 
 
-def create_project(client: TestClient, headers: dict[str, str], name: str = "Draft Project") -> str:
-    response = client.post("/projects", json={"name": name}, headers=headers)
-    assert response.status_code == 201, response.text
-    return response.json()["data"]["project_id"]
+def process_next_background_run(client: TestClient):
+    with client.app.state.db_session_factory() as session:
+        api = LabTrackerAPI(
+            raw_storage=client.app.state.raw_note_storage,
+            repository=SQLAlchemyLabTrackerRepository(session),
+            settings=client.app.state.settings,
+            surface="background",
+        )
+        return api.process_next_graph_draft_batch_run(
+            draft_client_factory=client.app.state.graph_draft_client_factory,
+            app_settings=client.app.state.settings,
+            actor=system_auth_context(),
+        )
 
 
 def create_draft_question(
@@ -66,10 +79,13 @@ def stage_note(
     text: str,
     *,
     metadata: dict[str, str] | None = None,
+    targets: list[dict[str, str]] | None = None,
 ) -> str:
     payload: dict[str, Any] = {"project_id": project_id, "raw_content": text, "status": "staged"}
     if metadata is not None:
         payload["metadata"] = metadata
+    if targets is not None:
+        payload["targets"] = targets
     response = client.post(
         "/notes",
         json=payload,

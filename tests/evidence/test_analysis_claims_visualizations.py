@@ -13,6 +13,7 @@ from lab_tracker.models import (
     DatasetCommitManifestInput,
     DatasetFile,
     DatasetStatus,
+    EntityOrigin,
     EntityType,
     ExternalArtifactReference,
     QuestionStatus,
@@ -623,3 +624,136 @@ def test_interpret_claims_reads_edges_and_committed_pivots():
         assert reads[claim.claim_id].effective_status.value == claim.status.value
         assert reads[claim.claim_id].superseded_by_claim_id is None
         assert reads[claim.claim_id].contested_by_claim_ids == []
+
+
+def test_direct_claim_and_visualization_writes_record_creator_and_user_origin():
+    api = repository_backed_api()
+    actor = _actor()
+    project = api.create_project("Origin Project", actor=actor)
+    question = api.create_question(
+        project_id=project.project_id,
+        text="What should be attributed directly?",
+        question_type=QuestionType.DESCRIPTIVE,
+        actor=actor,
+    )
+    dataset = api.create_dataset(
+        project_id=project.project_id,
+        primary_question_id=question.question_id,
+        actor=actor,
+    )
+    analysis = api.create_analysis(
+        project_id=project.project_id,
+        dataset_ids=[dataset.dataset_id],
+        method_hash="method-v1",
+        code_version="code-v1",
+        actor=actor,
+    )
+
+    claim = api.create_claim(
+        project_id=project.project_id,
+        statement="Direct claims carry their creator.",
+        confidence=90,
+        actor=actor,
+    )
+    visualization = api.create_visualization(
+        analysis_id=analysis.analysis_id,
+        viz_type="line",
+        file_path="/tmp/figure.png",
+        related_claim_ids=[claim.claim_id],
+        actor=actor,
+    )
+
+    assert claim.created_by == str(actor.user_id)
+    assert claim.origin == EntityOrigin.USER
+    assert claim.change_set_id is None
+    assert visualization.created_by == str(actor.user_id)
+    assert visualization.origin == EntityOrigin.USER
+    assert visualization.change_set_id is None
+
+
+def test_claims_track_falsification_plan_and_testing_status():
+    api = repository_backed_api()
+    actor = _actor()
+    project = api.create_project("Falsification Project", actor=actor)
+    question = api.create_question(
+        project_id=project.project_id,
+        text="Does the manipulation alter tuning?",
+        question_type=QuestionType.HYPOTHESIS_DRIVEN,
+        actor=actor,
+    )
+    dataset = api.create_dataset(
+        project_id=project.project_id,
+        primary_question_id=question.question_id,
+        actor=actor,
+    )
+
+    claim = api.create_claim(
+        project_id=project.project_id,
+        statement="The manipulation narrows tuning.",
+        confidence=62,
+        status=ClaimStatus.TESTING,
+        falsification_criteria="No narrowing relative to paired controls.",
+        verification_plan="Fit the tuning-width mixed model on the committed dataset.",
+        refuting_outcome="The manipulation coefficient is >= 0.",
+        supported_by_dataset_ids=[dataset.dataset_id],
+        answers_question_ids=[question.question_id],
+        actor=actor,
+    )
+
+    assert claim.status == ClaimStatus.TESTING
+    assert claim.falsification_criteria == "No narrowing relative to paired controls."
+    assert claim.verification_plan.startswith("Fit the tuning-width")
+    assert claim.refuting_outcome == "The manipulation coefficient is >= 0."
+
+    supported = api.update_claim(
+        claim.claim_id,
+        status=ClaimStatus.SUPPORTED,
+        actor=actor,
+    )
+    assert supported.status == ClaimStatus.SUPPORTED
+    assert supported.falsification_criteria == claim.falsification_criteria
+
+
+def test_analysis_accepts_external_run_reference_and_rejects_duplicates():
+    api = repository_backed_api()
+    actor = _actor()
+    project = api.create_project("Analysis Run Project", actor=actor)
+    question = api.create_question(
+        project_id=project.project_id,
+        text="Can analysis runs be referenced externally?",
+        question_type=QuestionType.DESCRIPTIVE,
+        status=QuestionStatus.ACTIVE,
+        actor=actor,
+    )
+    dataset = api.create_dataset(
+        project_id=project.project_id,
+        primary_question_id=question.question_id,
+        status=DatasetStatus.COMMITTED,
+        commit_manifest=DatasetCommitManifestInput(
+            files=[DatasetFile(path="data.csv", checksum="sha256:data")]
+        ),
+        actor=actor,
+    )
+    run = ExternalArtifactReference(
+        source_system="mlflow",
+        uri="mlflow://experiments/fly/runs/run-001",
+        content_hash="sha256:run001",
+        metadata={"run_name": "gain-fit"},
+    )
+
+    analysis = api.create_analysis(
+        project_id=project.project_id,
+        dataset_ids=[dataset.dataset_id],
+        method_hash="method-1",
+        code_version="git:abc123",
+        external_artifacts=[run],
+        actor=actor,
+    )
+
+    assert analysis.external_artifacts == [run]
+    with pytest.raises(ValidationError, match="Duplicate external artifact reference"):
+        api.update_analysis(
+            analysis.analysis_id,
+            external_artifacts=[run, run],
+            actor=actor,
+        )

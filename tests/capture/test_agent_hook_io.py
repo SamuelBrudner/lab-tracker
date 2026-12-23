@@ -185,6 +185,7 @@ def test_prime_direct_stdin_keeps_its_json_output(
     assert json.loads(capsys.readouterr().out) == NEXT_QUESTIONS
 
 
+@pytest.mark.slow
 def test_status_brief_hook_emits_every_suggestion_as_context(
     isolated_homes, monkeypatch, capsys
 ) -> None:
@@ -211,6 +212,7 @@ def test_status_brief_hook_emits_every_suggestion_as_context(
     [lambda: _MustNotRead(tty=True), lambda: io.StringIO("not a hook payload")],
     ids=["terminal", "piped-text"],
 )
+@pytest.mark.slow
 def test_status_brief_without_a_hook_payload_keeps_its_json_output(
     make_stdin, isolated_homes, monkeypatch, capsys
 ) -> None:
@@ -224,6 +226,7 @@ def test_status_brief_without_a_hook_payload_keeps_its_json_output(
     assert set(brief) == {"command", "brief", "suggestions"}
 
 
+@pytest.mark.slow
 def test_full_status_never_reads_stdin(isolated_homes, monkeypatch, capsys) -> None:
     repo = isolated_homes / "consumer"
     repo.mkdir()
@@ -234,6 +237,7 @@ def test_full_status_never_reads_stdin(isolated_homes, monkeypatch, capsys) -> N
     assert json.loads(capsys.readouterr().out)["command"] == "setup-status"
 
 
+@pytest.mark.slow
 def test_status_brief_refuses_an_event_that_takes_no_context(
     isolated_homes, monkeypatch, capsys
 ) -> None:
@@ -250,6 +254,7 @@ def test_status_brief_refuses_an_event_that_takes_no_context(
     assert capsys.readouterr().out == ""
 
 
+@pytest.mark.slow
 def test_scaffolded_hooks_answer_their_own_event(
     isolated_homes, stub_client, monkeypatch, capsys
 ) -> None:
@@ -277,6 +282,7 @@ def test_scaffolded_hooks_answer_their_own_event(
                 assert hook["additionalContext"].startswith("lab-tracker")
 
 
+@pytest.mark.slow
 def test_status_brief_hook_over_a_real_stdin_pipe(isolated_homes) -> None:
     """The SessionStart command as Claude Code runs it: a separate process."""
 

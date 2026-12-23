@@ -1,6 +1,6 @@
 import * as React from "react";
 
-import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { apiResponse, errorResponse, installFetchMock } from "../../test/utils.js";
@@ -88,6 +88,32 @@ describe("SessionSuggestionsCard", () => {
     rerender(<SessionSuggestionsCard projectId="project-1" token="t2" canWrite />);
     await waitFor(() => expect(globalThis.fetch).toHaveBeenCalled());
     expect(container).toBeEmptyDOMElement();
+  });
+
+  it("keeps the new project's suggestions when an earlier Apply finishes", async () => {
+    const delayed = Promise.withResolvers();
+    const other = suggestion({ title: "Other project's booking", suggestion_id: "other" });
+    const newProject = suggestion({ title: "New project captures", suggestion_id: "new" });
+    const fetchMock = installFetchMock([
+      { match: SUGGESTIONS_PATH, response: [report([QUIET, other]), report([other])] },
+      { match: "/sessions/session-1", method: "PATCH", response: () => delayed.promise },
+      {
+        match: "/projects/project-2/session-suggestions",
+        response: apiResponse({ project_id: "project-2", timezone: "UTC", suggestions: [newProject] }),
+      },
+    ]);
+    const view = render(<SessionSuggestionsCard projectId="project-1" token="t" canWrite />);
+    const first = await screen.findByText(QUIET.title);
+    fireEvent.click(within(first.closest("li")).getByRole("button", { name: "Apply" }));
+    await waitFor(() => expect(bodies(fetchMock, "PATCH", "/sessions/session-1")).toHaveLength(1));
+
+    view.rerender(<SessionSuggestionsCard projectId="project-2" token="t" canWrite />);
+    await screen.findByText(newProject.title);
+    await act(async () => delayed.resolve(session({ session_id: "session-1", status: "closed" })));
+    expect(screen.getByText(newProject.title)).toBeVisible();
+    expect(screen.queryByText(other.title)).toBeNull();
+    expect(screen.queryByText("Session ended.")).toBeNull();
+    expect(screen.getByRole("button", { name: "Apply" })).toBeEnabled();
   });
 
   it("ends a quiet session at its last capture through the session update route", async () => {

@@ -21,17 +21,13 @@ from lab_tracker.models import (
     GoalLinkStatus,
     GoalRelation,
     GoalType,
-    GraphChangeOp,
-    GraphChangeOperation,
-    GraphChangeSet,
-    GraphDraftSemanticType,
     QuestionStatus,
     QuestionType,
 )
 from lab_tracker.services import goal_link_cleanup
 from lab_tracker.services.goal_service import GoalLinkSpec
-from lab_tracker.sqlalchemy_repository import SQLAlchemyLabTrackerRepository
 from tests.support.api import repository_backed_api
+from tests.support.project_graph import create_project
 
 
 def _actor(role: Role = Role.ADMIN) -> AuthContext:
@@ -50,12 +46,6 @@ def _register_user(client: TestClient, username: str) -> tuple[dict[str, str], s
     assert response.status_code == 201
     data = response.json()["data"]
     return _auth_headers(data["access_token"]), data["user"]["user_id"]
-
-
-def _create_project(client: TestClient, headers: dict[str, str], name: str) -> str:
-    response = client.post("/projects", json={"name": name}, headers=headers)
-    assert response.status_code == 201
-    return response.json()["data"]["project_id"]
 
 
 def _add_project_member(
@@ -549,6 +539,29 @@ def test_goal_links_use_empty_db_slot_to_enforce_unslotted_uniqueness():
     session.rollback()
 
 
+def test_renaming_a_goal_preserves_its_summary(client, admin_auth_headers):
+    client.headers.update(admin_auth_headers)
+    project = client.post("/projects", json={"name": "Repeat study"})
+    assert project.status_code == 201, project.text
+    goal = client.post(
+        f"/projects/{project.json()['data']['project_id']}/goals",
+        json={"goal_type": "other", "title": "Pilot", "summary": "Repeat the trial"},
+    )
+    assert goal.status_code == 201, goal.text
+    path = "/goals/" + goal.json()["data"]["goal_id"]
+
+    def read_goal():
+        response = client.get(path)
+        assert response.status_code == 200, response.text
+        saved = response.json()["data"]
+        return saved["title"], saved["summary"]
+
+    assert read_goal() == ("Pilot", "Repeat the trial")
+    edited = client.patch(path, json={"title": "Follow-up"})
+    assert edited.status_code == 200, edited.text
+    assert read_goal() == ("Follow-up", "Repeat the trial")
+
+
 def test_goal_lists_filter_by_status_type_and_their_intersection(client, admin_auth_headers):
     client.headers.update(admin_auth_headers)
     project = client.post("/projects", json={"name": "Calendar"}).json()["data"]
@@ -655,9 +668,9 @@ def test_spanning_goal_index_requires_access_to_all_linked_projects(
     client: TestClient,
     admin_auth_headers: dict[str, str],
 ):
-    project_a = _create_project(client, admin_auth_headers, "Spanning A")
-    project_b = _create_project(client, admin_auth_headers, "Spanning B")
-    project_c = _create_project(client, admin_auth_headers, "Hidden C")
+    project_a = create_project(client, admin_auth_headers, "Spanning A")
+    project_b = create_project(client, admin_auth_headers, "Spanning B")
+    project_c = create_project(client, admin_auth_headers, "Hidden C")
     viewer_headers, viewer_user_id = _register_user(
         client,
         f"goal-viewer-{uuid4().hex[:8]}",
@@ -778,9 +791,9 @@ def test_spanning_goal_search_is_opaque_until_the_full_scope_is_authorized(
     client: TestClient,
     admin_auth_headers: dict[str, str],
 ):
-    project_a = _create_project(client, admin_auth_headers, "Search scope A")
-    project_b = _create_project(client, admin_auth_headers, "Search scope B")
-    project_c = _create_project(client, admin_auth_headers, "Search scope C")
+    project_a = create_project(client, admin_auth_headers, "Search scope A")
+    project_b = create_project(client, admin_auth_headers, "Search scope B")
+    project_c = create_project(client, admin_auth_headers, "Search scope C")
 
     linked_question = client.post(
         "/questions",
@@ -1016,7 +1029,7 @@ def test_goal_search_hides_a_dangling_link_target_as_a_missing_goal(
     client: TestClient,
     admin_auth_headers: dict[str, str],
 ):
-    project_id = _create_project(client, admin_auth_headers, "Dangling search target")
+    project_id = create_project(client, admin_auth_headers, "Dangling search target")
     question = client.post(
         "/questions",
         json={
@@ -1098,8 +1111,8 @@ def test_project_scoped_goal_search_preserves_opaque_auth_and_exact_project_matc
     client: TestClient,
     admin_auth_headers: dict[str, str],
 ):
-    goal_project_id = _create_project(client, admin_auth_headers, "Scoped search goal")
-    other_project_id = _create_project(client, admin_auth_headers, "Scoped search other")
+    goal_project_id = create_project(client, admin_auth_headers, "Scoped search goal")
+    other_project_id = create_project(client, admin_auth_headers, "Scoped search other")
     question = client.post(
         "/questions",
         json={
@@ -1180,234 +1193,68 @@ def test_project_scoped_goal_search_preserves_opaque_auth_and_exact_project_matc
     assert mismatch.json()["error"]["message"] == "goal_id must belong to project_id."
 
 
-def test_project_only_spanning_goal_search_pushes_empty_link_filters_and_page_to_database(
-    client: TestClient,
-    admin_auth_headers: dict[str, str],
-    monkeypatch: pytest.MonkeyPatch,
-):
-    project_a = _create_project(client, admin_auth_headers, "Project-only scope A")
-    project_b = _create_project(client, admin_auth_headers, "Project-only scope B")
-    for index in range(8):
-        project_id = project_a if index % 2 == 0 else project_b
-        question = client.post(
+def test_spanning_goal_search_pages_only_explicitly_linked_records(client, admin_auth_headers):
+    client.headers.update(admin_auth_headers)
+    first = create_project(client, admin_auth_headers, "First scope")
+    second = create_project(client, admin_auth_headers, "Second scope")
+
+    def post(path, **payload):
+        response = client.post(path, json=payload)
+        assert response.status_code == 201, response.text
+        return response.json()["data"]
+
+    projects = [
+        {"entity_type": "project", "entity_id": project, "relation": "contributes_to"}
+        for project in (first, second)
+    ]
+    questions, notes, links = [], [], []
+    for index, project in enumerate((first, second, first, second)):
+        question = post(
             "/questions",
-            json={
-                "project_id": project_id,
-                "text": f"Unrelated spanning question {index}",
-                "question_type": "descriptive",
-            },
-            headers=admin_auth_headers,
-        )
-        note = client.post(
-            "/notes",
-            json={
-                "project_id": project_id,
-                "raw_content": f"Unrelated spanning note {index}",
-            },
-            headers=admin_auth_headers,
-        )
-        assert question.status_code == note.status_code == 201
-
-    goal = client.post(
-        "/goals",
-        json={
-            "project_id": None,
-            "goal_type": "grant",
-            "title": "Project-only spanning goal",
-            "links": [
-                {
-                    "entity_type": "project",
-                    "entity_id": project_a,
-                    "relation": "contributes_to",
-                },
-                {
-                    "entity_type": "project",
-                    "entity_id": project_b,
-                    "relation": "contributes_to",
-                },
-            ],
-        },
-        headers=admin_auth_headers,
-    )
-    assert goal.status_code == 201
-    goal_id = goal.json()["data"]["goal_id"]
-
-    question_calls: list[dict[str, object]] = []
-    note_calls: list[dict[str, object]] = []
-    original_query_questions = SQLAlchemyLabTrackerRepository.query_questions
-    original_query_notes = SQLAlchemyLabTrackerRepository.query_notes
-
-    def track_questions(self, **kwargs):  # noqa: ANN001, ANN003, ANN202
-        question_calls.append(dict(kwargs))
-        return original_query_questions(self, **kwargs)
-
-    def track_notes(self, **kwargs):  # noqa: ANN001, ANN003, ANN202
-        note_calls.append(dict(kwargs))
-        return original_query_notes(self, **kwargs)
-
-    monkeypatch.setattr(
-        SQLAlchemyLabTrackerRepository,
-        "query_questions",
-        track_questions,
-    )
-    monkeypatch.setattr(
-        SQLAlchemyLabTrackerRepository,
-        "query_notes",
-        track_notes,
-    )
-
-    response = client.get(
-        "/search",
-        params={"q": "", "goal_id": goal_id, "limit": 1, "offset": 3},
-        headers=admin_auth_headers,
-    )
-
-    assert response.status_code == 200
-    assert response.json()["data"] == {"questions": [], "notes": []}
-    assert len(question_calls) == len(note_calls) == 1
-    assert question_calls[0]["question_ids"] == set()
-    assert note_calls[0]["note_ids"] == set()
-    for call in (*question_calls, *note_calls):
-        assert call["limit"] == 1
-        assert call["offset"] == 3
-
-
-def test_graph_draft_goal_operations_validate_and_apply_committed_links():
-    api, actor, project, question = _api_project_question()
-    goal = api.create_goal(
-        project.project_id,
-        goal_type=GoalType.PAPER,
-        title="Draftable paper",
-        actor=actor,
-    )
-    invalid_create = GraphChangeOperation(
-        operation_id=uuid4(),
-        change_set_id=uuid4(),
-        sequence=1,
-        op=GraphChangeOp.CREATE,
-        entity_type=EntityType.GOAL,
-        semantic_type=GraphDraftSemanticType.SUGGEST_NEW_GOAL,
-        payload={
-            "project_id": str(project.project_id),
-            "goal_type": "paper",
-            "title": "Bad attributes",
-            "attributes": {"typo": "reject"},
-        },
-    )
-    with pytest.raises(ValidationError):
-        api.graph_drafts.generation.patch_validator.validate_operation(
-            invalid_create,
-            invalid_create.payload,
-        )
-
-    link_operation = GraphChangeOperation(
-        operation_id=uuid4(),
-        change_set_id=uuid4(),
-        sequence=2,
-        op=GraphChangeOp.UPDATE,
-        entity_type=EntityType.GOAL,
-        semantic_type=GraphDraftSemanticType.LINK_NODE_TO_GOAL,
-        target_entity_id=goal.goal_id,
-        payload={
-            "links": [
-                {
-                    "entity_type": "question",
-                    "entity_id": str(question.question_id),
-                    "relation": "addresses",
-                }
+            project_id=project,
+            text=f"Baseline question {index}",
+            question_type="descriptive",
+        )["question_id"]
+        note = post("/notes", project_id=project, raw_content=f"Baseline note {index}")["note_id"]
+        if index == 1:
+            continue  # This match belongs to the project but has no direct goal link.
+        questions.append(question)
+        notes.append(note)
+        links.extend(
+            [
+                {"entity_type": "question", "entity_id": question, "relation": "addresses"},
+                {"entity_type": "note", "entity_id": note, "relation": "supporting_evidence"},
             ]
-        },
-    )
-    api.graph_drafts.generation.patch_validator.validate_operation(
-        link_operation,
-        link_operation.payload,
-    )
-    source_note = api.create_note(
-        project.project_id,
-        "Goal draft source",
-        actor=actor,
-    )
-    change_set = GraphChangeSet(
-        change_set_id=link_operation.change_set_id,
-        project_id=project.project_id,
-        source_note_id=source_note.note_id,
-        model="fake-gpt",
-        prompt_version="test",
-    )
-    api.graph_drafts.records.save_graph_change_set(change_set)
-    api.graph_drafts.commit.patch_applier.apply_graph_operation(
-        link_operation,
-        ref_map={},
-        actor=actor,
-        change_set=change_set,
-    )
-
-    reloaded = api.get_goal(goal.goal_id)
-    assert reloaded.links[0].link_status == GoalLinkStatus.COMMITTED
-    assert reloaded.links[0].target.entity_id == question.question_id
-
-
-def test_graph_draft_goal_update_validation_uses_existing_goal_type():
-    api, actor, project, _question = _api_project_question()
-    goal = api.create_goal(
-        project.project_id,
-        goal_type=GoalType.PAPER,
-        title="Draftable paper",
-        attributes={"target_venue": "Cell"},
-        actor=actor,
-    )
-    invalid_attributes = GraphChangeOperation(
-        operation_id=uuid4(),
-        change_set_id=uuid4(),
-        sequence=1,
-        op=GraphChangeOp.UPDATE,
-        entity_type=EntityType.GOAL,
-        semantic_type=GraphDraftSemanticType.UPDATE_GOAL,
-        target_entity_id=goal.goal_id,
-        payload={"attributes": {"typo_field": "blocked"}},
-    )
-    with pytest.raises(ValidationError, match="Goal attributes are invalid"):
-        api.graph_drafts.generation.patch_validator.validate_operation(
-            invalid_attributes,
-            invalid_attributes.payload,
         )
 
-    invalid_type_change = GraphChangeOperation(
-        operation_id=uuid4(),
-        change_set_id=uuid4(),
-        sequence=2,
-        op=GraphChangeOp.UPDATE,
-        entity_type=EntityType.GOAL,
-        semantic_type=GraphDraftSemanticType.UPDATE_GOAL,
-        target_entity_id=goal.goal_id,
-        payload={"goal_type": "grant"},
-    )
-    with pytest.raises(ValidationError, match="Goal attributes are invalid"):
-        api.graph_drafts.generation.patch_validator.validate_operation(
-            invalid_type_change,
-            invalid_type_change.payload,
+    def page(goal, offset):
+        response = client.get(
+            "/search",
+            params={"q": "baseline", "goal_id": goal["goal_id"], "limit": 1, "offset": offset},
         )
+        assert response.status_code == 200, response.text
+        body = response.json()
+        data = body["data"]
+        assert body["meta"]["questions_count"] == len(data["questions"])
+        assert body["meta"]["notes_count"] == len(data["notes"])
+        return data
 
-    valid_type_change = GraphChangeOperation(
-        operation_id=uuid4(),
-        change_set_id=uuid4(),
-        sequence=3,
-        op=GraphChangeOp.UPDATE,
-        entity_type=EntityType.GOAL,
-        semantic_type=GraphDraftSemanticType.UPDATE_GOAL,
-        target_entity_id=goal.goal_id,
-        payload={"goal_type": "grant", "attributes": {"funding_agency": "NIH"}},
-    )
-    api.graph_drafts.generation.patch_validator.validate_operation(
-        valid_type_change,
-        valid_type_change.payload,
-    )
+    scope = post("/goals", goal_type="grant", title="Projects only", links=projects)
+    for offset in (0, 3):
+        assert page(scope, offset) == {"questions": [], "notes": []}
+
+    linked = post("/goals", goal_type="grant", title="Linked records", links=projects + links)
+    for offset, (question, note) in enumerate(zip(questions, notes, strict=True)):
+        data = page(linked, offset)
+        assert [row["question_id"] for row in data["questions"]] == [question]
+        assert [row["note_id"] for row in data["notes"]] == [note]
+    assert page(linked, len(questions)) == {"questions": [], "notes": []}
 
 
 @pytest.mark.parametrize("decision", ["committed", "dropped"])
 def test_replaying_a_goal_link_preserves_the_review_decision(client, admin_auth_headers, decision):
     headers = admin_auth_headers
-    project = _create_project(client, headers, "Review")
+    project = create_project(client, headers, "Review")
     goal = client.post(
         f"/projects/{project}/goals",
         json={"goal_type": "paper", "title": "Report"},
@@ -1437,8 +1284,8 @@ def test_shared_goal_reaches_a_project_through_its_question_only_with_full_acces
     client,
     admin_auth_headers,
 ):
-    a = _create_project(client, admin_auth_headers, "Question project")
-    b = _create_project(client, admin_auth_headers, "Partner project")
+    a = create_project(client, admin_auth_headers, "Question project")
+    b = create_project(client, admin_auth_headers, "Partner project")
     question = client.post(
         "/questions",
         json={"project_id": a, "text": "How many?", "question_type": "descriptive"},

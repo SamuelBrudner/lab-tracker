@@ -1,6 +1,7 @@
 import hashlib
 import json
 import os
+from pathlib import Path
 
 import pytest
 
@@ -47,6 +48,31 @@ def test_local_file_storage_backend_store_retrieve_delete(tmp_path):
         backend.delete(storage_id)
 
 
+def test_delete_can_finish_after_metadata_removal_failed(tmp_path, monkeypatch):
+    backend = LocalFileStorageBackend(tmp_path)
+    keep = backend.store(b"keep", filename="keep.txt", content_type="text/plain")
+    original_files = {p for p in tmp_path.rglob("*") if p.is_file()}
+    remove = backend.store(b"remove", filename="remove.txt", content_type="text/plain")
+    unlink = Path.unlink
+
+    def refuse_metadata(path, *args, **kwargs):
+        if path.suffix == ".json":
+            raise PermissionError("metadata temporarily busy")
+        return unlink(path, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "unlink", refuse_metadata)
+        with pytest.raises(PermissionError):
+            backend.delete(remove)
+
+    reopened = LocalFileStorageBackend(tmp_path)
+    reopened.delete(remove)
+    with pytest.raises(NotFoundError):
+        reopened.retrieve(remove)
+    assert reopened.retrieve(keep) == b"keep"
+    assert {p for p in tmp_path.rglob("*") if p.is_file()} == original_files
+
+
 def test_local_file_storage_backend_store_stream(tmp_path):
     backend = LocalFileStorageBackend(tmp_path)
     chunks = [b"hello", b"-", b"world"]
@@ -58,7 +84,12 @@ def test_local_file_storage_backend_store_stream(tmp_path):
     )
 
     assert backend.exists(metadata.storage_id) is True
-    assert backend.retrieve(metadata.storage_id) == b"hello-world"
+    pieces = list(backend.iter_chunks(metadata.storage_id, chunk_size=4))
+    assert b"".join(pieces) == b"hello-world"
+    assert all(0 < len(piece) <= 4 for piece in pieces)
+    for invalid_size in (0, -1):
+        with pytest.raises(ValueError):
+            list(backend.iter_chunks(metadata.storage_id, chunk_size=invalid_size))
     assert metadata.size_bytes == len(b"hello-world")
     assert metadata.sha256 == hashlib.sha256(b"hello-world").hexdigest()
 
@@ -95,45 +126,28 @@ def test_local_file_storage_backend_rejects_oversized_stream_and_cleans_temp_fil
     assert [path for path in tmp_path.rglob("*") if path.is_file()] == []
 
 
-@pytest.mark.parametrize("failing_call", ["fsync", "replace"])
-def test_local_file_storage_backend_removes_blob_when_metadata_sidecar_write_fails(
-    tmp_path,
-    monkeypatch: pytest.MonkeyPatch,
-    failing_call: str,
-):
+def test_failed_metadata_save_preserves_existing_files_and_can_be_retried(tmp_path, monkeypatch):
     backend = LocalFileStorageBackend(tmp_path)
-    real_fsync = os.fsync
-    real_replace = os.replace
-    fsync_calls = 0
-    replace_calls = 0
+    fields = {"filename": "blob.bin", "content_type": "application/octet-stream"}
+    previous = backend.store(b"keep", **fields)
+    before = {p: p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()}
 
-    def fsync_failing_on_sidecar(fd):
-        nonlocal fsync_calls
-        fsync_calls += 1
-        if fsync_calls == 2:
-            raise OSError(28, "No space left on device")
-        return real_fsync(fd)
+    replace = os.replace
 
-    def replace_failing_on_sidecar(source, target):
-        nonlocal replace_calls
-        replace_calls += 1
-        if replace_calls == 2:
-            raise OSError(28, "No space left on device")
-        return real_replace(source, target)
+    def disk_full(source, destination):
+        if Path(destination).suffix == ".json":
+            raise OSError(28, "No space left on device", destination)
+        return replace(source, destination)
 
-    if failing_call == "fsync":
-        monkeypatch.setattr("lab_tracker.file_storage.os.fsync", fsync_failing_on_sidecar)
-    else:
-        monkeypatch.setattr("lab_tracker.file_storage.os.replace", replace_failing_on_sidecar)
-
-    with pytest.raises(OSError, match="No space left on device"):
-        backend.store_stream(
-            [b"payload"],
-            filename="blob.bin",
-            content_type="application/octet-stream",
-        )
-
-    assert [path for path in tmp_path.rglob("*") if path.is_file()] == []
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "replace", disk_full)
+        with pytest.raises(OSError, match="No space left on device"):
+            backend.store_stream([b"payload"], **fields)
+    assert {p: p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()} == before
+    retried = backend.store_stream([b"pay", b"load"], **fields)
+    reopened = LocalFileStorageBackend(tmp_path)
+    assert reopened.retrieve(previous) == b"keep"
+    assert reopened.retrieve(retried.storage_id) == b"payload"
 
 
 def test_local_file_storage_backend_uses_env_var_default(tmp_path, monkeypatch):

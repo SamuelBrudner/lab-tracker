@@ -470,7 +470,9 @@ def test_bound_r_plot_reaches_the_project_after_offline_sync(
                 "options(labtracker.autotrack.wait = TRUE); "
                 # A previous plot left its second page beside the new one.
                 'autotrack(FALSE); png("trace02.png"); plot(7); invisible(dev.off()); '
-                'autotrack(); png("trace%02d.png"); plot(1:3); invisible(dev.off())',
+                # An empty device must not attach that old plot to this run.
+                'autotrack(); png("trace02.png"); invisible(dev.off()); '
+                'png("trace%02d.png"); plot(1:3); invisible(dev.off())',
                 env,
                 checkout,
             )
@@ -534,3 +536,56 @@ def test_r_package_testthat_suite_passes(tmp_path: Path, record_testsuite_proper
     ran, skipped = map(int, completed.stdout.splitlines()[-1].split())
     record_testsuite_property("r_tests_ran", ran)
     record_testsuite_property("r_tests_skipped", skipped)
+
+
+@pytest.mark.slow
+@pytest.mark.rscript
+@needs_r
+@posix_only
+def test_background_capture_returns_before_completion_and_shows_one_notice(
+    rprofile: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _setup(capsys, "--yes")
+    # The next top-level R command releases the upload. A blocking save
+    # cannot reach it. R itself runs the task callbacks between commands.
+    fake = tmp_path / "delayed-lt"
+    fake.write_text(
+        """#!/bin/sh
+set -eu
+while [ "$1" != --output ]; do shift; done
+for i in $(seq 1 200); do
+    if [ -e released ]; then
+        cat > "$2.tmp" <<'JSON'
+{
+  "action": "imported",
+  "notices": [
+    "capture complete"
+  ]
+}
+JSON
+        mv "$2.tmp" "$2"
+        touch finished
+        exit 0
+    fi
+    sleep 0.1
+done
+exit 1
+"""
+    )
+    fake.chmod(0o755)
+    result = _run_r(
+        """
+        options(labtracker.autotrack.wait = FALSE)
+        png("async.png")
+        plot(1:3)
+        invisible(dev.off())
+        stopifnot(autotrack_status()$pending == 1L)
+        file.create("released")
+        for (i in 1:200) { if (file.exists("finished")) break; Sys.sleep(0.1) }
+        stopifnot(file.exists("finished"), autotrack_status()$pending == 0L)
+        """,
+        _r_env(tmp_path, rprofile, LAB_TRACKER_LT=str(fake)),
+        tmp_path,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stderr.count("capture complete") == 1

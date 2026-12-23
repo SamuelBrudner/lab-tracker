@@ -10,7 +10,7 @@ import pytest
 
 from lab_tracker_client import autotrack
 from lab_tracker_client.figure import _reset_figure_capture_state_for_tests
-from tests.support.notebook import FakeFigure, FakeShell
+from tests.capture.notebook_helpers import FakeFigure, FakeShell
 
 
 @pytest.fixture

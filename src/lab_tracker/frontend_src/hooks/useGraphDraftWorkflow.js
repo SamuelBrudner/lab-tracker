@@ -784,6 +784,7 @@ function useGraphDraftWorkflow({
     if (!beginCommand("revise")) {
       return false;
     }
+    const generation = loadGenerationRef.current;
     setBusy(true);
     setFlash("", "");
     try {
@@ -802,13 +803,20 @@ function useGraphDraftWorkflow({
         method: "POST",
         token,
       });
+      if (generation !== loadGenerationRef.current) return false;
+      if (nextChangeSet?.change_set_id !== changeSetId || !Array.isArray(nextChangeSet.operations)) {
+        setFlash("", "Could not confirm the revision. Check the draft before retrying.");
+        return false;
+      }
       setChangeSet(nextChangeSet);
       setEditedPayloads({});
       setEditedNotes({});
       setFlash("Draft revised from your feedback.");
       return true;
     } catch (err) {
-      setFlash("", err.message || "Failed to revise graph draft.");
+      if (generation === loadGenerationRef.current) {
+        setFlash("", err.message || "Failed to revise graph draft.");
+      }
       return false;
     } finally {
       endCommand("revise");

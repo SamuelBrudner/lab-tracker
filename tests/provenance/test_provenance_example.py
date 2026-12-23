@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from tests.support.provenance_example import (
+from tests.provenance.example import (
     BASE_URL,
     EXAMPLE_PATH,
     build_example_document,
@@ -17,11 +17,11 @@ _DCTERMS = "http://purl.org/dc/terms/"
 def test_committed_example_matches_the_builder_output():
     assert EXAMPLE_PATH.exists(), (
         "docs/examples/dataset.prov.jsonld is missing; regenerate with "
-        "`uv run python -m tests.support.provenance_example`"
+        "`uv run python -m tests.provenance.example`"
     )
     assert EXAMPLE_PATH.read_text(encoding="utf-8") == render_example(), (
         "docs/examples/dataset.prov.jsonld drifted from the provenance builder; "
-        "regenerate with `uv run python -m tests.support.provenance_example` "
+        "regenerate with `uv run python -m tests.provenance.example` "
         "and review the diff"
     )
 

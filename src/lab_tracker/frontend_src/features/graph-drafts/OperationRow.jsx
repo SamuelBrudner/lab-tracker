@@ -52,9 +52,12 @@ function OperationRow({
   const proposed =
     parsed.text || parsed.raw_content || parsed.label || parsed.prompt || parsed.statement || "";
   const linkType = semanticLinkTargetType(operation);
+  const labelId = React.useId();
   const typedFields = editableStringFields(operation.payload || {});
   return (
     <div
+      role="group"
+      aria-labelledby={`${labelId}-intent ${labelId}-text`}
       aria-current={focused ? "true" : undefined}
       className={`review-proposal${focused ? " focused" : ""}`}
       id={`review-op-${operation.operation_id}`}
@@ -63,8 +66,8 @@ function OperationRow({
       tabIndex={0}
     >
       <div className="review-proposal-body">
-        <p className="review-proposal-intent subtle">{operationIntent(operation)}</p>
-        <p className="review-proposal-text">{proposed || operationTitle(operation)}</p>
+        <p id={`${labelId}-intent`} className="review-proposal-intent subtle">{operationIntent(operation)}</p>
+        <p id={`${labelId}-text`} className="review-proposal-text">{proposed || operationTitle(operation)}</p>
         {operation.rationale ? (
           <p className="review-because">
             <span className="subtle">

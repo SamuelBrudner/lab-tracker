@@ -77,7 +77,7 @@ from .analyses import (
     SQLAlchemyVisualizationRepository,
 )
 from .collections import SQLAlchemyAcquisitionCollectionRepository
-from .common import apply_pagination, substring_pattern, uuid_values
+from .common import apply_pagination, matches_pattern, substring_pattern, uuid_values
 from .core import (
     SQLAlchemyGroupMembershipRepository,
     SQLAlchemyProjectGroupRepository,
@@ -1241,14 +1241,14 @@ class SQLAlchemyLabTrackerRepository:
         project_values = uuid_values(project_ids) if project_ids is not None else None
         question_stmt = select(QuestionModel.project_id).where(
             or_(
-                QuestionModel.text.ilike(pattern, escape="\\"),
-                QuestionModel.hypothesis.ilike(pattern, escape="\\"),
+                matches_pattern(QuestionModel.text, pattern),
+                matches_pattern(QuestionModel.hypothesis, pattern),
             )
         )
         note_stmt = select(NoteModel.project_id).where(
             or_(
-                NoteModel.raw_content.ilike(pattern, escape="\\"),
-                NoteModel.transcribed_text.ilike(pattern, escape="\\"),
+                matches_pattern(NoteModel.raw_content, pattern),
+                matches_pattern(NoteModel.transcribed_text, pattern),
             )
         )
         if project_values is not None:

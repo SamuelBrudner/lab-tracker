@@ -1,52 +1,8 @@
 import { act, renderHook } from "@testing-library/react";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
+import { installMicrophone } from "../test/microphone.js";
 import { useAudioRecorder } from "./useAudioRecorder.js";
-
-class FakeMediaRecorder {
-  static isTypeSupported() {
-    return true;
-  }
-
-  constructor(_stream, options = {}) {
-    this.listeners = {};
-    this.mimeType = options.mimeType || "audio/webm";
-    this.state = "inactive";
-  }
-
-  addEventListener(name, callback) {
-    this.listeners[name] = callback;
-  }
-
-  start() {
-    this.state = "recording";
-  }
-
-  stop() {
-    this.state = "inactive";
-    this.listeners.dataavailable?.({
-      data: new Blob(["voice bytes"], { type: this.mimeType }),
-    });
-    this.listeners.stop?.();
-  }
-}
-
-function installMicrophone({ granted = true } = {}) {
-  const track = { stop: vi.fn() };
-  const getUserMedia = granted
-    ? vi.fn().mockResolvedValue({ getTracks: () => [track] })
-    : vi.fn().mockRejectedValue(new Error("NotAllowedError"));
-  Object.defineProperty(navigator, "mediaDevices", {
-    configurable: true,
-    value: { getUserMedia },
-  });
-  vi.stubGlobal("MediaRecorder", FakeMediaRecorder);
-  return { getUserMedia, track };
-}
-
-afterEach(() => {
-  delete navigator.mediaDevices;
-});
 
 describe("useAudioRecorder", () => {
   it("records, hands the finished audio over as a named File, and releases the microphone", async () => {
@@ -113,6 +69,28 @@ describe("useAudioRecorder", () => {
     expect(result.current.isRecording).toBe(false);
     expect(track.stop).toHaveBeenCalledTimes(1);
     expect(onRecorded).toHaveBeenCalledTimes(1);
+  });
+
+  it("releases a delayed microphone grant after leaving the project", async () => {
+    const { getUserMedia, track } = installMicrophone();
+    const grant = Promise.withResolvers();
+    getUserMedia.mockReturnValueOnce(grant.promise);
+    const onRecorded = vi.fn();
+    const { rerender, result } = renderHook(
+      ({ project }) => useAudioRecorder({ recordingKey: project, onRecorded, setFlash: vi.fn() }),
+      { initialProps: { project: "first" } }
+    );
+
+    const starting = result.current.startRecording();
+    rerender({ project: "second" });
+    await act(async () => {
+      grant.resolve({ getTracks: () => [track] });
+      await starting;
+    });
+
+    expect(result.current.isRecording).toBe(false);
+    expect(track.stop).toHaveBeenCalledOnce();
+    expect(onRecorded).not.toHaveBeenCalled();
   });
 
   it("reports a refused microphone as a permissions problem and stays startable", async () => {

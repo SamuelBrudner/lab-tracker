@@ -97,16 +97,22 @@ describe("service worker update lifecycle", () => {
   it("extends the activation message until skipWaiting settles", async () => {
     vi.useFakeTimers();
     const { listeners, worker } = await loadServiceWorker();
-    const waitUntil = vi.fn();
-
+    const activation = Promise.withResolvers();
+    worker.skipWaiting.mockReturnValue(activation.promise);
+    const settled = vi.fn();
+    const pending = [];
     listeners.message({
       data: { type: "SKIP_WAITING" },
-      waitUntil,
+      waitUntil: promise => pending.push(promise),
     });
 
-    expect(worker.skipWaiting).toHaveBeenCalledTimes(1);
-    expect(waitUntil).toHaveBeenCalledTimes(1);
-    await waitUntil.mock.calls[0][0];
+    expect(worker.skipWaiting).toHaveBeenCalledOnce();
+    const message = Promise.all(pending).then(settled);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(settled).not.toHaveBeenCalled();
+    activation.resolve();
+    await message;
+    expect(settled).toHaveBeenCalledOnce();
   });
 
   it("ignores unknown messages", async () => {
