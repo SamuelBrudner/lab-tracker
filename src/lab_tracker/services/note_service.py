@@ -621,6 +621,8 @@ class NoteService(BaseService):
                 on_provider_call=on_provider_call,
             )
             with self.unit_of_work() as repository:
+                repository.lock_project_references(note.project_id)
+                self.authorization.require_contributor(note.project_id, actor=actor)
                 current = repository.notes.apply_auto_transcription_result(
                     note_id,
                     claim_id=claim_id,
@@ -632,6 +634,7 @@ class NoteService(BaseService):
         except Exception:
             try:
                 with self.unit_of_work() as repository:
+                    repository.lock_project_references(note.project_id)
                     repository.notes.release_auto_transcription_claim(
                         note_id,
                         claim_id=claim_id,
@@ -668,7 +671,17 @@ class NoteService(BaseService):
             transcription_client=transcription_client,
             prompt=prompt,
         )
-        with self.unit_of_work() as repository:
+        # The provider may take minutes. Recheck access and the specific text
+        # being replaced under the edit lock, retaining unrelated note edits.
+        with self._locked_note(note_id, actor=actor) as latest, self.unit_of_work() as repository:
+            if (
+                latest.transcribed_text != note.transcribed_text
+                or latest.metadata.get("transcript_generated_at")
+                != note.metadata.get("transcript_generated_at")
+            ):
+                raise ConflictError(
+                    "Transcript changed while waiting. Review the latest text before retrying."
+                )
             current = repository.notes.apply_transcription_result(
                 note_id,
                 text=text,
@@ -779,8 +792,8 @@ class NoteService(BaseService):
 
     @contextmanager
     def _locked_note(self, note_id: UUID, *, actor: AuthContext | None) -> Iterator[Note]:
-        # Every save replaces all targets, even when only editing text or archiving.
-        # Read them after acquiring the same lock used by target deletion.
+        # A full note save replaces all targets, even for text edits or archiving.
+        # Serialize transcript merges with these saves and target deletion.
         located = self.get_note(note_id)
         self.authorization.require_contributor(located.project_id, actor=actor)
         with self.application_transaction():

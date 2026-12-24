@@ -25,7 +25,7 @@ def test_missing_install_explains_how_to_start(tmp_path):
     for tool in ("dirname", "cat"):
         (tmp_path / tool).symlink_to(shutil.which(tool))
     result = subprocess.run(
-        ["/bin/sh", str(launchers / "Start Lab Tracker.command")],
+        [str(launchers / "Start Lab Tracker.command")],
         cwd=tmp_path,
         env={"PATH": str(tmp_path)},
         text=True,
@@ -36,6 +36,41 @@ def test_missing_install_explains_how_to_start(tmp_path):
     assert result.returncode != 0
     assert "install uv" in result.stdout.lower()
     assert "right-click" in result.stdout.lower()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="macOS shell launcher")
+@pytest.mark.parametrize("with_uv", [False, True], ids=["local-python", "uv"])
+def test_launcher_finds_the_checkout_environment_without_a_global_install(tmp_path, with_uv):
+    root, launchers = _checkout(tmp_path)
+    (tmp_path / "dirname").symlink_to(shutil.which("dirname"))
+    venv.EnvBuilder(with_pip=False, symlinks=True).create(root / ".venv")
+    tools = root / ".venv" / "bin"
+    # The test checkout has a local CLI but no running Lab Tracker server.
+    # Each case provides exactly one usable entry point.
+    command = "local_cli.py" if with_uv else "lab_tracker.py"
+    (root / command).write_text(
+        'import os, sys\nprint(os.getcwd())\nprint(sys.argv[1:])\nsys.exit(23)\n',
+        encoding="utf-8",
+    )
+    if with_uv:
+        uv = shutil.which("uv")
+        if uv is None:
+            pytest.skip("requires uv")
+        (tmp_path / "uv").symlink_to(uv)
+        target = tools / "lab-tracker"
+        target.write_text('#!/bin/sh\nexec .venv/bin/python local_cli.py "$@"\n')
+        target.chmod(0o700)
+
+    result = subprocess.run(
+        [str(launchers / "Start Lab Tracker.command")],
+        cwd=tmp_path,
+        env={"PATH": str(tmp_path), "HOME": str(tmp_path), "UV_OFFLINE": "1"},
+        text=True,
+        capture_output=True,
+        timeout=15,
+    )
+    assert result.returncode == 23, result.stderr
+    assert result.stdout.splitlines() == [str(root.resolve()), "['serve']"]
 
 
 @pytest.mark.parametrize("status", [0, 23])
@@ -64,7 +99,7 @@ def test_native_launcher_serves_from_checkout_and_reports_exit_status(tmp_path, 
         )
         target.chmod(0o700)
         env.update(PATH=str(tmp_path), CHECKOUT=str(root.resolve()))
-        command = ["/bin/sh", str(launchers / "Start Lab Tracker.command")]
+        command = [str(launchers / "Start Lab Tracker.command")]
 
     result = subprocess.run(
         command, cwd=tmp_path, env=env, text=True, input="\n", timeout=15, capture_output=True

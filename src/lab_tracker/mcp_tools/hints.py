@@ -4,7 +4,11 @@ from __future__ import annotations
 
 from uuid import UUID
 
-from lab_tracker.mcp_api_client import JsonObject
+from lab_tracker.mcp_api_client import (
+    GRAPH_NEIGHBORHOOD_ENTITY_TYPE_VALUES,
+    JsonObject,
+    LabTrackerAPIError,
+)
 
 
 def next_action(
@@ -46,6 +50,25 @@ _DECISION_CONTEXT_RECORD_LISTS = (
 )
 
 
+def check_project_scope(payload: JsonObject, project_id: str | None) -> None:
+    """Never return records labelled with a different project from the one requested."""
+    data = payload.get("data")
+    if project_id is None or not isinstance(data, dict):
+        return
+    scope = data.get("scope")
+    scoped_project = scope.get("project") if isinstance(scope, dict) else None
+    expected = _project_uuid(project_id)
+    for record in (data.get("project"), data.get("coverage"), scoped_project):
+        if not isinstance(record, dict) or "project_id" not in record:
+            continue
+        actual = record["project_id"]
+        if actual != project_id and (expected is None or _project_uuid(actual) != expected):
+            raise LabTrackerAPIError(
+                "The response belongs to a different project. Check the project and retry.",
+                code="project_mismatch",
+            )
+
+
 def empty_project_id(overview: JsonObject) -> str | None:
     """The project id when a graph-overview payload shows no records at all.
 
@@ -60,11 +83,15 @@ def empty_project_id(overview: JsonObject) -> str | None:
     counts = data.get("counts")
     coverage = data.get("coverage")
     project = data.get("project")
-    if not (isinstance(counts, dict) and counts and isinstance(coverage, dict)):
+    if not isinstance(counts, dict) or not isinstance(coverage, dict):
+        return None
+    if not counts.keys() >= set(GRAPH_NEIGHBORHOOD_ENTITY_TYPE_VALUES):
+        return None
+    if any(data.get(key) for key in ("open_goals", "open_questions", "recent_nodes")):
         return None
     if not isinstance(project, dict) or "last_capture_at" not in coverage:
         return None
-    if coverage["last_capture_at"] is not None:
+    if coverage["last_capture_at"] is not None or not _project_uuid(coverage.get("project_id")):
         return None
     totals = [count.get("total") if isinstance(count, dict) else None for count in counts.values()]
     if not all(type(total) is int and total == 0 for total in totals):

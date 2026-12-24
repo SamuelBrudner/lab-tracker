@@ -26,6 +26,7 @@ from lab_tracker.mcp_api_client import (
     suppress_unverified_artifact_content,
 )
 from lab_tracker.mcp_tools.hints import (
+    check_project_scope,
     empty_decision_context_project_id,
     next_action,
     with_next_action,
@@ -355,6 +356,7 @@ def lab_tracker_graph_overview(project_id: str) -> JsonObject:
 
     def overview_with_hint(client: Any) -> JsonObject:
         overview: JsonObject = client.graph_overview(project_id)
+        check_project_scope(overview, project_id)
         return with_orientation_hint(overview, overview)
 
     return _read_tool(
@@ -825,11 +827,13 @@ def _decision_context_with_orientation_hint(client: Any, **request: Any) -> Json
     """
 
     packet: JsonObject = client.get_decision_context(**request)
+    check_project_scope(packet, request.get("project_id"))
     project_id = empty_decision_context_project_id(packet)
     if project_id is None:
         return packet
     try:
         overview: JsonObject = client.graph_overview(project_id)
+        check_project_scope(overview, project_id)
     except (LabTrackerAPIError, LabTrackerAPIUnavailableError, httpx.HTTPError):
         return packet
     return with_orientation_hint(packet, overview)

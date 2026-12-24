@@ -2,131 +2,7 @@ import * as React from "react";
 
 import { auth as authGateway } from "../shared/gateways/index.js";
 
-function UsersPage({ token, canManageUsers, setBusy, setFlash }) {
-  const [inviteEmail, setInviteEmail] = React.useState("");
-  const [inviteRole, setInviteRole] = React.useState("editor");
-  const [invitations, setInvitations] = React.useState([]);
-  const [latestInvitation, setLatestInvitation] = React.useState(null);
-  const [users, setUsers] = React.useState([]);
-  const [passwordsByUser, setPasswordsByUser] = React.useState({});
-
-  const refreshUsers = React.useCallback(async () => {
-    if (!canManageUsers) {
-      setUsers([]);
-      return;
-    }
-    try {
-      const { data } = await authGateway.listUsers({ token });
-      setUsers(data);
-    } catch (err) {
-      setUsers([]);
-      setFlash("", err.message || "Failed to load users.");
-    }
-  }, [canManageUsers, setFlash, token]);
-
-  const refreshInvitations = React.useCallback(async () => {
-    if (!canManageUsers) {
-      setInvitations([]);
-      return;
-    }
-    try {
-      const { data } = await authGateway.listInvitations({ token });
-      setInvitations(data);
-    } catch (err) {
-      setInvitations([]);
-      setFlash("", err.message || "Failed to load invitations.");
-    }
-  }, [canManageUsers, setFlash, token]);
-
-  React.useEffect(() => {
-    refreshUsers();
-    refreshInvitations();
-  }, [refreshInvitations, refreshUsers]);
-
-  // Resolves true only when the update was applied, so callers can keep
-  // user input (e.g. a typed replacement password) after a failure.
-  async function updateUser(userId, body, successMessage) {
-    if (!canManageUsers) {
-      return false;
-    }
-    setBusy(true);
-    setFlash("", "");
-    try {
-      await authGateway.updateUser(userId, body, { token });
-      await refreshUsers();
-      setFlash(successMessage);
-      return true;
-    } catch (err) {
-      setFlash("", err.message || "Failed to update user.");
-      return false;
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  async function createInvitation(event) {
-    event.preventDefault();
-    if (!canManageUsers || !inviteEmail.trim()) {
-      setFlash("", "Invite email is required.");
-      return;
-    }
-    setBusy(true);
-    setFlash("", "");
-    try {
-      const invitation = await authGateway.createInvitation(
-        {
-          email: inviteEmail.trim(),
-          role: inviteRole,
-        },
-        { token }
-      );
-      setLatestInvitation(invitation);
-      setInviteEmail("");
-      await refreshInvitations();
-      setFlash("Invitation link created.");
-    } catch (err) {
-      setFlash("", err.message || "Failed to create invitation.");
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  async function revokeInvitation(invitationId) {
-    if (!canManageUsers) {
-      return;
-    }
-    setBusy(true);
-    setFlash("", "");
-    try {
-      await authGateway.revokeInvitation(invitationId, { token });
-      setLatestInvitation((current) =>
-        current?.invitation_id === invitationId ? null : current
-      );
-      await refreshInvitations();
-      setFlash("Invitation revoked.");
-    } catch (err) {
-      setFlash("", err.message || "Failed to revoke invitation.");
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  function updatePasswordDraft(userId, value) {
-    setPasswordsByUser((current) => ({ ...current, [userId]: value }));
-  }
-
-  async function resetPassword(event, userId) {
-    event.preventDefault();
-    const password = String(passwordsByUser[userId] || "");
-    if (!password) {
-      setFlash("", "Password is required.");
-      return;
-    }
-    if (await updateUser(userId, { password }, "Password reset.")) {
-      updatePasswordDraft(userId, "");
-    }
-  }
-
+function UsersPage({ canManageUsers, ...props }) {
   if (!canManageUsers) {
     return (
       <article className="card span-8">
@@ -135,13 +11,143 @@ function UsersPage({ token, canManageUsers, setBusy, setFlash }) {
       </article>
     );
   }
+  // The app already keys the workspace by account. Renewing an admin's
+  // token should leave their unsent drafts in place.
+  return <UserAdministration {...props} />;
+}
+
+// A directory read can finish after a save and its follow-up read. Only the
+// latest list belongs on screen. A failed read can be retried without saving.
+function useDirectory(load, token, label) {
+  const [rows, setRows] = React.useState(null);
+  const [error, setError] = React.useState("");
+  const latest = React.useRef(null);
+
+  const refresh = React.useCallback(async () => {
+    if (!latest.current) return;
+    const request = { token: latest.current.token };
+    latest.current = request;
+    setError("");
+    try {
+      const { data } = await load(request);
+      if (request === latest.current) setRows(data);
+    } catch (err) {
+      if (request !== latest.current) return;
+      setRows(null);
+      setError(err.message || "Please try again.");
+    }
+  }, [load]);
+
+  React.useEffect(() => {
+    latest.current = { token };
+    refresh();
+    return () => { latest.current = null; };
+  }, [refresh, token]);
+
+  const notice = error ? (
+    <p className="warn" role="alert">
+      Could not load {label}. {error}{" "}
+      <button type="button" className="btn-secondary" onClick={refresh}>Retry {label}</button>
+    </p>
+  ) : null;
+  return { rows, refresh, notice };
+}
+
+function UserAdministration({ token, setBusy, setFlash }) {
+  const [inviteEmail, setInviteEmail] = React.useState("");
+  const [inviteRole, setInviteRole] = React.useState("editor");
+  const [latestInvitation, setLatestInvitation] = React.useState(null);
+  const [passwordsByUser, setPasswordsByUser] = React.useState({});
+  const [saving, setSaving] = React.useState(false);
+  const users = useDirectory(authGateway.listUsers, token, "users");
+  const invitations = useDirectory(authGateway.listInvitations, token, "invitations");
+
+  const active = React.useRef(true);
+  React.useEffect(() => {
+    active.current = true;
+    return () => { active.current = false; };
+  }, []);
+
+  async function save(action, success, failure) {
+    if (saving) return;
+    setSaving(true);
+    setBusy(true);
+    setFlash("", "");
+    try {
+      await action();
+      if (active.current) setFlash(success);
+    } catch (err) {
+      if (active.current) setFlash("", err.message || failure);
+    } finally {
+      setSaving(false);
+      setBusy(false);
+    }
+  }
+
+  function updateUser(userId, body, successMessage) {
+    return save(async () => {
+      await authGateway.updateUser(userId, body, { token });
+      if (body.password) {
+        setPasswordsByUser(current => current[userId] === body.password
+          ? { ...current, [userId]: "" }
+          : current);
+      }
+      await users.refresh();
+    }, successMessage, "Failed to update user.");
+  }
+
+  function createInvitation(event) {
+    event.preventDefault();
+    if (!inviteEmail.trim()) {
+      setFlash("", "Invite email is required.");
+      return;
+    }
+    return save(async () => {
+      const invitation = await authGateway.createInvitation(
+        { email: inviteEmail.trim(), role: inviteRole },
+        { token }
+      );
+      if (!invitation.invite_url?.trim()) {
+        setLatestInvitation(null);
+        await invitations.refresh();
+        throw new Error("No invite link was returned. Check the invitations before retrying.");
+      }
+      setLatestInvitation(invitation);
+      setInviteEmail(current => current === inviteEmail ? "" : current);
+      await invitations.refresh();
+    }, "Invitation link created.", "Failed to create invitation.");
+  }
+
+  function revokeInvitation(invitationId) {
+    return save(async () => {
+      await authGateway.revokeInvitation(invitationId, { token });
+      setLatestInvitation((current) =>
+        current?.invitation_id === invitationId ? null : current
+      );
+      await invitations.refresh();
+    }, "Invitation revoked.", "Failed to revoke invitation.");
+  }
+
+  function updatePasswordDraft(userId, value) {
+    setPasswordsByUser((current) => ({ ...current, [userId]: value }));
+  }
+
+  function resetPassword(event, userId) {
+    event.preventDefault();
+    const password = String(passwordsByUser[userId] || "");
+    if (!password) {
+      setFlash("", "Password is required.");
+      return;
+    }
+    return updateUser(userId, { password }, "Password reset.");
+  }
 
   return (
     <article className="card span-8">
       <h2>Users</h2>
       <section className="form invite-panel">
         <h3>Invite by Email</h3>
-        <form className="inline" onSubmit={createInvitation}>
+        <form className="inline" aria-label="Invite by Email" onSubmit={createInvitation}>
           <label>
             Email
             <input
@@ -159,7 +165,7 @@ function UsersPage({ token, canManageUsers, setBusy, setFlash }) {
               <option value="admin">admin</option>
             </select>
           </label>
-          <button className="btn-primary">Create invite</button>
+          <button className="btn-primary" disabled={saving}>Create invite</button>
         </form>
         {latestInvitation ? (
           <div className="invite-result">
@@ -179,9 +185,10 @@ function UsersPage({ token, canManageUsers, setBusy, setFlash }) {
             </a>
           </div>
         ) : null}
-        {invitations.length ? (
+        {invitations.notice}
+        {invitations.rows?.length ? (
           <div className="stack">
-            {invitations.map((invitation) => (
+            {invitations.rows.map((invitation) => (
               <article className="item" key={invitation.invitation_id}>
                 <div className="item-head">
                   <div>
@@ -198,6 +205,7 @@ function UsersPage({ token, canManageUsers, setBusy, setFlash }) {
                   <button
                     className="btn-secondary"
                     type="button"
+                    disabled={saving}
                     onClick={() => revokeInvitation(invitation.invitation_id)}
                   >
                     Revoke invite
@@ -209,7 +217,8 @@ function UsersPage({ token, canManageUsers, setBusy, setFlash }) {
         ) : null}
       </section>
       <div className="stack">
-        {users.map((user) => (
+        {users.notice}
+        {users.rows?.map((user) => (
           <article className="item" key={user.user_id}>
             <div className="item-head">
               <div>
@@ -222,6 +231,7 @@ function UsersPage({ token, canManageUsers, setBusy, setFlash }) {
               <label>
                 Global role
                 <select
+                  disabled={saving}
                   value={user.role}
                   onChange={(event) =>
                     updateUser(user.user_id, { role: event.target.value }, "User role updated.")
@@ -242,12 +252,12 @@ function UsersPage({ token, canManageUsers, setBusy, setFlash }) {
                     autoComplete="new-password"
                   />
                 </label>
-                <button className="btn-secondary">Reset password</button>
+                <button className="btn-secondary" disabled={saving}>Reset password</button>
               </form>
             </div>
           </article>
         ))}
-        {users.length === 0 ? <p className="subtle">No users found.</p> : null}
+        {users.rows?.length === 0 ? <p className="subtle">No users found.</p> : null}
       </div>
     </article>
   );

@@ -43,7 +43,12 @@ from urllib.request import url2pathname
 import httpx
 
 from lab_tracker.file_watch import stable_file_fingerprint
-from lab_tracker_client.redaction import redact_capture_text
+from lab_tracker_client.redaction import (
+    REDACTED,
+    looks_secret_name,
+    redact_artifact,
+    redact_capture_text,
+)
 
 JsonObject = dict[str, Any]
 MetadataScalar = str | int | float | bool
@@ -331,9 +336,11 @@ def report_pipeline_run(
     # Distinct engine IDs can share a long prefix. Keep the full identity when
     # deriving the event key, even if the displayed ID needs shortening.
     engine_run_id = _optional(run.run_id) or _new_run_id(engine)
-    run_id = engine_run_id
-    if len(run_id) > MAX_METADATA_VALUE_CHARS:
-        suffix = "-" + _digest(run_id)[:32]
+    run_id = redact_capture_text(engine_run_id)
+    redacted_id = run_id != engine_run_id
+    if redacted_id or len(run_id) > MAX_METADATA_VALUE_CHARS:
+        # Distinct IDs may look identical once a credential is removed.
+        suffix = "-" + _digest(engine_run_id)[:32]
         run_id = run_id[: MAX_METADATA_VALUE_CHARS - len(suffix)] + suffix
     session_id, session_fields = _session(session, checkout)
     inputs, outputs, counts = _declared_pointers(
@@ -411,7 +418,7 @@ def report_pipeline_run(
             "project_id": resolved_project,
             "question_id": _optional(question_id),
             "dataset_ids": [],
-            "tags": [str(tag) for tag in run.tags if str(tag).strip()],
+            "tags": [redact_capture_text(str(tag)) for tag in run.tags if str(tag).strip()],
             "session_id": session_id,
         },
         artifacts=[*inputs, *outputs],
@@ -425,7 +432,7 @@ def report_pipeline_run(
     )
     result: JsonObject = {
         **base,
-        "run_id": engine_run_id,
+        "run_id": run_id if redacted_id else engine_run_id,
         "project_id": resolved_project,
         "project_source": project_source,
         "input_count": counts["inputs"],
@@ -487,7 +494,22 @@ def _write_event(event: JsonObject, checkout: Path, *, previous_id: str | None) 
                 ):
                     target = previous
     already = target.exists()
-    if not already:
+    if already:
+        # An interrupted or misplaced event is not proof that this run is safe.
+        try:
+            saved = watch.read_event(target)
+        except (OSError, ValueError, TypeError, LTValidationError) as exc:
+            raise LTValidationError(
+                f"Cannot read the prior pipeline event at {target}. "
+                "Run 'lt outbox sync' to isolate damaged events, then report the run again."
+            ) from exc
+        if (
+            saved["capture_id"] != event["capture_id"]
+            or saved["event_id"] not in {event["event_id"], previous_id}
+            or saved["context"]["project_id"] != event["context"]["project_id"]
+        ):
+            raise LTValidationError(f"The event at {target} belongs to a different run or project.")
+    else:
         try:
             target = watch.write_event(event, outbox)
         except OSError as exc:
@@ -510,13 +532,26 @@ def _drain_after_write(
     outbox = target.parent
     sync, sync_error = _drain(outbox, client_factory)
     drained: JsonObject = {"sync": sync}
-    if sync_error or (isinstance(sync, dict) and _event_sync_status(target) != "synced"):
-        cause = sync_error or _event_sync_error(target) or "not synced"
+    if not sync_error and not isinstance(sync, dict):
+        return drained
+    # A drain covers the whole outbox. Use this run's own receipt to tell
+    # the user whether the note is pending or only a draft still needs work.
+    receipt = _event_sync(target)
+    if receipt.get("status") != "synced":
+        cause = sync_error or redact_capture_text(str(receipt.get("last_error") or "not synced"))
         drained["sync_error"] = cause
         _notice_once(
             f"sync:{outbox}",
             f"lab-tracker: pipeline run {run_id} is queued in {outbox} ({cause}); "
             "'lt outbox sync' retries it.",
+        )
+    elif receipt.get("last_draft_error"):
+        cause = redact_capture_text(str(receipt["last_draft_error"]))
+        drained["draft_error"] = cause
+        _notice_once(
+            f"draft:{outbox}",
+            f"lab-tracker: pipeline run {run_id} was saved but its draft failed ({cause}). "
+            "Run 'lt outbox sync' to retry the draft.",
         )
     return drained
 
@@ -676,24 +711,24 @@ def _event_metadata(
         while name in metadata or name in optional:
             # User-supplied fields must not contradict the recorded run.
             name = f"pipeline_extra_{name.removeprefix(METADATA_PREFIX)}"
-        metadata[name] = (
-            redact_capture_text(value)[:MAX_METADATA_VALUE_CHARS]
-            if isinstance(value, str)
-            else value
-        )
+        if looks_secret_name(name):
+            metadata[name] = REDACTED
+        elif isinstance(value, str):
+            metadata[name] = redact_capture_text(value)[:MAX_METADATA_VALUE_CHARS]
+        else:
+            metadata[name] = value
     return metadata
 
 
 def _prebuilt_pointer(item: Mapping[str, Any], *, role: str) -> JsonObject:
-    from lab_tracker_client.gitinfo import sanitize_remote_url
-
-    uri = sanitize_remote_url(str(item.get("uri") or ""))
+    item = redact_artifact({**item, "uri": str(item.get("uri") or "").strip()})
+    uri = item["uri"]
     pointer: JsonObject = {
         "role": role,
         "title": _bounded(str(item.get("title") or uri or "artifact"), 500),
         "kind": str(item.get("kind") or "file"),
         "uri": uri,
-        "summary": _bounded(redact_capture_text(str(item.get("summary") or "")), 500) or "",
+        "summary": _bounded(str(item.get("summary") or ""), 500) or "",
     }
     if item.get("content_hash"):
         pointer["content_hash"] = str(item["content_hash"])
@@ -937,21 +972,13 @@ def _default_client() -> Any:
     return LabTracker.from_env(timeout_seconds=DRAIN_TIMEOUT_SECONDS)
 
 
-def _event_sync_status(path: Path) -> str:
+def _event_sync(path: Path) -> Mapping[str, Any]:
     try:
         payload = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        return ""
+        return {}
     sync = payload.get("sync") if isinstance(payload, Mapping) else None
-    return str(sync.get("status") or "") if isinstance(sync, Mapping) else ""
-
-
-def _event_sync_error(path: Path) -> str:
-    try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
-        return redact_capture_text(str(payload["sync"].get("last_error") or ""))
-    except (OSError, ValueError, KeyError, TypeError, AttributeError):
-        return ""
+    return sync if isinstance(sync, Mapping) else {}
 
 
 def _local_path(text: str, *, base: Path) -> Path:
@@ -989,7 +1016,7 @@ def _timestamp(value: str | None) -> str | None:
     if text is None:
         return None
     instant = run_instant(text)
-    return instant.isoformat() if instant is not None else text[:64]
+    return instant.isoformat() if instant is not None else redact_capture_text(text)[:64]
 
 
 def utc_now() -> str:
@@ -1032,6 +1059,7 @@ def _bounded(value: str | None, limit: int) -> str | None:
     text = _optional(value)
     if text is None:
         return None
+    text = redact_capture_text(text)
     return text if len(text) <= limit else text[: limit - 1] + "…"
 
 

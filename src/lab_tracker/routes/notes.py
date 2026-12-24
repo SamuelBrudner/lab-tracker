@@ -16,7 +16,7 @@ from starlette.responses import Response, StreamingResponse
 from lab_tracker.api import LabTrackerAPI
 from lab_tracker.auth import AuthContext
 from lab_tracker.config import get_settings
-from lab_tracker.errors import NotFoundError, ValidationError
+from lab_tracker.errors import NotFoundError, PermissionDeniedError, ValidationError
 from lab_tracker.graph_drafting import make_graph_draft_client
 from lab_tracker.models import (
     EntityOrigin,
@@ -619,6 +619,8 @@ def _auto_transcribe_uploaded_note(
                 transcription_client=transcription_client,
                 actor=actor,
             )
+    except PermissionDeniedError:
+        _logger.info("Skipped transcription after an access change for note %s.", note_id)
     except Exception:
         _logger.exception(
             "Automatic voice transcription failed for note %s; transcript stays pending.",
