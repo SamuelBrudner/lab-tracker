@@ -250,10 +250,10 @@ def pointer_location(text: str, *, base: Path, root: Path) -> tuple[str, str, Pa
     ):
         from lab_tracker_client.gitinfo import sanitize_remote_url
 
-        uri = sanitize_remote_url(cleaned)
+        uri = redact_capture_text(sanitize_remote_url(cleaned))
         return uri, uri, None
     path = _local_path(cleaned, base=base)
-    return _display_path(path, root), path.as_uri(), path
+    return redact_capture_text(_display_path(path, root)), redact_capture_text(path.as_uri()), path
 
 
 def artifact_pointers(
@@ -336,12 +336,9 @@ def report_pipeline_run(
     # Distinct engine IDs can share a long prefix. Keep the full identity when
     # deriving the event key, even if the displayed ID needs shortening.
     engine_run_id = _optional(run.run_id) or _new_run_id(engine)
-    run_id = redact_capture_text(engine_run_id)
-    redacted_id = run_id != engine_run_id
-    if redacted_id or len(run_id) > MAX_METADATA_VALUE_CHARS:
-        # Distinct IDs may look identical once a credential is removed.
-        suffix = "-" + _digest(engine_run_id)[:32]
-        run_id = run_id[: MAX_METADATA_VALUE_CHARS - len(suffix)] + suffix
+    cleaned_id = redact_capture_text(engine_run_id)
+    redacted_id = cleaned_id != engine_run_id
+    run_id = _bounded_run_id(cleaned_id, engine_run_id)
     session_id, session_fields = _session(session, checkout)
     inputs, outputs, counts = _declared_pointers(
         run,
@@ -437,9 +434,18 @@ def report_pipeline_run(
         "project_source": project_source,
         "input_count": counts["inputs"],
         "output_count": counts["outputs"],
-        **_write_event(event, checkout, previous_id=previous_id),
+        **_write_event(
+            event,
+            checkout,
+            previous_id=previous_id,
+            prior_capture_id=(
+                f"pipeline-{engine}-{_bounded_run_id(engine_run_id, engine_run_id)}"
+                if redacted_id
+                else None
+            ),
+        ),
     }
-    if not drain:
+    if not drain or "event_path" not in result:
         result["sync"] = "skipped"
         return result
     result.update(_drain_after_write(Path(result["event_path"]), run_id, client_factory))
@@ -474,12 +480,18 @@ def _declared_pointers(
     return inputs, outputs, counts
 
 
-def _write_event(event: JsonObject, checkout: Path, *, previous_id: str | None) -> JsonObject:
+def _bounded_run_id(text: str, original: str) -> str:
+    # Distinct IDs may look identical once a credential is removed.
+    if text == original and len(text) <= MAX_METADATA_VALUE_CHARS:
+        return text
+    suffix = "-" + _digest(original)[:32]
+    return text[: MAX_METADATA_VALUE_CHARS - len(suffix)] + suffix
+
+
+def _event_path(event: JsonObject, checkout: Path, outbox: Path, previous_id: str | None) -> Path:
     from lab_tracker_client import watch
     from lab_tracker_client.client import LTValidationError
 
-    config, config_error = _watch_config(checkout)
-    outbox = config.outbox_path()
     target = watch.event_path(event, outbox)
     if previous_id and not target.exists():
         # Older clients used just the folder name. A shared outbox may hold
@@ -492,7 +504,28 @@ def _write_event(event: JsonObject, checkout: Path, *, previous_id: str | None) 
                     prior["source"].get("checkout") == str(checkout)
                     and prior["context"]["project_id"] == event["context"]["project_id"]
                 ):
-                    target = previous
+                    return previous
+    return target
+
+
+def _write_event(
+    event: JsonObject, checkout: Path, *, previous_id: str | None, prior_capture_id: str | None
+) -> JsonObject:
+    from lab_tracker_client import watch
+    from lab_tracker_client.client import LTValidationError
+
+    config, config_error = _watch_config(checkout)
+    outbox = config.outbox_path()
+    target = _event_path(event, checkout, outbox, previous_id)
+    # A pre-redaction client may have used a sensitive ID in its filename.
+    # Never print that path or create a second report for the same run.
+    if prior_capture_id and prior_capture_id != event["capture_id"] and not target.exists():
+        prior = _event_path(
+            {**event, "capture_id": prior_capture_id}, checkout, outbox, previous_id
+        )
+        if prior.exists():
+            target = prior
+            event = {**event, "capture_id": prior_capture_id}
     already = target.exists()
     if already:
         # An interrupted or misplaced event is not proof that this run is safe.
@@ -500,7 +533,7 @@ def _write_event(event: JsonObject, checkout: Path, *, previous_id: str | None) 
             saved = watch.read_event(target)
         except (OSError, ValueError, TypeError, LTValidationError) as exc:
             raise LTValidationError(
-                f"Cannot read the prior pipeline event at {target}. "
+                f"Cannot read the prior pipeline event in {outbox}. "
                 "Run 'lt outbox sync' to isolate damaged events, then report the run again."
             ) from exc
         if (
@@ -508,7 +541,11 @@ def _write_event(event: JsonObject, checkout: Path, *, previous_id: str | None) 
             or saved["event_id"] not in {event["event_id"], previous_id}
             or saved["context"]["project_id"] != event["context"]["project_id"]
         ):
-            raise LTValidationError(f"The event at {target} belongs to a different run or project.")
+            raise LTValidationError("The saved event belongs to a different run or project.")
+        if watch.pipeline_needs_review(saved):
+            if saved["sync"].get("note_id"):
+                return {"action": "already_captured", "outbox": str(outbox)}
+            raise LTValidationError(watch.PIPELINE_CREDENTIAL_WARNING)
     else:
         try:
             target = watch.write_event(event, outbox)
@@ -722,7 +759,7 @@ def _event_metadata(
 
 def _prebuilt_pointer(item: Mapping[str, Any], *, role: str) -> JsonObject:
     item = redact_artifact({**item, "uri": str(item.get("uri") or "").strip()})
-    uri = item["uri"]
+    uri = redact_capture_text(item["uri"])
     pointer: JsonObject = {
         "role": role,
         "title": _bounded(str(item.get("title") or uri or "artifact"), 500),
@@ -804,7 +841,9 @@ def _log_excerpt(logs: Sequence[str | Path], error_text: str | None, *, base: Pa
         except OSError:
             continue
         if text:
-            chunks.append(f"==> {path.name} (last {len(text)} characters) <==\n{text}")
+            chunks.append(
+                f"==> {redact_capture_text(path.name)} (last {len(text)} characters) <==\n{text}"
+            )
             remaining -= len(text)
     return "\n\n".join(chunks)
 

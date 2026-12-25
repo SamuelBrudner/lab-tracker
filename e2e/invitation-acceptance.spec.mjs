@@ -48,6 +48,13 @@ test("an invitation accepts one account without exposing its token in requests",
   ).toBeVisible();
 });
 
+function invitationRow(page, email) {
+  return page.getByRole("article").filter({
+    has: page.getByText(email, { exact: true }),
+    hasNot: page.getByRole("heading", { name: "Users" }),
+  });
+}
+
 test("a slow invite leaves the next address and role ready to send", async ({
   page, request,
 }, info) => {
@@ -89,11 +96,39 @@ test("a slow invite leaves the next address and role ready to send", async ({
   await expect(link).toHaveValue(/#invite=linv_/);
   await page.reload();
   for (const [email, expected] of [[first, "editor"], [second, "viewer"]]) {
-    const row = page.getByRole("article").filter({
-      has: page.getByText(email, { exact: true }),
-      hasNot: page.getByRole("heading", { name: "Users" }),
-    });
+    const row = invitationRow(page, email);
     await expect(row.getByText("pending")).toBeVisible();
     await expect(row.getByText(new RegExp(`^${expected} · expires`))).toBeVisible();
   }
+});
+
+test("an admin can revoke a saved invitation when its reply was lost", async ({
+  page, request,
+}, info) => {
+  const initialList = page.waitForResponse(response =>
+    new URL(response.url()).pathname === "/auth/invitations" && response.request().method() === "GET"
+  );
+  await ownerSession(page, request, "/app/users");
+  expect((await initialList).status()).toBe(200);
+  const email = `lost-${info.repeatEachIndex}-${info.retry}@example.org`;
+  const address = page.getByLabel("Email", { exact: true });
+  const row = invitationRow(page, email);
+  await page.route(url => url.pathname === "/auth/invitations", async route => {
+    if (route.request().method() !== "POST") return route.continue();
+    const response = await route.fetch();
+    await expect(response).toBeOK();
+    await route.abort("connectionreset");
+  });
+
+  await address.fill(email);
+  await page.getByRole("button", { name: "Create invite" }).click();
+  await expect(row.getByText("pending")).toBeVisible();
+  await expect(page.getByText(/check the invitations before retrying/i)).toBeVisible();
+  await expect(address).toHaveValue(email);
+  await expect(page.getByLabel("Invite link")).toHaveCount(0);
+  await row.getByRole("button", { name: "Revoke invite" }).click();
+  await expect(row.getByText("revoked")).toBeVisible();
+  await page.reload();
+  await expect(row.getByText("revoked")).toBeVisible();
+  await expect(row).toHaveCount(1);
 });

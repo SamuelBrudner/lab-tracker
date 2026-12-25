@@ -18,7 +18,12 @@ function Admin({ token = "admin-token", canManageUsers = true }) {
 }
 
 describe("UsersPage invitations", () => {
-  function renderInvites({ link = "https://lab.example.org/app/#invite=signed-token", delay } = {}) {
+  function renderInvites({
+    link = "https://lab.example.org/app/#invite=signed-token",
+    delay,
+    revokeFailure,
+    afterIssue = "pending",
+  } = {}) {
     const issued = [];
     const invitationId = "11111111-1111-4111-8111-111111111111";
     let invitation;
@@ -47,25 +52,38 @@ describe("UsersPage invitations", () => {
             status: "pending",
           };
           issued.push(invitation.email);
-          return apiResponse({
+          const result = apiResponse({
             ...invitation,
             invite_url: link,
             mailto_url: "mailto:member%40example.org?subject=Lab%20Tracker%20invitation",
           }, 201);
+          invitation = { ...invitation, status: afterIssue };
+          return result;
         },
       },
       {
         match: `/auth/invitations/${invitationId}`,
         method: "DELETE",
         response: () => {
+          if (invitation.status === "consumed") {
+            return errorResponse("Consumed invitations cannot be revoked.", 422);
+          }
+          if (revokeFailure === "request") throw new TypeError("Network unavailable");
           invitation = { ...invitation, status: "revoked", revoked_at: "2026-06-16T12:01:00Z" };
+          if (revokeFailure === "reply") throw new TypeError("Network unavailable");
           return apiResponse(invitation);
         },
       },
     ]);
 
-    render(<Admin />);
-    return issued;
+    const page = render(<Admin />);
+    return {
+      issued,
+      rerender: page.rerender,
+      changeStatus(status) {
+        invitation = { ...invitation, status };
+      },
+    };
   }
 
   it("creates an email-ready link and clears it when the invitation is revoked", async () => {
@@ -99,7 +117,7 @@ describe("UsersPage invitations", () => {
 
   it("issues only one link when the admin clicks twice before the reply", async () => {
     const reply = Promise.withResolvers();
-    const issued = renderInvites({ delay: reply.promise });
+    const { issued } = renderInvites({ delay: reply.promise });
     const button = screen.getByRole("button", { name: "Create invite" });
     fireEvent.change(screen.getByLabelText("Email"), { target: { value: "new@example.org" } });
     fireEvent.click(button);
@@ -107,6 +125,69 @@ describe("UsersPage invitations", () => {
     reply.resolve();
     expect(await screen.findByLabelText("Invite link")).toBeVisible();
     expect(issued).toEqual(["new@example.org"]);
+  });
+
+  async function issueInvite(options) {
+    const directory = renderInvites(options);
+    fireEvent.change(screen.getByLabelText("Email"), { target: { value: "member@example.org" } });
+    fireEvent.click(screen.getByRole("button", { name: "Create invite" }));
+    expect(await screen.findByText("Invitation link created.")).toBeVisible();
+    expect(screen.getByLabelText("Invite link")).toBeVisible();
+    return directory;
+  }
+
+  it("keeps the address when a second admin revokes the invitation before the reply", async () => {
+    renderInvites({ afterIssue: "revoked" });
+    const email = screen.getByLabelText("Email");
+    fireEvent.change(email, { target: { value: "member@example.org" } });
+    fireEvent.click(screen.getByRole("button", { name: "Create invite" }));
+
+    expect(await screen.findByText("revoked")).toBeVisible();
+    expect(screen.getByRole("status")).toHaveTextContent(/no longer pending/i);
+    expect(screen.queryByLabelText("Invite link")).not.toBeInTheDocument();
+    expect(email).toHaveValue("member@example.org");
+  });
+
+  it("withdraws the link after a refresh shows another admin revoked the invite", async () => {
+    const directory = await issueInvite();
+    directory.changeStatus("revoked");
+    directory.rerender(<Admin token="renewed-admin-token" />);
+
+    expect(await screen.findByText("revoked")).toBeVisible();
+    expect(screen.queryByLabelText("Invite link")).not.toBeInTheDocument();
+    expect(screen.queryByRole("link", { name: "Email invite" })).not.toBeInTheDocument();
+  });
+
+  it("shows the invite was used when acceptance wins a race with revocation", async () => {
+    const directory = await issueInvite();
+    directory.changeStatus("consumed");
+    fireEvent.click(screen.getByRole("button", { name: "Revoke invite" }));
+
+    expect(await screen.findByText("Consumed invitations cannot be revoked.")).toBeVisible();
+    expect(screen.getByText("consumed")).toBeVisible();
+    expect(screen.queryByRole("button", { name: "Revoke invite" })).not.toBeInTheDocument();
+    expect(screen.queryByLabelText("Invite link")).not.toBeInTheDocument();
+    expect(screen.queryByRole("link", { name: "Email invite" })).not.toBeInTheDocument();
+  });
+
+  it("shows the saved revocation when the reply was lost", async () => {
+    await issueInvite({ revokeFailure: "reply" });
+    fireEvent.click(screen.getByRole("button", { name: "Revoke invite" }));
+
+    expect(await screen.findByText("revoked")).toBeVisible();
+    expect(screen.getByRole("status")).toHaveTextContent("Invitation revoked.");
+    expect(screen.queryByLabelText("Invite link")).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Revoke invite" })).not.toBeInTheDocument();
+  });
+
+  it("keeps a pending invitation usable when the revoke never arrived", async () => {
+    await issueInvite({ revokeFailure: "request" });
+    fireEvent.click(screen.getByRole("button", { name: "Revoke invite" }));
+
+    expect(await screen.findByText("Network unavailable")).toBeVisible();
+    expect(screen.getByText("pending")).toBeVisible();
+    expect(screen.getByLabelText("Invite link")).toBeVisible();
+    expect(screen.getByRole("button", { name: "Revoke invite" })).toBeEnabled();
   });
 
   it("lets the admin revoke an invitation that arrived without a usable link", async () => {

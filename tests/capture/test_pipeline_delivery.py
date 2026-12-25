@@ -167,3 +167,92 @@ def test_a_different_projects_queue_file_cannot_stand_in_for_a_run(delivery):
     assert target.read_bytes() == foreign_report
     with options["client_factory"]() as tracker:
         assert tracker.list_notes(project_id=options["project_id"]) == []
+
+
+@pytest.mark.parametrize("delivered", [False, True], ids=["offline", "saved"])
+def test_retry_recognizes_a_run_id_now_known_to_contain_a_secret(
+    delivery, monkeypatch, delivered, capsys
+):
+    options, _ = delivery
+    secret = "example-private-value"
+    run = PipelineRun(run_id=f"batch-{secret}")
+    # Mimic an old client that did not know the value was a credential.
+    original = report_pipeline_run(run, drain=delivered, **options)
+    path = Path(original["event_path"])
+    before = path.read_bytes()
+    monkeypatch.setenv("LAB_TRACKER_ACCESS_TOKEN", secret)
+
+    replay = capture_pipeline_run(run, **options)
+    assert replay["action"] == ("already_captured" if delivered else "failed")
+    if not delivered:
+        assert "credential" in replay["error"]
+    assert secret not in json.dumps(replay) + capsys.readouterr().err
+    assert path.read_bytes() == before
+    assert watch.list_event_files(path.parent) == [path]
+    with options["client_factory"]() as tracker:
+        assert len(tracker.list_notes(project_id=options["project_id"])) == int(delivered)
+
+
+def test_an_unrelated_pipeline_does_not_upload_old_credentials(delivery, monkeypatch):
+    options, read = delivery
+    secret = "example-private-value"
+    old = report_pipeline_run(PipelineRun(run_id=secret), drain=False, **options)
+    path = Path(old["event_path"])
+    before = path.read_bytes()
+    monkeypatch.setenv("LAB_TRACKER_ACCESS_TOKEN", secret)
+
+    new = report_pipeline_run(PipelineRun(run_id="current?token=demo-secret"), **options)
+    assert "sync_error" not in new
+    assert secret not in json.dumps(new)
+    assert "credential" in new["sync"]["errors"][0]["error"]
+    assert secret not in json.dumps(watch.outbox_status(path.parent))
+    assert path.read_bytes() == before
+    _, body = read()
+    assert "current" in body
+    assert secret not in body and "demo-secret" not in body
+
+
+def test_declared_files_and_log_names_do_not_publish_credentials(delivery, tmp_path, monkeypatch):
+    options, read = delivery
+    secret = "example-private-value"
+    monkeypatch.setenv("LAB_TRACKER_ACCESS_TOKEN", secret)
+    log = tmp_path / f"quality-{secret}.log"
+    log.write_text("QC complete", encoding="utf-8")
+    run = PipelineRun(
+        run_id="analysis",
+        inputs=[log.name, f"https://host.example/{secret}/raw.csv"],
+        logs=[log],
+    )
+    reported = report_pipeline_run(run, **options)
+    _, body = read()
+    assert "QC complete" in body
+    assert "sha256:" in body
+    assert "raw.csv" in body
+    assert secret not in body
+    assert secret not in Path(reported["event_path"]).read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("field", ["label", "metadata", "tags", "summary", "inputs", "logs"])
+def test_a_credential_hold_leaves_the_next_upload_slot_free(delivery, monkeypatch, field):
+    options, read = delivery
+    secret = "example-private-value"
+    log = Path(f"qc-{secret}.log")
+    log.write_text("QC results", encoding="utf-8")
+    fields = {
+        "tags": [secret],
+        "metadata": {"experiment": secret},
+        "inputs": [{"title": secret, "uri": "https://host.example/qc"}],
+        "logs": [log],
+    }
+    original = PipelineRun(run_id="a", **{field: fields.get(field, secret)})
+    old = report_pipeline_run(original, drain=False, **options)
+    path = Path(old["event_path"])
+    before = path.read_bytes()
+    monkeypatch.setenv("LAB_TRACKER_ACCESS_TOKEN", secret)
+    report_pipeline_run(PipelineRun(run_id="z-token", summary="safe run"), drain=False, **options)
+    with options["client_factory"]() as tracker:
+        result = watch.sync_outbox_path(tracker, path.parent, limit=1)
+    _, body = read()
+    assert "safe run" in body
+    assert "credential" in result["errors"][0]["error"]
+    assert path.read_bytes() == before

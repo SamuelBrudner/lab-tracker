@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 from uuid import UUID
 
 from lab_tracker.mcp_api_client import (
@@ -50,23 +51,73 @@ _DECISION_CONTEXT_RECORD_LISTS = (
 )
 
 
-def check_project_scope(payload: JsonObject, project_id: str | None) -> None:
-    """Never return records labelled with a different project from the one requested."""
-    data = payload.get("data")
-    if project_id is None or not isinstance(data, dict):
+def _project_labels(data: object) -> Iterator[object]:
+    """Only inspect protocol fields. A note's own metadata can refer to other studies."""
+    if isinstance(data, list):
+        for record in data:
+            if isinstance(record, dict) and "project_id" in record:
+                yield record["project_id"]
+        return
+    if not isinstance(data, dict):
         return
     scope = data.get("scope")
-    scoped_project = scope.get("project") if isinstance(scope, dict) else None
-    expected = _project_uuid(project_id)
-    for record in (data.get("project"), data.get("coverage"), scoped_project):
-        if not isinstance(record, dict) or "project_id" not in record:
-            continue
-        actual = record["project_id"]
-        if actual != project_id and (expected is None or _project_uuid(actual) != expected):
+    project = scope.get("project") if isinstance(scope, dict) else None
+    writes = data.get("write_front_door")
+    target = writes.get("resolved_scope") if isinstance(writes, dict) else None
+    for record in (data, project, data.get("project"), data.get("coverage"), target):
+        if isinstance(record, dict) and "project_id" in record:
+            yield record["project_id"]
+    if isinstance(target, dict):
+        ref = target.get("project")
+        if isinstance(ref, dict) and "entity_id" in ref:
+            yield ref["entity_id"]
+    for name in _DECISION_CONTEXT_RECORD_LISTS:
+        records = data.get(name)
+        if isinstance(records, list):
+            yield from _project_labels(records)
+
+
+def check_project_scope(payload: JsonObject, project_id: str | None) -> None:
+    """Keep records and suggested writes in the requested or search-resolved project."""
+    expected = _project_uuid(project_id) or project_id
+    for value in _project_labels(payload.get("data")):
+        actual = _project_uuid(value) or value
+        if expected is None:
+            expected = actual
+        if not isinstance(actual, str) or not actual or actual != expected:
             raise LabTrackerAPIError(
                 "The response belongs to a different project. Check the project and retry.",
                 code="project_mismatch",
             )
+
+
+def _has_review_activity(coverage: object) -> bool:
+    if not isinstance(coverage, dict):
+        return False
+    return coverage.get("last_capture_at") is not None or any(
+        coverage.get(key)
+        for key in (
+            "oldest_unreviewed_at",
+            "unreviewed_count",
+            "unplaced_count",
+            "archived_unreviewed_count",
+            "pending_change_sets",
+            "open_clarification_requests",
+        )
+    )
+
+
+def _empty_count(count: object) -> bool:
+    if not isinstance(count, dict):
+        return False
+    total = count.get("total")
+    statuses = count.get("by_status", {})
+    return (
+        type(total) is int
+        and total == 0
+        and isinstance(statuses, dict)
+        and all(type(n) is int and n == 0 for n in statuses.values())
+    )
 
 
 def empty_project_id(overview: JsonObject) -> str | None:
@@ -91,10 +142,11 @@ def empty_project_id(overview: JsonObject) -> str | None:
         return None
     if not isinstance(project, dict) or "last_capture_at" not in coverage:
         return None
-    if coverage["last_capture_at"] is not None or not _project_uuid(coverage.get("project_id")):
+    if _has_review_activity(coverage):
         return None
-    totals = [count.get("total") if isinstance(count, dict) else None for count in counts.values()]
-    if not all(type(total) is int and total == 0 for total in totals):
+    if not _project_uuid(coverage.get("project_id")):
+        return None
+    if not all(_empty_count(count) for count in counts.values()):
         return None
     return _project_uuid(project.get("project_id"))
 
@@ -114,7 +166,13 @@ def empty_decision_context_project_id(payload: JsonObject) -> str | None:
         if not isinstance(records, list) or records:
             return None
     scope = data.get("scope")
-    project = scope.get("project") if isinstance(scope, dict) else None
+    if (
+        not isinstance(scope, dict)
+        or scope.get("anchors")
+        or _has_review_activity(data.get("coverage"))
+    ):
+        return None
+    project = scope.get("project")
     return _project_uuid(project.get("project_id") if isinstance(project, dict) else None)
 
 

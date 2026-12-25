@@ -18,7 +18,7 @@ function UsersPage({ canManageUsers, ...props }) {
 
 // A directory read can finish after a save and its follow-up read. Only the
 // latest list belongs on screen. A failed read can be retried without saving.
-function useDirectory(load, token, label) {
+function useDirectory(load, token, label, onLoaded) {
   const [rows, setRows] = React.useState(null);
   const [error, setError] = React.useState("");
   const latest = React.useRef(null);
@@ -30,13 +30,16 @@ function useDirectory(load, token, label) {
     setError("");
     try {
       const { data } = await load(request);
-      if (request === latest.current) setRows(data);
+      if (request !== latest.current) return;
+      setRows(data);
+      onLoaded?.(data);
+      return data;
     } catch (err) {
       if (request !== latest.current) return;
       setRows(null);
       setError(err.message || "Please try again.");
     }
-  }, [load]);
+  }, [load, onLoaded]);
 
   React.useEffect(() => {
     latest.current = { token };
@@ -53,6 +56,10 @@ function useDirectory(load, token, label) {
   return { rows, refresh, notice };
 }
 
+function inviteStatus(rows, id) {
+  return rows?.find(row => row.invitation_id === id)?.status;
+}
+
 function UserAdministration({ token, setBusy, setFlash }) {
   const [inviteEmail, setInviteEmail] = React.useState("");
   const [inviteRole, setInviteRole] = React.useState("editor");
@@ -60,7 +67,13 @@ function UserAdministration({ token, setBusy, setFlash }) {
   const [passwordsByUser, setPasswordsByUser] = React.useState({});
   const [saving, setSaving] = React.useState(false);
   const users = useDirectory(authGateway.listUsers, token, "users");
-  const invitations = useDirectory(authGateway.listInvitations, token, "invitations");
+  // A recipient or a second admin may already have used or revoked the link.
+  const reconcileLink = React.useCallback(rows => {
+    setLatestInvitation(current =>
+      current && inviteStatus(rows, current.invitation_id) === "pending" ? current : null
+    );
+  }, []);
+  const invitations = useDirectory(authGateway.listInvitations, token, "invitations", reconcileLink);
 
   const active = React.useRef(true);
   React.useEffect(() => {
@@ -103,24 +116,43 @@ function UserAdministration({ token, setBusy, setFlash }) {
       return;
     }
     return save(async () => {
-      const invitation = await authGateway.createInvitation(
-        { email: inviteEmail.trim(), role: inviteRole },
-        { token }
-      );
+      let invitation;
+      try {
+        invitation = await authGateway.createInvitation(
+          { email: inviteEmail.trim(), role: inviteRole },
+          { token }
+        );
+      } catch (err) {
+        if (err.status >= 400 && err.status < 500) throw err;
+        // A lost reply can leave a valid grant without its one-time link.
+        // Show the updated list so it can be revoked before another submit.
+        await invitations.refresh();
+        throw new Error("Could not confirm the invite. Check the invitations before retrying.", {
+          cause: err,
+        });
+      }
+      const rows = await invitations.refresh();
+      if (rows && inviteStatus(rows, invitation.invitation_id) !== "pending") {
+        throw new Error("This invitation is no longer pending. Check the invitations before retrying.");
+      }
       if (!invitation.invite_url?.trim()) {
         setLatestInvitation(null);
-        await invitations.refresh();
         throw new Error("No invite link was returned. Check the invitations before retrying.");
       }
       setLatestInvitation(invitation);
       setInviteEmail(current => current === inviteEmail ? "" : current);
-      await invitations.refresh();
     }, "Invitation link created.", "Failed to create invitation.");
   }
 
   function revokeInvitation(invitationId) {
     return save(async () => {
-      await authGateway.revokeInvitation(invitationId, { token });
+      try {
+        await authGateway.revokeInvitation(invitationId, { token });
+      } catch (err) {
+        const rows = await invitations.refresh();
+        if (inviteStatus(rows, invitationId) !== "revoked") throw err;
+        return;
+      }
       setLatestInvitation((current) =>
         current?.invitation_id === invitationId ? null : current
       );

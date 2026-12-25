@@ -60,7 +60,12 @@ from lab_tracker_client.client import (
 )
 from lab_tracker_client.evidence_index import outbox_note_index
 from lab_tracker_client.format_sniffers import watch_format_fields
-from lab_tracker_client.redaction import redact_artifact, redact_capture_text
+from lab_tracker_client.redaction import (
+    REDACTED,
+    looks_secret_name,
+    redact_artifact,
+    redact_capture_text,
+)
 from lab_tracker_client.session_context import (
     find_session_link_code,
     read_active_session,
@@ -938,6 +943,44 @@ def list_event_files(outbox: str | Path) -> list[Path]:
     return _outbox.list_event_files(outbox)
 
 
+PIPELINE_CREDENTIAL_WARNING = (
+    "A prior pipeline report may contain a credential. Move it out of the queue "
+    "for private review, then report the run again."
+)
+
+
+def pipeline_needs_review(event: JsonObject) -> bool:
+    """Older pipeline clients saved raw IDs, tags and reviewer fields."""
+    if event["capture_kind"] != "pipeline_run":
+        return False
+    metadata = event["payload"].get("metadata")
+    if not isinstance(metadata, Mapping):
+        return False
+    if any(looks_secret_name(key) and value != REDACTED for key, value in metadata.items()):
+        return True
+    # A watch event renders cached Markdown. Its raw text can still hold a
+    # log filename or pointer title that was scrubbed on the structured copy.
+    # The generated heading joins the run ID and status with a colon. A
+    # harmless ID such as "z-token" would look like a credential assignment.
+    # Check the ID and label separately in the original metadata.
+    body = str(event["payload"].get("body") or "")
+    fields = [
+        *metadata.values(),
+        *event["context"]["tags"],
+        event["payload"].get("summary"),
+        body.removeprefix(f"# {event['payload'].get('title')}\n"),
+    ]
+    for value in fields:
+        if not isinstance(value, str):
+            continue
+        # End a masked query before its generated ID suffix or Markdown
+        # punctuation. Otherwise a second pass can mistake those for a secret.
+        value = value.replace(REDACTED, REDACTED + " ")
+        if redact_capture_text(value) != value:
+            return True
+    return False
+
+
 def outbox_status(outbox: str | Path) -> JsonObject:
     events: list[JsonObject] = []
     counts: dict[str, int] = {}
@@ -952,12 +995,13 @@ def outbox_status(outbox: str | Path) -> JsonObject:
             )
             continue
         status = str(event.get("sync", {}).get("status") or "pending")
+        held = pipeline_needs_review(event)
         counts[status] = counts.get(status, 0) + 1
         events.append(
             {
-                "path": str(path),
+                "path": str(path.parent if held else path),
                 "event_id": event["event_id"],
-                "capture_id": event["capture_id"],
+                "capture_id": REDACTED if held else event["capture_id"],
                 "capture_kind": event["capture_kind"],
                 "sink": event["sink"],
                 "project_id": event["context"].get("project_id"),
@@ -966,7 +1010,11 @@ def outbox_status(outbox: str | Path) -> JsonObject:
                 "note_id": event.get("sync", {}).get("note_id"),
                 "output_id": event.get("sync", {}).get("output_id"),
                 "change_set_id": event.get("sync", {}).get("change_set_id"),
-                "last_error": event.get("sync", {}).get("last_error"),
+                "last_error": (
+                    PIPELINE_CREDENTIAL_WARNING
+                    if held and not event["sync"].get("note_id")
+                    else event["sync"].get("last_error")
+                ),
             }
         )
     return {
@@ -1207,6 +1255,8 @@ def sync_outbox_path(
         default_project_id = resolve_default_project_id(checkout_root_for_outbox(outbox), client)
 
     def _is_actionable(event: JsonObject) -> bool:
+        if pipeline_needs_review(event):
+            return False
         sync = event.get("sync", {})
         if event_not_due(event) and not sync.get("note_id"):
             return False
@@ -1232,6 +1282,17 @@ def sync_outbox_path(
 
     def _skipped(path: Path, event: JsonObject) -> JsonObject:
         sync = event.get("sync", {})
+        if pipeline_needs_review(event):
+            # The old filename itself may contain a credential.
+            return WatchSyncResult(
+                action="skipped",
+                path=str(path.parent),
+                event_id=event["event_id"],
+                capture_id=REDACTED,
+                sink=event["sink"],
+                note_id=sync.get("note_id"),
+                error="" if sync.get("note_id") else PIPELINE_CREDENTIAL_WARNING,
+            ).to_dict()
         return WatchSyncResult(
             action="skipped",
             path=str(path),
