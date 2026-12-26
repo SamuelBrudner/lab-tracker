@@ -438,6 +438,7 @@ def report_pipeline_run(
             event,
             checkout,
             previous_id=previous_id,
+            engine_run_id=engine_run_id,
             prior_capture_id=(
                 f"pipeline-{engine}-{_bounded_run_id(engine_run_id, engine_run_id)}"
                 if redacted_id
@@ -448,7 +449,7 @@ def report_pipeline_run(
     if not drain or "event_path" not in result:
         result["sync"] = "skipped"
         return result
-    result.update(_drain_after_write(Path(result["event_path"]), run_id, client_factory))
+    result.update(_drain_after_write(Path(result["event_path"]), result["run_id"], client_factory))
     return result
 
 
@@ -508,8 +509,37 @@ def _event_path(event: JsonObject, checkout: Path, outbox: Path, previous_id: st
     return target
 
 
+def _prior_masked_id(event: JsonObject, outbox: Path, engine_run_id: str) -> str | None:
+    from lab_tracker_client import watch
+    from lab_tracker_client.client import LTValidationError
+
+    # Both the event key and the clipped ID suffix use the original engine
+    # ID, regardless of which credentials the client currently knows.
+    suffix = "-" + _digest(engine_run_id)[:32]
+    for path in outbox.glob(f"*.{event['event_id']}.*json"):
+        with suppress(OSError, ValueError, TypeError, LTValidationError):
+            prior = watch.read_event(path)
+            prior_id = str(prior["capture_id"])
+            if (
+                prior["event_id"] == event["event_id"]
+                and prior["context"]["project_id"] == event["context"]["project_id"]
+                and prior["capture_kind"] == PIPELINE_CAPTURE_KIND
+                and prior_id.startswith(f"pipeline-{event['source']['engine']}-")
+                and prior_id.endswith(suffix)
+                and REDACTED in prior_id
+                and watch.event_path(prior, outbox) == path
+            ):
+                return prior_id
+    return None
+
+
 def _write_event(
-    event: JsonObject, checkout: Path, *, previous_id: str | None, prior_capture_id: str | None
+    event: JsonObject,
+    checkout: Path,
+    *,
+    previous_id: str | None,
+    engine_run_id: str,
+    prior_capture_id: str | None,
 ) -> JsonObject:
     from lab_tracker_client import watch
     from lab_tracker_client.client import LTValidationError
@@ -526,7 +556,21 @@ def _write_event(
         if prior.exists():
             target = prior
             event = {**event, "capture_id": prior_capture_id}
-    already = target.exists()
+    # A token may no longer be known after rotation. Recover the masked
+    # report before writing or returning the now unmasked ID.
+    masked_id = None
+    if not target.exists():
+        masked_id = _prior_masked_id(event, outbox, engine_run_id)
+        if masked_id:
+            event = {**event, "capture_id": masked_id}
+            target = watch.event_path(event, outbox)
+    already = masked_id is not None or target.exists()
+    written: JsonObject = {
+        "action": "already_captured" if already else "captured",
+        "outbox": str(outbox),
+    }
+    if masked_id:
+        written["run_id"] = masked_id.removeprefix(f"pipeline-{event['source']['engine']}-")
     if already:
         # An interrupted or misplaced event is not proof that this run is safe.
         try:
@@ -544,7 +588,7 @@ def _write_event(
             raise LTValidationError("The saved event belongs to a different run or project.")
         if watch.pipeline_needs_review(saved):
             if saved["sync"].get("note_id"):
-                return {"action": "already_captured", "outbox": str(outbox)}
+                return written
             raise LTValidationError(watch.PIPELINE_CREDENTIAL_WARNING)
     else:
         try:
@@ -553,11 +597,7 @@ def _write_event(
             raise LTValidationError(
                 f"could not write the pipeline event to {outbox}: {exc}"
             ) from exc
-    written: JsonObject = {
-        "action": "already_captured" if already else "captured",
-        "event_path": str(target),
-        "outbox": str(outbox),
-    }
+    written["event_path"] = str(target)
     if config_error:
         written["config_error"] = config_error
     return written

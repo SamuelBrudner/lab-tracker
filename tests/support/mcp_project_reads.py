@@ -65,6 +65,8 @@ def call(monkeypatch):
         def respond(request):
             if request.url.path == "/assistant/decision-context":
                 return httpx.Response(200, json=packet)
+            if callable(response):
+                return response(request)
             if isinstance(response, Exception):
                 raise response
             if isinstance(response, int):

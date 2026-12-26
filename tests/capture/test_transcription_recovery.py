@@ -1,14 +1,19 @@
-"""A slow speech provider must respect edits and access changes during its call."""
+"""Preserve edits, access boundaries and retries during voice transcription."""
 
 import json
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from threading import Event
 
+import httpx
 import pytest
 
 from lab_tracker.auth import Role
-from lab_tracker.graph_drafting import GraphDraftingError
+from lab_tracker.graph_drafting import (
+    GoogleGraphDraftClient,
+    GraphDraftingError,
+    OpenAIGraphDraftClient,
+)
 from tests.support.accounts import register_test_user
 
 
@@ -71,7 +76,7 @@ def race_project(request):
     return client, headers, _project(client, headers)
 
 
-@pytest.mark.parametrize("edit", ["correct", "clear", "transcribe", "confirm"])
+@pytest.mark.parametrize("edit", ["correct", "clear", "transcribe", "confirm", "review"])
 def test_delayed_transcript_keeps_the_newer_text_and_allows_an_explicit_retry(race_project, edit):
     client, headers, project = race_project
     uploaded = _upload(client, headers, project, transcribed_text="First draft")
@@ -88,6 +93,18 @@ def test_delayed_transcript_keeps_the_newer_text_and_allows_an_explicit_retry(ra
             # The later transcription confirms the first draft verbatim.
             newer = client.post(
                 f"{path}/transcript", headers=headers, json={"prompt": "First draft"}
+            )
+        elif edit == "review":
+            # The editor records a human review even when the original wording is correct.
+            metadata = {
+                **uploaded.json()["data"]["metadata"],
+                "transcript_edited_at": "2026-12-25T12:00:00Z",
+                "transcript_status": "ready",
+            }
+            newer = client.patch(
+                path,
+                headers=headers,
+                json={"transcribed_text": "First draft", "metadata": metadata},
             )
         else:
             text = "Human correction" if edit == "correct" else None
@@ -232,3 +249,117 @@ def test_provider_failures_preserve_the_result_and_keep_credentials_private(
         assert retry.status_code == 200, retry.text
     assert _read(client, headers, path)["transcribed_text"] == "New transcript"
     assert secret not in caplog.text
+
+
+def _google_reply(*parts, finish="STOP"):
+    return {
+        "candidates": [
+            {"finishReason": finish, "content": {"parts": list(parts)}},
+        ]
+    }
+
+
+def _voice_provider(client, provider, respond):
+    client.app.state.graph_draft_client_factory = lambda settings: provider(
+        api_key="demo-key",
+        model="test",
+        transport=httpx.MockTransport(respond),
+    )
+
+
+def test_google_transcription_saves_all_spoken_text_and_no_reasoning(client, admin_auth_headers):
+    headers = admin_auth_headers
+    uploaded = _upload(client, headers, _project(client, headers))
+    assert uploaded.status_code == 201, uploaded.text
+    path = "/notes/" + uploaded.json()["data"]["note_id"]
+    reply = _google_reply(
+        {"thought": True, "text": "Thinking about the recording."},
+        {"text": "Pulse at noon."},
+        {"text": " No response."},
+    )
+    reply["candidates"].extend(_google_reply({"text": "An alternative."})["candidates"])
+    _voice_provider(client, GoogleGraphDraftClient, lambda request: httpx.Response(200, json=reply))
+
+    response = client.post(f"{path}/transcript", headers=headers)
+    assert response.status_code == 200, response.text
+    saved = _read(client, headers, path)
+    assert saved["transcribed_text"] == "Pulse at noon. No response."
+    assert saved["metadata"]["transcript_status"] == "ready"
+
+
+@pytest.mark.parametrize("automatic", [False, True], ids=["manual", "automatic"])
+@pytest.mark.parametrize(
+    ("provider", "status", "failure", "message"),
+    [
+        (
+            GoogleGraphDraftClient,
+            200,
+            _google_reply({"text": "Incomplete spoken words."}, finish="MAX_TOKENS"),
+            "output limit",
+        ),
+        (
+            GoogleGraphDraftClient,
+            200,
+            _google_reply({"text": "Incomplete spoken words.", "thought": True}),
+            "complete transcript",
+        ),
+        (GoogleGraphDraftClient, 200, {"candidates": 1}, "complete transcript"),
+        (
+            GoogleGraphDraftClient,
+            200,
+            _google_reply({"text": "Incomplete spoken words."}, {"text": None}),
+            "complete transcript",
+        ),
+        (GoogleGraphDraftClient, 307, _google_reply({"text": "Incomplete spoken words."}), "307"),
+        (OpenAIGraphDraftClient, 307, {"text": "Incomplete spoken words."}, "307"),
+        (OpenAIGraphDraftClient, 206, {"text": "Incomplete spoken words."}, "206"),
+    ],
+    ids=[
+        "truncated",
+        "thought-only",
+        "malformed",
+        "damaged-part",
+        "google-redirect",
+        "openai-redirect",
+        "partial",
+    ],
+)
+def test_unfinished_voice_response_stays_retryable(
+    client, admin_auth_headers, caplog, automatic, provider, status, failure, message
+):
+    headers = admin_auth_headers
+    project = _project(client, headers)
+    client.app.state.settings.auto_transcribe_voice_captures = automatic
+    ready = False
+
+    def respond(request):
+        if not ready:
+            return httpx.Response(status, json=failure)
+        final = {"text": "Pulse at noon."}
+        answer = _google_reply(final) if provider is GoogleGraphDraftClient else final
+        return httpx.Response(200, json=answer)
+
+    _voice_provider(client, provider, respond)
+    original = None if automatic else "Keep the manual draft."
+    uploaded = _upload(
+        client, headers, project, **({"transcribed_text": original} if original else {})
+    )
+    assert uploaded.status_code == 201, uploaded.text
+    path = "/notes/" + uploaded.json()["data"]["note_id"]
+    if automatic:
+        assert message in caplog.text
+    else:
+        response = client.post(f"{path}/transcript", headers=headers)
+        assert response.status_code == 422, response.text
+        assert "Incomplete spoken words." not in response.text
+        assert message in response.text
+
+    saved = _read(client, headers, path)
+    assert saved["transcribed_text"] == original
+    assert "transcript_generated_at" not in saved["metadata"]
+    assert "Incomplete spoken words." not in caplog.text
+
+    ready = True
+    retried = client.post(f"{path}/transcript", headers=headers)
+    assert retried.status_code == 200, retried.text
+    assert _read(client, headers, path)["transcribed_text"] == "Pulse at noon."

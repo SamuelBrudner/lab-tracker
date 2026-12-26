@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import uuid
 from collections.abc import Mapping, Sequence
 from contextlib import suppress
@@ -52,6 +53,7 @@ from lab_tracker_client.client import (
     EntityRef,
     EvidenceNoteIndex,
     LabTracker,
+    LTAPIError,
     LTRecord,
     LTValidationError,
     build_evidence_metadata,
@@ -975,7 +977,9 @@ def pipeline_needs_review(event: JsonObject) -> bool:
             continue
         # End a masked query before its generated ID suffix or Markdown
         # punctuation. Otherwise a second pass can mistake those for a secret.
-        value = value.replace(REDACTED, REDACTED + " ")
+        # Do not add trailing spaces to an already masked header. They
+        # would be stripped on the second pass and trigger a false hold.
+        value = re.sub(rf"{re.escape(REDACTED)}(?=\S)", REDACTED + " ", value)
         if redact_capture_text(value) != value:
             return True
     return False
@@ -1312,14 +1316,15 @@ def sync_outbox_path(
         ).to_dict()
 
     def _failed(path: Path, event: JsonObject, exc: Exception) -> JsonObject:
-        event = _record_sync_failure(path, event, str(exc), dry_run=dry_run)
+        message = redact_capture_text(str(exc)) or type(exc).__name__
+        event = _record_sync_failure(path, event, message, dry_run=dry_run)
         return WatchSyncResult(
             action="failed",
             path=str(path),
             event_id=event["event_id"],
             capture_id=event["capture_id"],
             sink=event["sink"],
-            error=str(exc),
+            error=message,
         ).to_dict()
 
     return _outbox.drain_outbox(
@@ -1513,6 +1518,17 @@ def _sync_event(
     raise LTValidationError(f"Unsupported watch sink: {event['sink']}")
 
 
+def _receipt_id(record: LTRecord, key: str, project_id: str) -> str:
+    # A malformed reply may still include a project ID. It cannot confirm
+    # either the uploaded note or a requested draft.
+    value = record.get(key)
+    if not isinstance(value, str) or not value.strip():
+        raise LTAPIError(f"Delivery could not be confirmed. The reply lacked {key}.")
+    if str(record.get("project_id", project_id)).lower() != project_id.lower():
+        raise LTAPIError("Delivery could not be confirmed. The reply belongs to another project.")
+    return value
+
+
 def _sync_staged_note(
     client: LabTracker,
     *,
@@ -1655,13 +1671,14 @@ def _sync_staged_note(
                 client_capture_id=_client_capture_id(capture_key),
                 targets=targets,
             )
-            index[evidence_key] = note
             action = "imported"
             reason = ""
         else:
             action = "skipped"
             reason = "duplicate"
-        note_id = str(note.id)
+        note_id = _receipt_id(note, "note_id", project_id)
+        if action == "imported":
+            index[evidence_key] = note
     else:
         action = "synced"
         reason = ""
@@ -1674,9 +1691,11 @@ def _sync_staged_note(
     ):
         try:
             draft = client.create_analysis_graph_draft(note_id)
-            change_set_id = str(draft.id)
+            if draft.get("source_note_id", note_id) != note_id:
+                raise LTAPIError("The draft reply belongs to a different note.")
+            change_set_id = _receipt_id(draft, "change_set_id", project_id)
         except Exception as exc:  # noqa: BLE001 - evidence sync succeeded; draft can retry later.
-            draft_error = str(exc)
+            draft_error = redact_capture_text(str(exc)) or type(exc).__name__
     if not dry_run and note_id:
         _record_sync_success(
             path,

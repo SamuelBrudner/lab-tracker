@@ -714,6 +714,7 @@ class OpenAIGraphDraftClient:
             raise GraphDraftingError(
                 _response_error(response, secrets=(self._api_key,))
             )
+        _require_complete_transcription(response)
         payload = _response_json(response)
         text = payload.get("text")
         if not isinstance(text, str) or not text.strip():
@@ -1091,10 +1092,9 @@ class GoogleGraphDraftClient:
                     secrets=(self._api_key,),
                 )
             )
+        _require_complete_transcription(response)
         payload = _provider_response_json(response, "Google")
-        text = _gemini_output_text(payload)
-        if not text.strip():
-            raise GraphDraftingError("Google transcription response did not include text.")
+        text = _gemini_output_text(payload, purpose="transcript")
         return {"text": text, "filename": filename, "content_type": content_type}
 
     def _generate_graph_patch(
@@ -1689,20 +1689,50 @@ def _gemini_inline_data(data: bytes, content_type: str) -> dict[str, Any]:
     }
 
 
-def _gemini_output_text(payload: dict[str, Any]) -> str:
-    for candidate in payload.get("candidates", []) or []:
+def _require_complete_transcription(response: httpx.Response) -> None:
+    # A redirect, pending job or partial response may include a text field.
+    # Never save it over a transcript or echo its contents in an error.
+    if response.status_code != 200:
+        raise GraphDraftingError(f"Transcription did not complete (HTTP {response.status_code}).")
+
+
+def _gemini_output_text(payload: dict[str, Any], *, purpose: str = "graph patch") -> str:
+    """Read the whole answer from one finished candidate, excluding reasoning."""
+    candidates = payload.get("candidates")
+    truncated = False
+    for candidate in candidates if isinstance(candidates, list) else []:
         if not isinstance(candidate, dict):
+            continue
+        reason = candidate.get("finishReason", "STOP")
+        if reason != "STOP":
+            if reason == "MAX_TOKENS":
+                truncated = True
             continue
         content = candidate.get("content")
         if not isinstance(content, dict):
             continue
-        for part in content.get("parts", []) or []:
+        parts = content.get("parts")
+        if not isinstance(parts, list):
+            continue
+        # Skipping a malformed part could silently change what was said.
+        answer = []
+        for part in parts:
             if not isinstance(part, dict):
+                break
+            if part.get("thought"):
                 continue
-            text = part.get("text")
-            if isinstance(text, str) and text.strip():
+            if not isinstance(part.get("text"), str):
+                break
+            answer.append(part["text"])
+        else:
+            text = "".join(answer)
+            if text.strip():
                 return text
-    raise GraphDraftingError("Google response did not include graph patch text.")
+    if truncated:
+        raise GraphDraftOutputTruncatedError(
+            f"Google reached the output limit before completing the {purpose}."
+        )
+    raise GraphDraftingError(f"Google response did not include complete {purpose} text.")
 
 
 def _response_json(response: httpx.Response) -> dict[str, Any]:

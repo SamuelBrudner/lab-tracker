@@ -25,6 +25,7 @@ from lab_tracker.assistant_next_questions import (
     OPEN_QUESTION_STATUSES,
     build_next_questions_payload,
     project_ids_for_next_question_lookup,
+    project_rows_match,
 )
 from lab_tracker.instance_url import (
     BASE_URL_ENV,
@@ -660,7 +661,7 @@ class LabTrackerAPIClient:
             if project_id is None
             else _api_path("projects", _uuid_path_id(project_id, "project_id"), "goals")
         )
-        return self._request(
+        response = self._request(
             "GET",
             path,
             params={
@@ -670,6 +671,7 @@ class LabTrackerAPIClient:
                 "offset": offset,
             },
         )
+        return _checked_goals(response, project_id)
 
     def get_goal(self, goal_id: str) -> JsonObject:
         return self._request("GET", _api_path("goals", _uuid_path_id(goal_id, "goal_id")))
@@ -880,6 +882,10 @@ class LabTrackerAPIClient:
             for claim_status in ANSWERING_CLAIM_STATUSES:
                 claims.extend(collect("claims", self.list_claims, lookup_project_id, claim_status))
 
+        if not project_rows_match(project_id, questions=questions, claims=claims):
+            raise LabTrackerAPIError(
+                "The response belongs to a different project.", code="project_mismatch"
+            )
         return build_next_questions_payload(
             goals,
             questions,
@@ -1391,7 +1397,7 @@ class LabTrackerAPIClient:
         limit: int = 50,
         offset: int = 0,
     ) -> JsonObject:
-        return self._request(
+        response = self._request(
             "GET",
             _api_path(
                 "projects",
@@ -1403,6 +1409,7 @@ class LabTrackerAPIClient:
             ),
             params={"limit": limit, "offset": offset},
         )
+        return _checked_goals(response, project_id)
 
     def upload_visualization_file(
         self,
@@ -1661,6 +1668,14 @@ def _validate_claim_status(status: str | None) -> str | None:
     )
 
 
+def _checked_goals(response: JsonObject, project_id: str | None) -> JsonObject:
+    if not project_rows_match(project_id, goals=_payload_items(response)):
+        raise LabTrackerAPIError(
+            "The response belongs to a different project.", code="project_mismatch"
+        )
+    return response
+
+
 def _validate_goal_status(status: str | None) -> str | None:
     return _validate_status(
         status,
@@ -1844,7 +1859,12 @@ def _payload_items(payload: JsonObject) -> list[JsonObject]:
     data = payload.get("data")
     if not isinstance(data, list):
         raise LabTrackerAPIError("Lab Tracker API response did not include list data.")
-    return [item for item in data if isinstance(item, dict)]
+    if any(not isinstance(item, dict) for item in data):
+        raise LabTrackerAPIError(
+            "The response includes an unreadable record. Retry the request.",
+            code="invalid_response",
+        )
+    return data
 
 
 def _collect_list_pages(

@@ -77,10 +77,18 @@ def _project_labels(data: object) -> Iterator[object]:
             yield from _project_labels(records)
 
 
+def _response_projects(payload: JsonObject) -> Iterator[object]:
+    yield from _project_labels(payload.get("data"))
+    action = payload.get("next_action")
+    arguments = action.get("arguments") if isinstance(action, dict) else None
+    if isinstance(arguments, dict) and "project_id" in arguments:
+        yield arguments["project_id"]
+
+
 def check_project_scope(payload: JsonObject, project_id: str | None) -> None:
     """Keep records and suggested writes in the requested or search-resolved project."""
     expected = _project_uuid(project_id) or project_id
-    for value in _project_labels(payload.get("data")):
+    for value in _response_projects(payload):
         actual = _project_uuid(value) or value
         if expected is None:
             expected = actual

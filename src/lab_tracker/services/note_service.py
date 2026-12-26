@@ -693,10 +693,9 @@ class NoteService(BaseService):
         # being replaced under the edit lock, retaining unrelated note edits.
         with self._locked_note(note_id, actor=actor) as latest, self.unit_of_work() as repository:
             self._check_transcription_admin(actor)
-            if (
-                latest.transcribed_text != note.transcribed_text
-                or latest.metadata.get("transcript_generated_at")
-                != note.metadata.get("transcript_generated_at")
+            if latest.transcribed_text != note.transcribed_text or any(
+                latest.metadata.get(key) != note.metadata.get(key)
+                for key in ("transcript_generated_at", "transcript_edited_at")
             ):
                 raise ConflictError(
                     "Transcript changed while waiting. Review the latest text before retrying."

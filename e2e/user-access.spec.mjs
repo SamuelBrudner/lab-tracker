@@ -43,31 +43,56 @@ function userRow(page, name) {
   });
 }
 
-test("reset changes only the selected user's password", async ({ browser, page, request }, testInfo) => {
+test("an admin resets a member's password and confirms a role change after a lost reply", async ({
+  browser, page, request,
+}, testInfo) => {
   const api = await ownerSession(page, request, "/app/users");
   const suffix = `${testInfo.repeatEachIndex}-${testInfo.retry}`;
   const untouched = { username: `untouched-${suffix}`, password: "Other-account-2026!" };
   const member = { username: `member-reset-${suffix}`, password: "Initial-password-2026!" };
   await api.create("/auth/register", untouched);
-  await api.create("/auth/register", member);
+  const { user } = await api.create("/auth/register", { ...member, role: "editor" });
   await page.reload();
 
   const row = userRow(page, member.username);
-  const password = "Replacement-password-2026!";
-  await row.getByLabel("New password").fill(password);
-  await row.getByRole("button", { name: "Reset password" }).click();
-  await expect(page.getByText("Password reset.", { exact: true })).toBeVisible();
+  const session = await test.step("only the selected member needs the replacement password", async () => {
+    const password = "Replacement-password-2026!";
+    await row.getByLabel("New password").fill(password);
+    await row.getByRole("button", { name: "Reset password" }).click();
+    await expect(page.getByText("Password reset.", { exact: true })).toBeVisible();
 
-  const login = data => request.post(authEnabledBaseURL + "/auth/login", { data });
-  expect((await login(member)).status()).toBe(401);
-  await expect(await login(untouched)).toBeOK();
-  const fresh = await browser.newPage();
-  try {
-    await fresh.goto(authEnabledBaseURL + "/app/");
-    await signIn(fresh, { ...member, password });
-  } finally {
-    await fresh.close();
-  }
+    const login = data => request.post(authEnabledBaseURL + "/auth/login", { data });
+    expect((await login(member)).status()).toBe(401);
+    await expect(await login(untouched)).toBeOK();
+    const fresh = await browser.newPage();
+    try {
+      await fresh.goto(authEnabledBaseURL + "/app/");
+      return await signIn(fresh, { ...member, password });
+    } finally {
+      await fresh.close();
+    }
+  });
+
+  await test.step("the saved role is visible and ends the member's session", async () => {
+    const role = row.getByLabel("Global role");
+    await expect(role).toHaveValue("editor");
+    await page.route(`**/auth/users/${user.user_id}`, async route => {
+      if (route.request().method() !== "PATCH") return route.continue();
+      const response = await route.fetch();
+      await expect(response).toBeOK();
+      await route.abort("connectionreset");
+    });
+
+    await role.selectOption("viewer");
+    await expect(page.getByText("User role updated.", { exact: true })).toBeVisible();
+    await expect(role).toHaveValue("viewer");
+    const oldSession = await request.get(authEnabledBaseURL + "/auth/me", {
+      headers: { Authorization: `Bearer ${session.access_token}` },
+    });
+    expect(oldSession.status()).toBe(401);
+    await page.reload();
+    await expect(role).toHaveValue("viewer");
+  });
 });
 
 test("a revoked invitation stops working while a second link still opens an account", async ({

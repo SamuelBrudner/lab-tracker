@@ -99,13 +99,35 @@ function UserAdministration({ token, setBusy, setFlash }) {
 
   function updateUser(userId, body, successMessage) {
     return save(async () => {
-      await authGateway.updateUser(userId, body, { token });
+      let updated;
+      try {
+        updated = await authGateway.updateUser(userId, body, { token });
+      } catch (err) {
+        // A dropped or unreadable reply can follow a committed change.
+        // Preserve explicit rejections and never repeat the write.
+        if (err.status >= 400 && err.status < 500) throw err;
+      }
       if (body.password) {
+        // A password cannot be verified by reloading the user directory.
+        if (updated?.user_id !== userId) {
+          throw new Error("Could not confirm the password reset. The new password may already be active.");
+        }
         setPasswordsByUser(current => current[userId] === body.password
           ? { ...current, [userId]: "" }
           : current);
+        await users.refresh();
+        return;
       }
-      await users.refresh();
+
+      const rows = await users.refresh();
+      const confirmed = updated?.user_id === userId && updated.role === body.role;
+      if (rows?.find(user => user.user_id === userId)?.role === body.role) return;
+      if (!confirmed) {
+        throw new Error("Could not confirm the role change. Check the user list before retrying.");
+      }
+      if (rows) {
+        throw new Error("The current role no longer matches your selection. Check the user list.");
+      }
     }, successMessage, "Failed to update user.");
   }
 
@@ -251,7 +273,7 @@ function UserAdministration({ token, setBusy, setFlash }) {
       <div className="stack">
         {users.notice}
         {users.rows?.map((user) => (
-          <article className="item" key={user.user_id}>
+          <article className="item" key={user.user_id} aria-label={user.username}>
             <div className="item-head">
               <div>
                 <strong>{user.username}</strong>

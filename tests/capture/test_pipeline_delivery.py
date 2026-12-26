@@ -48,6 +48,8 @@ def delivery(client, admin_auth_headers):
     ("fields", "visible"),
     [
         ({"label": "Analysis token=demo-secret"}, "Analysis"),
+        ({"error_text": "Authorization: Bearer demo-secret\nRetry at noon"}, "Retry at noon"),
+        ({"summary": "Source data\nX-Api-Key: demo-secret"}, "Source data"),
         ({"summary": "Input https://host.example/qc?sig=demo-secret"}, "https://host.example/qc"),
         ({"tags": ["control-group", "password=demo-secret"]}, "control-group"),
         ({"metadata": {"db_password": "demo-secret", "model": "linear-fit"}}, "linear-fit"),
@@ -56,7 +58,15 @@ def delivery(client, admin_auth_headers):
             "counts",
         ),
     ],
-    ids=["label", "summary", "tags", "engine-fields", "pointer-title"],
+    ids=[
+        "label",
+        "log-header",
+        "summary-header",
+        "summary",
+        "tags",
+        "engine-fields",
+        "pointer-title",
+    ],
 )
 def test_reviewer_context_does_not_publish_credentials(delivery, fields, visible):
     options, read = delivery
@@ -109,17 +119,43 @@ def test_unreadable_run_cannot_claim_a_successful_retry(delivery):
     assert "Recovered output" in read()[1]
 
 
-def test_draft_failure_can_retry_without_resending_a_delivered_note(
-    delivery, client, admin_auth_headers, capsys
+@pytest.mark.parametrize(
+    ("step", "problem"),
+    [
+        ("upload", "unavailable"),
+        ("upload", "missing-id"),
+        ("upload", "wrong-project"),
+        ("draft", "unavailable"),
+        ("draft", "missing-id"),
+        ("draft", "wrong-project"),
+        ("draft", "wrong-note"),
+    ],
+)
+def test_unconfirmed_delivery_can_retry_without_resending_a_saved_note(
+    delivery, client, admin_auth_headers, capsys, step, problem
 ):
     options, read = delivery
     run = PipelineRun(run_id="draft-3", summary="Fit results")
-    draft_ready = False
+    ready = False
 
     def serve(request):
-        if request.url.path.endswith("/analysis-graph-drafts"):
-            if not draft_ready:
-                return httpx.Response(503, json={"error": {"message": "provider unavailable"}})
+        upload = request.url.path == "/notes/upload-file"
+        draft = request.url.path.endswith("/analysis-graph-drafts")
+        if not ready and (upload if step == "upload" else draft):
+            if problem == "unavailable":
+                message = "provider unavailable at https://host.example?token=demo-secret"
+                return httpx.Response(503, json={"error": {"message": message}})
+            # The server saved the file, but its reply is missing or stale.
+            if upload:
+                assert client._transport.handle_request(request).status_code == 201
+            data = {"project_id": options["project_id"]}
+            if problem == "wrong-project":
+                field = "note_id" if upload else "change_set_id"
+                data = {"project_id": "another-project", field: "another-id"}
+            if problem == "wrong-note":
+                data.update(change_set_id="other-draft", source_note_id="another-note")
+            return httpx.Response(201, json={"data": data})
+        if draft:
             return httpx.Response(201, json={"data": {"change_set_id": "review-3"}})
         return client._transport.handle_request(request)
 
@@ -128,18 +164,34 @@ def test_draft_failure_can_retry_without_resending_a_delivered_note(
 
     options.update(client_factory=connect, request_draft=True)
     first = report_pipeline_run(run, **options)
-    saved, body = read()
-    assert "Fit results" in body
-    assert "sync_error" not in first
-    assert "provider unavailable" in first["draft_error"]
-    assert "draft" in capsys.readouterr().err
+    error = "sync_error" if step == "upload" else "draft_error"
+    assert first.get(error)
+    notice = capsys.readouterr().err
+    status = watch.outbox_status(first["outbox"])
+    if problem == "unavailable":
+        assert "provider unavailable" in first[error]
+    assert "demo-secret" not in (
+        json.dumps(first) + notice + json.dumps(status) + Path(first["event_path"]).read_text()
+    )
+    if step == "draft":
+        assert "sync_error" not in first
+        assert "draft" in notice
+    assert not status["events"][0]["change_set_id"]
+    saved = None
+    if step == "draft" or problem != "unavailable":
+        saved, body = read()
+        assert "Fit results" in body
 
-    draft_ready = True
+    ready = True
     replay = report_pipeline_run(run, **options)
-    assert "draft_error" not in replay
-    assert read()[0]["note_id"] == saved["note_id"]
-    [status] = watch.outbox_status(replay["outbox"])["events"]
-    assert status["change_set_id"] == "review-3"
+    assert "sync_error" not in replay and "draft_error" not in replay
+    current, body = read()
+    assert "Fit results" in body
+    if saved:
+        assert current["note_id"] == saved["note_id"]
+    [confirmed] = watch.outbox_status(replay["outbox"])["events"]
+    assert confirmed["note_id"] == current["note_id"]
+    assert confirmed["change_set_id"] == "review-3"
 
 
 def test_run_ids_with_scrubbed_text_remain_distinct_and_retryable(tmp_path):
@@ -256,3 +308,22 @@ def test_a_credential_hold_leaves_the_next_upload_slot_free(delivery, monkeypatc
     assert "safe run" in body
     assert "credential" in result["errors"][0]["error"]
     assert path.read_bytes() == before
+
+
+@pytest.mark.parametrize("delivered", [False, True], ids=["offline", "saved"])
+def test_rotating_a_credential_does_not_duplicate_a_masked_run(delivery, monkeypatch, delivered):
+    options, read = delivery
+    old_key = "first-private-value"
+    monkeypatch.setenv("LAB_TRACKER_ACCESS_TOKEN", old_key)
+    run = PipelineRun(run_id=f"batch-{old_key}")
+    original = report_pipeline_run(run, drain=delivered, **options)
+    monkeypatch.setenv("LAB_TRACKER_ACCESS_TOKEN", "second-private-value")
+
+    replay = report_pipeline_run(run, **options)
+    assert replay["action"] == "already_captured"
+    assert replay["run_id"] == original["run_id"]
+    assert old_key not in json.dumps(replay)
+    assert watch.outbox_status(replay["outbox"])["total"] == 1
+    note, body = read()
+    assert old_key not in body + json.dumps(note["metadata"])
+    assert "batch-" in body

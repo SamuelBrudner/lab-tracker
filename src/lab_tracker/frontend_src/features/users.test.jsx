@@ -1,6 +1,6 @@
 import * as React from "react";
 
-import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
 
 import { apiResponse, errorResponse, installFetchMock } from "../test/utils.js";
@@ -205,7 +205,7 @@ describe("UsersPage invitations", () => {
   });
 });
 
-describe("UsersPage password reset", () => {
+describe("UsersPage accounts", () => {
   const USER_ID = "22222222-2222-4222-8222-222222222222";
   const listedUser = {
     created_at: "2026-06-16T12:00:00Z",
@@ -214,7 +214,7 @@ describe("UsersPage password reset", () => {
     username: "member",
   };
 
-  function renderResetPage(patchResponse, users = () => apiResponse([listedUser])) {
+  function renderUser(patchResponse, users = () => apiResponse([listedUser])) {
     installFetchMock([
       {
         match: "/auth/users?limit=200&offset=0",
@@ -229,8 +229,66 @@ describe("UsersPage password reset", () => {
     return render(<Admin />);
   }
 
+  it("shows the role saved by another admin before the directory reloads", async () => {
+    renderUser(apiResponse({ ...listedUser, role: "viewer" }), [
+      apiResponse([listedUser]),
+      apiResponse([{ ...listedUser, role: "admin" }]),
+    ]);
+    const member = within(await screen.findByRole("article", { name: "member" }));
+    const role = member.getByLabelText("Global role");
+    fireEvent.change(role, { target: { value: "viewer" } });
+
+    await waitFor(() => expect(role).toHaveValue("admin"));
+    expect(screen.getByRole("status")).toHaveTextContent(/no longer matches/i);
+    expect(role).toBeEnabled();
+  });
+
+  it("lets an admin retry an unsaved role change after a lost connection", async () => {
+    let saved = listedUser;
+    let offline = true;
+    renderUser(({ init }) => {
+      if (offline) throw new TypeError("Network unavailable");
+      saved = { ...saved, ...JSON.parse(init.body) };
+      return apiResponse(saved);
+    }, () => apiResponse([saved]));
+    const member = within(await screen.findByRole("article", { name: "member" }));
+    const role = member.getByLabelText("Global role");
+    fireEvent.change(role, { target: { value: "viewer" } });
+    expect(await screen.findByText(/could not confirm the role change/i)).toBeVisible();
+    expect(role).toHaveValue("editor");
+
+    offline = false;
+    fireEvent.change(role, { target: { value: "viewer" } });
+    expect(await screen.findByText("User role updated.")).toBeVisible();
+    expect(role).toHaveValue("viewer");
+  });
+
+  it("does not claim a reset failed when the new password might already work", async () => {
+    const saved = [];
+    renderUser(({ init }) => {
+      saved.push(JSON.parse(init.body).password);
+      throw new TypeError("Network unavailable");
+    });
+    const input = await screen.findByLabelText("New password");
+    fireEvent.change(input, { target: { value: "replacement-password" } });
+    fireEvent.click(screen.getByRole("button", { name: "Reset password" }));
+    expect(await screen.findByText(/new password may already be active/i)).toBeVisible();
+    expect(input).toHaveValue("replacement-password");
+    expect(saved).toEqual(["replacement-password"]);
+  });
+
+  it("keeps the draft if a reset confirmation names a different user", async () => {
+    renderUser(apiResponse({ ...listedUser, user_id: "different", username: "other" }));
+    const input = await screen.findByLabelText("New password");
+    fireEvent.change(input, { target: { value: "replacement-password" } });
+    fireEvent.click(screen.getByRole("button", { name: "Reset password" }));
+    expect(await screen.findByText(/could not confirm the password reset/i)).toBeVisible();
+    expect(input).toHaveValue("replacement-password");
+    expect(screen.queryByText("Password reset.")).not.toBeInTheDocument();
+  });
+
   it("keeps a draft through token renewal but drops it after losing access", async () => {
-    const page = renderResetPage();
+    const page = renderUser();
     const input = await screen.findByLabelText("New password");
     fireEvent.change(input, { target: { value: "unsaved-replacement" } });
     page.rerender(<Admin token="renewed-token" />);
@@ -243,7 +301,7 @@ describe("UsersPage password reset", () => {
 
   it("leaves a revoked admin's next screen free of late save notices", async () => {
     const reply = Promise.withResolvers();
-    const page = renderResetPage(() => reply.promise);
+    const page = renderUser(() => reply.promise);
     fireEvent.change(await screen.findByLabelText("New password"), {
       target: { value: "pending-password" },
     });
@@ -255,7 +313,7 @@ describe("UsersPage password reset", () => {
   });
 
   it("keeps the typed password when the reset is rejected", async () => {
-    renderResetPage(
+    renderUser(
       errorResponse("Password must be at least 12 characters.", 422)
     );
 
@@ -269,7 +327,7 @@ describe("UsersPage password reset", () => {
 
   it("clears the typed password once the reset succeeds", async () => {
     let reset;
-    renderResetPage(({ init }) => {
+    renderUser(({ init }) => {
       reset = JSON.parse(init.body);
       return apiResponse(listedUser);
     });
@@ -286,7 +344,7 @@ describe("UsersPage password reset", () => {
   it("keeps a newer password draft and submits it only on the next reset", async () => {
     const first = Promise.withResolvers();
     const saved = [];
-    renderResetPage(async ({ init }) => {
+    renderUser(async ({ init }) => {
       const { password } = JSON.parse(init.body);
       if (password === "first-password") await first.promise;
       saved.push(password);
@@ -309,7 +367,7 @@ describe("UsersPage password reset", () => {
   it("reports a failed directory reload and retries it without resetting the password twice", async () => {
     const saved = [];
     const extraUser = { ...listedUser, user_id: "another-id", username: "new member" };
-    renderResetPage(({ init }) => {
+    renderUser(({ init }) => {
       saved.push(JSON.parse(init.body).password);
       return apiResponse(listedUser);
     }, [

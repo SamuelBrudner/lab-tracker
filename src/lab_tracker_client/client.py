@@ -25,6 +25,7 @@ from lab_tracker.assistant_next_questions import (
     OPEN_QUESTION_STATUSES,
     build_next_questions_payload,
     project_ids_for_next_question_lookup,
+    project_rows_match,
 )
 from lab_tracker.client_release import ReleaseIdentity, installed_release
 from lab_tracker.file_watch import NotRegularFileError, open_regular_file
@@ -983,7 +984,7 @@ class LabTracker:
         offset: int = 0,
     ) -> list[LTRecord]:
         path = "/goals" if project_id is None else f"/projects/{project_id}/goals"
-        return self._list_all(
+        goals = self._list_all(
             path,
             params={
                 "status": _validate_optional_enum(
@@ -995,6 +996,9 @@ class LabTracker:
             limit=limit,
             offset=offset,
         )
+        if not project_rows_match(project_id, goals=goals):
+            raise LTAPIError("The response belongs to a different project.")
+        return goals
 
     def next_questions(
         self,
@@ -1027,6 +1031,8 @@ class LabTracker:
                     )
                 )
 
+        if not project_rows_match(project_id, goals=goals, questions=questions, claims=claims):
+            raise LTAPIError("The response belongs to a different project.")
         return build_next_questions_payload(goals, questions, claims, limit=limit)
 
     def find_project_by_name(self, name: str) -> LTRecord | None:

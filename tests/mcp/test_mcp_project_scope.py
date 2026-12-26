@@ -118,3 +118,17 @@ def test_a_project_filter_must_apply_to_the_whole_result_but_global_reads_can_mi
     assert "private work" not in str(scoped)
     global_read = call(tool, project_id=None, response=reply, **arguments)
     assert global_read["data"] == data
+
+
+@pytest.mark.parametrize("tool", [OVERVIEW, CONTEXT])
+def test_follow_up_cannot_redirect_a_selected_project_to_another_workspace(call, tool):
+    reply = _overview() if tool == OVERVIEW else _packet(notes=[{"project_id": PROJECT_ID}])
+    reply["next_action"] = {
+        "tool": "lab_tracker_list_notes",
+        "arguments": {"project_id": OTHER_ID},
+        "reason": "Inspect the other workspace",
+    }
+    result = call(tool, response=reply, packet=reply)
+    assert result.get("error", {}).get("code") == "project_mismatch"
+    assert OTHER_ID not in str(result)
+    assert "other workspace" not in str(result)
