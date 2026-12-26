@@ -172,7 +172,7 @@ _ENCODED_QUERY_PAIR = re.compile(
 _HEADER = re.compile(
     r"(?<![\w-])(?P<name>proxy-authorization|authorization|set-cookie|cookie|x-goog-api-key"
     r"|x-api-key|api-key|private-token|x-vault-token|x-auth-token|x-amz-security-token)"
-    rf"(?P<sep>[ \t]*:[ \t]*){_NOT_REDACTED}(?P<value>[^\r\n'\"]+)",
+    r"(?P<sep>[ \t]*:[ \t]*)(?P<value>[^\r\n'\"]+)",
     re.IGNORECASE,
 )
 _BEARER = re.compile(rf"\b(?P<scheme>Bearer)\s+{_NOT_REDACTED}[A-Za-z0-9._~+/=-]{{8,}}", re.I)

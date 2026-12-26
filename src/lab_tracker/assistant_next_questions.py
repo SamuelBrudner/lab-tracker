@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable
+from itertools import chain
 from typing import Any
+from uuid import UUID
 
 JsonObject = dict[str, Any]
 
@@ -37,6 +40,34 @@ def is_research_facing_prompt(text: str) -> bool:
 
     folded = text.casefold()
     return any(trigger in folded for trigger in RESEARCH_PROMPT_TRIGGERS)
+
+
+def project_rows_match(
+    project_id: str | None,
+    *,
+    goals: Iterable[JsonObject] = (),
+    questions: Iterable[JsonObject] = (),
+    claims: Iterable[JsonObject] = (),
+) -> bool:
+    """A stale row can expose a goal or make a local question look answered.
+
+    A shared goal has no single owner. Older responses can omit project IDs.
+    Only reject conflicting labels, and leave global rankings unrestricted.
+    """
+    if project_id is None:
+        return True
+    for row in chain((g for g in goals if g.get("project_id") is not None), questions, claims):
+        owner = row.get("project_id", project_id)
+        if owner == project_id:
+            continue
+        if not isinstance(owner, str):
+            return False
+        try:
+            if UUID(owner) != UUID(project_id):
+                return False
+        except ValueError:
+            return False
+    return True
 
 
 def project_ids_for_next_question_lookup(

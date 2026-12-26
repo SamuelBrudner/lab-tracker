@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import uuid
 from collections.abc import Mapping, Sequence
 from contextlib import suppress
@@ -52,6 +53,7 @@ from lab_tracker_client.client import (
     EntityRef,
     EvidenceNoteIndex,
     LabTracker,
+    LTAPIError,
     LTRecord,
     LTValidationError,
     build_evidence_metadata,
@@ -60,7 +62,12 @@ from lab_tracker_client.client import (
 )
 from lab_tracker_client.evidence_index import outbox_note_index
 from lab_tracker_client.format_sniffers import watch_format_fields
-from lab_tracker_client.redaction import redact_artifact, redact_capture_text
+from lab_tracker_client.redaction import (
+    REDACTED,
+    looks_secret_name,
+    redact_artifact,
+    redact_capture_text,
+)
 from lab_tracker_client.session_context import (
     find_session_link_code,
     read_active_session,
@@ -938,6 +945,46 @@ def list_event_files(outbox: str | Path) -> list[Path]:
     return _outbox.list_event_files(outbox)
 
 
+PIPELINE_CREDENTIAL_WARNING = (
+    "A prior pipeline report may contain a credential. Move it out of the queue "
+    "for private review, then report the run again."
+)
+
+
+def pipeline_needs_review(event: JsonObject) -> bool:
+    """Older pipeline clients saved raw IDs, tags and reviewer fields."""
+    if event["capture_kind"] != "pipeline_run":
+        return False
+    metadata = event["payload"].get("metadata")
+    if not isinstance(metadata, Mapping):
+        return False
+    if any(looks_secret_name(key) and value != REDACTED for key, value in metadata.items()):
+        return True
+    # A watch event renders cached Markdown. Its raw text can still hold a
+    # log filename or pointer title that was scrubbed on the structured copy.
+    # The generated heading joins the run ID and status with a colon. A
+    # harmless ID such as "z-token" would look like a credential assignment.
+    # Check the ID and label separately in the original metadata.
+    body = str(event["payload"].get("body") or "")
+    fields = [
+        *metadata.values(),
+        *event["context"]["tags"],
+        event["payload"].get("summary"),
+        body.removeprefix(f"# {event['payload'].get('title')}\n"),
+    ]
+    for value in fields:
+        if not isinstance(value, str):
+            continue
+        # End a masked query before its generated ID suffix or Markdown
+        # punctuation. Otherwise a second pass can mistake those for a secret.
+        # Do not add trailing spaces to an already masked header. They
+        # would be stripped on the second pass and trigger a false hold.
+        value = re.sub(rf"{re.escape(REDACTED)}(?=\S)", REDACTED + " ", value)
+        if redact_capture_text(value) != value:
+            return True
+    return False
+
+
 def outbox_status(outbox: str | Path) -> JsonObject:
     events: list[JsonObject] = []
     counts: dict[str, int] = {}
@@ -952,12 +999,13 @@ def outbox_status(outbox: str | Path) -> JsonObject:
             )
             continue
         status = str(event.get("sync", {}).get("status") or "pending")
+        held = pipeline_needs_review(event)
         counts[status] = counts.get(status, 0) + 1
         events.append(
             {
-                "path": str(path),
+                "path": str(path.parent if held else path),
                 "event_id": event["event_id"],
-                "capture_id": event["capture_id"],
+                "capture_id": REDACTED if held else event["capture_id"],
                 "capture_kind": event["capture_kind"],
                 "sink": event["sink"],
                 "project_id": event["context"].get("project_id"),
@@ -966,7 +1014,11 @@ def outbox_status(outbox: str | Path) -> JsonObject:
                 "note_id": event.get("sync", {}).get("note_id"),
                 "output_id": event.get("sync", {}).get("output_id"),
                 "change_set_id": event.get("sync", {}).get("change_set_id"),
-                "last_error": event.get("sync", {}).get("last_error"),
+                "last_error": (
+                    PIPELINE_CREDENTIAL_WARNING
+                    if held and not event["sync"].get("note_id")
+                    else event["sync"].get("last_error")
+                ),
             }
         )
     return {
@@ -1207,6 +1259,8 @@ def sync_outbox_path(
         default_project_id = resolve_default_project_id(checkout_root_for_outbox(outbox), client)
 
     def _is_actionable(event: JsonObject) -> bool:
+        if pipeline_needs_review(event):
+            return False
         sync = event.get("sync", {})
         if event_not_due(event) and not sync.get("note_id"):
             return False
@@ -1232,6 +1286,17 @@ def sync_outbox_path(
 
     def _skipped(path: Path, event: JsonObject) -> JsonObject:
         sync = event.get("sync", {})
+        if pipeline_needs_review(event):
+            # The old filename itself may contain a credential.
+            return WatchSyncResult(
+                action="skipped",
+                path=str(path.parent),
+                event_id=event["event_id"],
+                capture_id=REDACTED,
+                sink=event["sink"],
+                note_id=sync.get("note_id"),
+                error="" if sync.get("note_id") else PIPELINE_CREDENTIAL_WARNING,
+            ).to_dict()
         return WatchSyncResult(
             action="skipped",
             path=str(path),
@@ -1251,14 +1316,15 @@ def sync_outbox_path(
         ).to_dict()
 
     def _failed(path: Path, event: JsonObject, exc: Exception) -> JsonObject:
-        event = _record_sync_failure(path, event, str(exc), dry_run=dry_run)
+        message = redact_capture_text(str(exc)) or type(exc).__name__
+        event = _record_sync_failure(path, event, message, dry_run=dry_run)
         return WatchSyncResult(
             action="failed",
             path=str(path),
             event_id=event["event_id"],
             capture_id=event["capture_id"],
             sink=event["sink"],
-            error=str(exc),
+            error=message,
         ).to_dict()
 
     return _outbox.drain_outbox(
@@ -1452,6 +1518,17 @@ def _sync_event(
     raise LTValidationError(f"Unsupported watch sink: {event['sink']}")
 
 
+def _receipt_id(record: LTRecord, key: str, project_id: str) -> str:
+    # A malformed reply may still include a project ID. It cannot confirm
+    # either the uploaded note or a requested draft.
+    value = record.get(key)
+    if not isinstance(value, str) or not value.strip():
+        raise LTAPIError(f"Delivery could not be confirmed. The reply lacked {key}.")
+    if str(record.get("project_id", project_id)).lower() != project_id.lower():
+        raise LTAPIError("Delivery could not be confirmed. The reply belongs to another project.")
+    return value
+
+
 def _sync_staged_note(
     client: LabTracker,
     *,
@@ -1594,13 +1671,14 @@ def _sync_staged_note(
                 client_capture_id=_client_capture_id(capture_key),
                 targets=targets,
             )
-            index[evidence_key] = note
             action = "imported"
             reason = ""
         else:
             action = "skipped"
             reason = "duplicate"
-        note_id = str(note.id)
+        note_id = _receipt_id(note, "note_id", project_id)
+        if action == "imported":
+            index[evidence_key] = note
     else:
         action = "synced"
         reason = ""
@@ -1613,9 +1691,11 @@ def _sync_staged_note(
     ):
         try:
             draft = client.create_analysis_graph_draft(note_id)
-            change_set_id = str(draft.id)
+            if draft.get("source_note_id", note_id) != note_id:
+                raise LTAPIError("The draft reply belongs to a different note.")
+            change_set_id = _receipt_id(draft, "change_set_id", project_id)
         except Exception as exc:  # noqa: BLE001 - evidence sync succeeded; draft can retry later.
-            draft_error = str(exc)
+            draft_error = redact_capture_text(str(exc)) or type(exc).__name__
     if not dry_run and note_id:
         _record_sync_success(
             path,

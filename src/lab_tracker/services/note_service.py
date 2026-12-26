@@ -11,8 +11,8 @@ from uuid import UUID, uuid4
 
 from sqlalchemy.exc import IntegrityError
 
-from lab_tracker.auth import AuthContext
-from lab_tracker.errors import ConflictError, NotFoundError, ValidationError
+from lab_tracker.auth import AuthContext, Role
+from lab_tracker.errors import ConflictError, NotFoundError, PermissionDeniedError, ValidationError
 from lab_tracker.graph_drafting import PROVIDER, GraphDraftingError
 from lab_tracker.member_onboarding import (
     CHECKPOINT_CLIENT_KEY_PREFIX,
@@ -41,7 +41,10 @@ from lab_tracker.models import (
 from lab_tracker.note_text import NoteTextExcerpt, decode_utf8_excerpt, is_text_content_type
 from lab_tracker.patching import NOT_PROVIDED, PatchValue, is_provided
 from lab_tracker.photo_codes import DECODED_CODE_METADATA_KEYS
-from lab_tracker.provider_error_redaction import provider_error_message
+from lab_tracker.provider_error_redaction import (
+    configured_provider_secrets,
+    provider_error_message,
+)
 from lab_tracker.reference_registry import DeletableEntity
 from lab_tracker.services.analysis_service import AnalysisService
 from lab_tracker.services.base import BaseService, IdempotentCreateResult, ServiceContext
@@ -578,6 +581,18 @@ class NoteService(BaseService):
                 raise error from cause
             raise error
 
+    def _check_transcription_admin(self, actor: AuthContext | None) -> None:
+        # Admins bypass project membership. Their request-time role can go
+        # stale while a background task waits or a speech provider runs.
+        if (
+            actor is not None
+            and actor.role == Role.ADMIN
+            and not actor.is_system
+            and self._context.active_settings().is_auth_enabled()
+            and self.repository.user_role(actor.user_id) != Role.ADMIN
+        ):
+            raise PermissionDeniedError("Admin access changed while transcribing this note.")
+
     def auto_transcribe_voice_note(
         self,
         note_id: UUID,
@@ -599,6 +614,7 @@ class NoteService(BaseService):
             raise ValidationError(
                 "Member onboarding checkpoints cannot be transcribed outside the guided workflow."
             )
+        self._check_transcription_admin(actor)
         claimed_at = utc_now()
         claim_id = uuid4()
         with self.unit_of_work() as repository:
@@ -621,6 +637,9 @@ class NoteService(BaseService):
                 on_provider_call=on_provider_call,
             )
             with self.unit_of_work() as repository:
+                repository.lock_project_references(note.project_id)
+                self.authorization.require_contributor(note.project_id, actor=actor)
+                self._check_transcription_admin(actor)
                 current = repository.notes.apply_auto_transcription_result(
                     note_id,
                     claim_id=claim_id,
@@ -632,6 +651,7 @@ class NoteService(BaseService):
         except Exception:
             try:
                 with self.unit_of_work() as repository:
+                    repository.lock_project_references(note.project_id)
                     repository.notes.release_auto_transcription_claim(
                         note_id,
                         claim_id=claim_id,
@@ -663,12 +683,23 @@ class NoteService(BaseService):
             raise ValidationError(
                 "Member onboarding checkpoints cannot be transcribed outside the guided workflow."
             )
+        self._check_transcription_admin(actor)
         text, transcript_metadata, completed_at = self._request_voice_transcript(
             note=note,
             transcription_client=transcription_client,
             prompt=prompt,
         )
-        with self.unit_of_work() as repository:
+        # The provider may take minutes. Recheck access and the specific text
+        # being replaced under the edit lock, retaining unrelated note edits.
+        with self._locked_note(note_id, actor=actor) as latest, self.unit_of_work() as repository:
+            self._check_transcription_admin(actor)
+            if latest.transcribed_text != note.transcribed_text or any(
+                latest.metadata.get(key) != note.metadata.get(key)
+                for key in ("transcript_generated_at", "transcript_edited_at")
+            ):
+                raise ConflictError(
+                    "Transcript changed while waiting. Review the latest text before retrying."
+                )
             current = repository.notes.apply_transcription_result(
                 note_id,
                 text=text,
@@ -714,9 +745,10 @@ class NoteService(BaseService):
                 prompt=prompt,
             )
         except GraphDraftingError as exc:
-            raise ValidationError(
-                f"Voice transcription failed: {provider_error_message(exc)}"
-            ) from exc
+            message = provider_error_message(
+                exc, secrets=configured_provider_secrets(self._context.active_settings())
+            )
+            raise ValidationError(f"Voice transcription failed: {message}") from exc
         text = _transcript_text(transcript)
         if not text:
             raise ValidationError("Voice transcription response did not include text.")
@@ -779,8 +811,8 @@ class NoteService(BaseService):
 
     @contextmanager
     def _locked_note(self, note_id: UUID, *, actor: AuthContext | None) -> Iterator[Note]:
-        # Every save replaces all targets, even when only editing text or archiving.
-        # Read them after acquiring the same lock used by target deletion.
+        # A full note save replaces all targets, even for text edits or archiving.
+        # Serialize transcript merges with these saves and target deletion.
         located = self.get_note(note_id)
         self.authorization.require_contributor(located.project_id, actor=actor)
         with self.application_transaction():

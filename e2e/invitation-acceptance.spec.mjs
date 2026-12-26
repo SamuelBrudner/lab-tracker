@@ -1,7 +1,7 @@
 import { expect, test } from "@playwright/test";
 
 import { authEnabledBaseURL } from "../playwright.config.mjs";
-import { OWNER, registerOrLogin, responseData, waitForPost } from "./auth.mjs";
+import { OWNER, ownerSession, registerOrLogin, responseData, waitForPost } from "./auth.mjs";
 
 test("an invitation accepts one account without exposing its token in requests", async ({
   page,
@@ -46,4 +46,89 @@ test("an invitation accepts one account without exposing its token in requests",
   await expect(
     page.getByRole("heading", { name: "Set up your Lab Tracker" })
   ).toBeVisible();
+});
+
+function invitationRow(page, email) {
+  return page.getByRole("article").filter({
+    has: page.getByText(email, { exact: true }),
+    hasNot: page.getByRole("heading", { name: "Users" }),
+  });
+}
+
+test("a slow invite leaves the next address and role ready to send", async ({
+  page, request,
+}, info) => {
+  await ownerSession(page, request, "/app/users");
+  const suffix = `${info.repeatEachIndex}-${info.retry}`;
+  const first = `first-${suffix}@example.org`;
+  const second = `next-${suffix}@example.org`;
+  const address = page.getByLabel("Email", { exact: true });
+  const role = page.getByRole("form", { name: "Invite by Email" }).getByLabel("Global role");
+  const submit = page.getByRole("button", { name: "Create invite" });
+  const link = page.getByLabel("Invite link");
+  const saved = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  let holdFirstPost = true;
+  await page.route(url => url.pathname === "/auth/invitations", async route => {
+    if (!holdFirstPost || route.request().method() !== "POST") return route.continue();
+    holdFirstPost = false;
+    const response = await route.fetch();
+    saved.resolve(response);
+    await release.promise;
+    await route.fulfill({ response });
+  });
+
+  await address.fill(first);
+  await submit.click();
+  try {
+    await expect(await saved.promise).toBeOK();
+    await address.fill(second);
+    await role.selectOption("viewer");
+  } finally {
+    release.resolve();
+  }
+  await expect(link).toHaveValue(/#invite=linv_/);
+  const firstLink = await link.inputValue();
+  await expect(address).toHaveValue(second);
+  await expect(role).toHaveValue("viewer");
+  await submit.click();
+  await expect(link).not.toHaveValue(firstLink);
+  await expect(link).toHaveValue(/#invite=linv_/);
+  await page.reload();
+  for (const [email, expected] of [[first, "editor"], [second, "viewer"]]) {
+    const row = invitationRow(page, email);
+    await expect(row.getByText("pending")).toBeVisible();
+    await expect(row.getByText(new RegExp(`^${expected} · expires`))).toBeVisible();
+  }
+});
+
+test("an admin can revoke a saved invitation when its reply was lost", async ({
+  page, request,
+}, info) => {
+  const initialList = page.waitForResponse(response =>
+    new URL(response.url()).pathname === "/auth/invitations" && response.request().method() === "GET"
+  );
+  await ownerSession(page, request, "/app/users");
+  expect((await initialList).status()).toBe(200);
+  const email = `lost-${info.repeatEachIndex}-${info.retry}@example.org`;
+  const address = page.getByLabel("Email", { exact: true });
+  const row = invitationRow(page, email);
+  await page.route(url => url.pathname === "/auth/invitations", async route => {
+    if (route.request().method() !== "POST") return route.continue();
+    const response = await route.fetch();
+    await expect(response).toBeOK();
+    await route.abort("connectionreset");
+  });
+
+  await address.fill(email);
+  await page.getByRole("button", { name: "Create invite" }).click();
+  await expect(row.getByText("pending")).toBeVisible();
+  await expect(page.getByText(/check the invitations before retrying/i)).toBeVisible();
+  await expect(address).toHaveValue(email);
+  await expect(page.getByLabel("Invite link")).toHaveCount(0);
+  await row.getByRole("button", { name: "Revoke invite" }).click();
+  await expect(row.getByText("revoked")).toBeVisible();
+  await page.reload();
+  await expect(row.getByText("revoked")).toBeVisible();
+  await expect(row).toHaveCount(1);
 });

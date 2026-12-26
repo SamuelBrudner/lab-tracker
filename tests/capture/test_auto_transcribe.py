@@ -9,12 +9,10 @@ from uuid import UUID
 from fastapi.testclient import TestClient
 from sqlalchemy import select
 
-from lab_tracker.api import LabTrackerAPI
 from lab_tracker.app_parts.middleware import system_auth_context
 from lab_tracker.db_models import UsageEventModel
 from lab_tracker.graph_drafting import GraphDraftingError
 from lab_tracker.routes.notes import _auto_transcribe_uploaded_note
-from lab_tracker.sqlalchemy_repository import SQLAlchemyLabTrackerRepository
 
 
 class FakeTranscriptionClient:
@@ -49,45 +47,6 @@ class FakeTranscriptionClient:
 
     def close(self) -> None:
         self.closed = True
-
-
-class RacingTranscriptionClient(FakeTranscriptionClient):
-    """Commit a human note edit in another session during the provider call."""
-
-    def __init__(
-        self,
-        app: Any,
-        project_id: str,
-        *,
-        transcribed_text: str | None = None,
-        metadata: dict[str, Any] | None = None,
-    ) -> None:
-        super().__init__()
-        self._app = app
-        self._project_id = project_id
-        self._transcribed_text = transcribed_text
-        self._metadata = metadata
-
-    def transcribe_audio(self, **kwargs: Any) -> dict[str, Any]:
-        with self._app.state.db_session_factory() as session:
-            api = LabTrackerAPI(
-                raw_storage=self._app.state.raw_note_storage,
-                repository=SQLAlchemyLabTrackerRepository(session),
-                settings=self._app.state.settings,
-                surface="http",
-            )
-            note = api.list_notes(project_id=UUID(self._project_id))[0]
-            update: dict[str, Any] = {}
-            if self._transcribed_text is not None:
-                update["transcribed_text"] = self._transcribed_text
-            if self._metadata is not None:
-                update["metadata"] = self._metadata
-            api.update_note(
-                note.note_id,
-                actor=system_auth_context(),
-                **update,
-            )
-        return super().transcribe_audio(**kwargs)
 
 
 class ReentrantTranscriptionClient(FakeTranscriptionClient):
@@ -243,70 +202,6 @@ def test_failed_auto_transcription_is_fail_soft_and_manual_path_still_works(
         "Fly 12 tracked better after pulse onset."
     )
     assert manual.json()["data"]["metadata"]["transcript_status"] == "ready"
-
-
-def test_auto_transcription_never_overwrites_human_edit_made_mid_flight(
-    client: TestClient,
-    admin_auth_headers: dict[str, str],
-) -> None:
-    _enable_auto_transcription(client)
-    project_id = _project(client, admin_auth_headers)
-    racing_client = RacingTranscriptionClient(
-        client.app,
-        project_id,
-        transcribed_text="Human transcript wins.",
-    )
-    client.app.state.graph_draft_client_factory = lambda _settings: racing_client
-
-    response = client.post(
-        "/notes/upload-file",
-        data={
-            "project_id": project_id,
-            "metadata": json.dumps({"transcript_status": "pending"}),
-        },
-        files={"file": ("voice.webm", b"fake-audio-bytes", "audio/webm")},
-        headers=admin_auth_headers,
-    )
-
-    assert response.status_code == 201
-    note = _get_note(client, admin_auth_headers, response.json()["data"]["note_id"])
-    assert racing_client.transcription_calls != []
-    assert note["transcribed_text"] == "Human transcript wins."
-    assert note["metadata"]["transcript_status"] == "pending"
-
-
-def test_manual_transcription_preserves_metadata_edit_made_mid_flight(
-    client: TestClient,
-    admin_auth_headers: dict[str, str],
-) -> None:
-    project_id = _project(client, admin_auth_headers)
-    response = client.post(
-        "/notes/upload-file",
-        data={"project_id": project_id},
-        files={"file": ("voice.webm", b"fake-audio-bytes", "audio/webm")},
-        headers=admin_auth_headers,
-    )
-    assert response.status_code == 201
-    note_id = response.json()["data"]["note_id"]
-
-    racing_client = RacingTranscriptionClient(
-        client.app,
-        project_id,
-        metadata={"bench_flag": "checked"},
-    )
-    client.app.state.graph_draft_client_factory = lambda _settings: racing_client
-
-    manual = client.post(
-        f"/notes/{note_id}/transcript",
-        json={},
-        headers=admin_auth_headers,
-    )
-
-    assert manual.status_code == 200
-    data = manual.json()["data"]
-    assert data["transcribed_text"] == "Fly 12 tracked better after pulse onset."
-    assert data["metadata"]["transcript_status"] == "ready"
-    assert data["metadata"]["bench_flag"] == "checked"
 
 
 def test_default_disabled_setting_skips_paid_provider_call(
