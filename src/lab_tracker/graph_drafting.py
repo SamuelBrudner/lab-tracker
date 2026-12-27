@@ -714,8 +714,7 @@ class OpenAIGraphDraftClient:
             raise GraphDraftingError(
                 _response_error(response, secrets=(self._api_key,))
             )
-        _require_complete_transcription(response)
-        payload = _response_json(response)
+        payload = _transcription_payload(response, "OpenAI")
         text = payload.get("text")
         if not isinstance(text, str) or not text.strip():
             raise GraphDraftingError("Transcription response did not include text.")
@@ -1092,8 +1091,7 @@ class GoogleGraphDraftClient:
                     secrets=(self._api_key,),
                 )
             )
-        _require_complete_transcription(response)
-        payload = _provider_response_json(response, "Google")
+        payload = _transcription_payload(response, "Google")
         text = _gemini_output_text(payload, purpose="transcript")
         return {"text": text, "filename": filename, "content_type": content_type}
 
@@ -1689,11 +1687,15 @@ def _gemini_inline_data(data: bytes, content_type: str) -> dict[str, Any]:
     }
 
 
-def _require_complete_transcription(response: httpx.Response) -> None:
+def _transcription_payload(response: httpx.Response, provider: str) -> dict[str, Any]:
     # A redirect, pending job or partial response may include a text field.
     # Never save it over a transcript or echo its contents in an error.
     if response.status_code != 200:
         raise GraphDraftingError(f"Transcription did not complete (HTTP {response.status_code}).")
+    payload = _provider_response_json(response, provider)
+    if payload.get("error") is not None:
+        raise GraphDraftingError(f"Transcription did not complete. {provider} reported an error.")
+    return payload
 
 
 def _gemini_output_text(payload: dict[str, Any], *, purpose: str = "graph patch") -> str:

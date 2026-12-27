@@ -9,6 +9,7 @@ import sys
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import datetime
+from itertools import chain
 from pathlib import Path
 from typing import Any, get_args
 from urllib.parse import quote
@@ -882,7 +883,7 @@ class LabTrackerAPIClient:
             for claim_status in ANSWERING_CLAIM_STATUSES:
                 claims.extend(collect("claims", self.list_claims, lookup_project_id, claim_status))
 
-        if not project_rows_match(project_id, questions=questions, claims=claims):
+        if not project_rows_match(project_id, chain(questions, claims)):
             raise LabTrackerAPIError(
                 "The response belongs to a different project.", code="project_mismatch"
             )
@@ -1668,8 +1669,18 @@ def _validate_claim_status(status: str | None) -> str | None:
     )
 
 
+def next_action_arguments(payload: JsonObject) -> JsonObject:
+    action = payload.get("next_action")
+    arguments = action.get("arguments") if isinstance(action, dict) else None
+    return arguments if isinstance(arguments, dict) else {}
+
+
 def _checked_goals(response: JsonObject, project_id: str | None) -> JsonObject:
-    if not project_rows_match(project_id, goals=_payload_items(response)):
+    # A shared goal can have no owner. Its follow-up still has to respect
+    # the project the caller selected.
+    if not project_rows_match(
+        project_id, _payload_items(response), shared_goals=True
+    ) or not project_rows_match(project_id, [next_action_arguments(response)]):
         raise LabTrackerAPIError(
             "The response belongs to a different project.", code="project_mismatch"
         )

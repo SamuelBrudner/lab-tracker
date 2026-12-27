@@ -149,6 +149,10 @@ class SQLAlchemyNoteRepository(EntityRepository[Note]):
             return None
 
         metadata = dict(row.note_metadata or {})
+        # Clearing a transcript is an edit. A queued task must respect it
+        # even when the editor saved before the first provider call.
+        if metadata.get("transcript_edited_at"):
+            return None
         existing_claim = metadata.get(_AUTO_TRANSCRIPTION_CLAIM_ID)
         existing_claimed_at = _metadata_datetime(
             metadata.get(_AUTO_TRANSCRIPTION_CLAIMED_AT)

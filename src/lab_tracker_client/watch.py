@@ -1518,15 +1518,32 @@ def _sync_event(
     raise LTValidationError(f"Unsupported watch sink: {event['sink']}")
 
 
-def _receipt_id(record: LTRecord, key: str, project_id: str) -> str:
-    # A malformed reply may still include a project ID. It cannot confirm
-    # either the uploaded note or a requested draft.
-    value = record.get(key)
-    if not isinstance(value, str) or not value.strip():
+def _receipt_id(record: LTRecord | None, key: str, project_id: str | None = None) -> str:
+    # A different ID on the same receipt cannot stand in for the saved record.
+    value = record.get(key) if record is not None else None
+    if record is None or not isinstance(value, str) or not value.strip():
         raise LTAPIError(f"Delivery could not be confirmed. The reply lacked {key}.")
-    if str(record.get("project_id", project_id)).lower() != project_id.lower():
+    if project_id and str(record.get("project_id", project_id)).lower() != project_id.lower():
         raise LTAPIError("Delivery could not be confirmed. The reply belongs to another project.")
     return value
+
+
+def _note_receipt_id(
+    note: LTRecord | None, project_id: str, expected: Mapping[str, NoteMetadataScalar]
+) -> str:
+    note_id = _receipt_id(note, "note_id", project_id)
+    # Older servers can return just an ID. When evidence fields are present,
+    # a receipt for another file or run must never trigger a draft.
+    metadata = note.get("metadata") if note else None
+    if isinstance(metadata, Mapping):
+        for key in (
+            "evidence_source_provider",
+            "evidence_source_external_id",
+            "evidence_content_hash",
+        ):
+            if key in metadata and metadata[key] != expected[key]:
+                raise LTAPIError("Delivery could not be confirmed. The reply names other evidence.")
+    return note_id
 
 
 def _sync_staged_note(
@@ -1575,7 +1592,8 @@ def _sync_staged_note(
                 metadata=_event_metadata(event, project_id=project_id),
                 targets=targets,
             )
-            note = capture.note
+            # A figure revision may legitimately use a different evidence key.
+            note_id = _receipt_id(capture.note, "note_id", project_id)
             action = "skipped" if capture.action == "coalesced" else capture.action
             reason = "duplicate" if capture.action == "coalesced" else capture.reason
         else:
@@ -1611,10 +1629,9 @@ def _sync_staged_note(
                     sink=event["sink"],
                     reason="dry_run",
                 )
-            note = result.note
+            note_id = _note_receipt_id(result.note, project_id, result.metadata)
             action = result.action
             reason = result.reason
-        note_id = str(note.id) if note is not None else None
     elif not note_id:
         # Content-bearing events (e.g. git snapshots) carry their evidence
         # text in the reserved payload.body key; other events render.
@@ -1676,7 +1693,7 @@ def _sync_staged_note(
         else:
             action = "skipped"
             reason = "duplicate"
-        note_id = _receipt_id(note, "note_id", project_id)
+        note_id = _note_receipt_id(note, project_id, metadata)
         if action == "imported":
             index[evidence_key] = note
     else:
@@ -1748,7 +1765,14 @@ def _sync_acquisition_output(
         checksum=checksum,
         size_bytes=int(size_bytes) if size_bytes is not None else None,
     )
-    output_id = str(output["output_id"])
+    output_id = _receipt_id(output, "output_id")
+    if (
+        str(output.get("session_id", session_id)).lower() != session_id.lower()
+        or output.get("file_path", file_path) != file_path
+        or output.get("checksum", checksum) != checksum
+        or (size_bytes is not None and output.get("size_bytes", size_bytes) != int(size_bytes))
+    ):
+        raise LTAPIError("Delivery could not be confirmed. The reply names another session output.")
     _record_sync_success(
         path,
         event,

@@ -22,7 +22,8 @@ describe("UsersPage invitations", () => {
     link = "https://lab.example.org/app/#invite=signed-token",
     delay,
     revokeFailure,
-    afterIssue = "pending",
+    afterIssue = {},
+    receipt = {},
   } = {}) {
     const issued = [];
     const invitationId = "11111111-1111-4111-8111-111111111111";
@@ -54,10 +55,11 @@ describe("UsersPage invitations", () => {
           issued.push(invitation.email);
           const result = apiResponse({
             ...invitation,
+            ...receipt,
             invite_url: link,
             mailto_url: "mailto:member%40example.org?subject=Lab%20Tracker%20invitation",
           }, 201);
-          invitation = { ...invitation, status: afterIssue };
+          invitation = { ...invitation, ...afterIssue };
           return result;
         },
       },
@@ -67,6 +69,10 @@ describe("UsersPage invitations", () => {
         response: () => {
           if (invitation.status === "consumed") {
             return errorResponse("Consumed invitations cannot be revoked.", 422);
+          }
+          if (revokeFailure === "stale") {
+            revokeFailure = undefined;
+            return apiResponse({ ...invitation, invitation_id: "older", status: "revoked" });
           }
           if (revokeFailure === "request") throw new TypeError("Network unavailable");
           invitation = { ...invitation, status: "revoked", revoked_at: "2026-06-16T12:01:00Z" };
@@ -137,7 +143,7 @@ describe("UsersPage invitations", () => {
   }
 
   it("keeps the address when a second admin revokes the invitation before the reply", async () => {
-    renderInvites({ afterIssue: "revoked" });
+    renderInvites({ afterIssue: { status: "revoked" } });
     const email = screen.getByLabelText("Email");
     fireEvent.change(email, { target: { value: "member@example.org" } });
     fireEvent.click(screen.getByRole("button", { name: "Create invite" }));
@@ -146,6 +152,40 @@ describe("UsersPage invitations", () => {
     expect(screen.getByRole("status")).toHaveTextContent(/no longer pending/i);
     expect(screen.queryByLabelText("Invite link")).not.toBeInTheDocument();
     expect(email).toHaveValue("member@example.org");
+  });
+
+  it.each([
+    ["another recipient", { receipt: { email: "other@example.org" } }],
+    ["another role", { receipt: { role: "admin" } }],
+    ["a consumed receipt", { receipt: { status: "consumed" } }],
+    ["a different saved role", { afterIssue: { role: "admin" } }],
+  ])("keeps the draft and withholds the link for %s", async (_, options) => {
+    renderInvites(options);
+    const email = screen.getByLabelText("Email");
+    fireEvent.change(email, { target: { value: "member@example.org" } });
+    fireEvent.click(screen.getByRole("button", { name: "Create invite" }));
+
+    expect(await screen.findByText("pending")).toBeVisible();
+    expect(screen.getByRole("status")).toHaveTextContent(/check the invitations before retrying/i);
+    expect(screen.queryByLabelText("Invite link")).not.toBeInTheDocument();
+    expect(screen.queryByRole("link", { name: "Email invite" })).not.toBeInTheDocument();
+    expect(email).toHaveValue("member@example.org");
+    expect(screen.getByRole("button", { name: "Revoke invite" })).toBeEnabled();
+  });
+
+  it("will not offer the previous link again when reissuing to the same address", async () => {
+    // The second POST replays the first receipt, including its ID.
+    await issueInvite();
+    const email = screen.getByLabelText("Email");
+    fireEvent.change(email, { target: { value: "member@example.org" } });
+    const submit = screen.getByRole("button", { name: "Create invite" });
+    fireEvent.click(submit);
+
+    await waitFor(() => expect(submit).toBeEnabled());
+    expect(screen.getByRole("status")).toHaveTextContent(/could not confirm/i);
+    expect(screen.queryByLabelText("Invite link")).not.toBeInTheDocument();
+    expect(email).toHaveValue("member@example.org");
+    expect(screen.getByRole("button", { name: "Revoke invite" })).toBeEnabled();
   });
 
   it("withdraws the link after a refresh shows another admin revoked the invite", async () => {
@@ -178,6 +218,21 @@ describe("UsersPage invitations", () => {
     expect(screen.getByRole("status")).toHaveTextContent("Invitation revoked.");
     expect(screen.queryByLabelText("Invite link")).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Revoke invite" })).not.toBeInTheDocument();
+  });
+
+  it("allows a retry when a stale revocation reply leaves this invite pending", async () => {
+    await issueInvite({ revokeFailure: "stale" });
+    const revoke = screen.getByRole("button", { name: "Revoke invite" });
+    fireEvent.click(revoke);
+
+    await waitFor(() => expect(revoke).toBeEnabled());
+    expect(screen.getByRole("status")).toHaveTextContent(/could not confirm/i);
+    expect(screen.getByText("pending")).toBeVisible();
+    expect(screen.getByLabelText("Invite link")).toBeVisible();
+    fireEvent.click(revoke);
+    expect(await screen.findByText("revoked")).toBeVisible();
+    expect(screen.getByRole("status")).toHaveTextContent("Invitation revoked.");
+    expect(screen.queryByLabelText("Invite link")).not.toBeInTheDocument();
   });
 
   it("keeps a pending invitation usable when the revoke never arrived", async () => {

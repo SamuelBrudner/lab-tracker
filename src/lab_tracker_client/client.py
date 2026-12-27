@@ -983,22 +983,23 @@ class LabTracker:
         limit: int = MAX_PAGE_SIZE,
         offset: int = 0,
     ) -> list[LTRecord]:
-        path = "/goals" if project_id is None else f"/projects/{project_id}/goals"
-        goals = self._list_all(
-            path,
-            params={
-                "status": _validate_optional_enum(
-                    status,
-                    field_name="goal status",
-                    allowed_values=GOAL_STATUS_VALUES,
-                ),
-            },
-            limit=limit,
-            offset=offset,
+        status = _validate_optional_enum(
+            status, field_name="goal status", allowed_values=GOAL_STATUS_VALUES
         )
-        if not project_rows_match(project_id, goals=goals):
-            raise LTAPIError("The response belongs to a different project.")
-        return goals
+        return list(self._iter_goals(project_id, status=status, limit=limit, offset=offset))
+
+    def _iter_goals(
+        self,
+        project_id: str | None,
+        *,
+        status: str | None = None,
+        limit: int | None = None,
+        offset: int = 0,
+    ) -> Iterator[LTRecord]:
+        path = "/goals" if project_id is None else f"/projects/{project_id}/goals"
+        return self._iter_all(
+            path, params={"status": status}, offset=offset, limit=limit, goal_project_id=project_id
+        )
 
     def next_questions(
         self,
@@ -1007,10 +1008,9 @@ class LabTracker:
         limit: int = 5,
     ) -> JsonObject:
         # The requested limit applies after ranking, across every page.
-        goal_path = "/goals" if project_id is None else f"/projects/{project_id}/goals"
         goals: list[JsonObject] = []
         for status in OPEN_GOAL_STATUSES:
-            goals.extend(self._iter_all(goal_path, params={"status": status}))
+            goals.extend(self._iter_goals(project_id, status=status))
         if not goals:
             return build_next_questions_payload([], [], [], limit=limit)
 
@@ -1031,8 +1031,6 @@ class LabTracker:
                     )
                 )
 
-        if not project_rows_match(project_id, goals=goals, questions=questions, claims=claims):
-            raise LTAPIError("The response belongs to a different project.")
         return build_next_questions_payload(goals, questions, claims, limit=limit)
 
     def find_project_by_name(self, name: str) -> LTRecord | None:
@@ -1794,33 +1792,38 @@ class LabTracker:
         *,
         params: JsonObject | None = None,
         offset: int = 0,
+        limit: int | None = None,
+        goal_project_id: str | None = None,
     ) -> Iterator[LTRecord]:
+        # A goal's project is in the URL. Other lists use a query filter.
+        filters = params or {}
+        project_id = filters.get("project_id", goal_project_id)
+        remaining = _validate_limit(limit) if limit is not None else None
         current_offset = _validate_offset(offset)
-        while True:
+        while remaining is None or remaining > 0:
+            page_size = remaining if remaining is not None else MAX_PAGE_SIZE
             payload = self._request(
-                "GET",
-                path,
-                params={
-                    **(params or {}),
-                    "limit": MAX_PAGE_SIZE,
-                    "offset": current_offset,
-                },
+                "GET", path, params={**filters, "limit": page_size, "offset": current_offset}
             )
-            page_items = payload.get("data")
-            if not isinstance(page_items, list):
+            data = payload.get("data")
+            if not isinstance(data, list):
                 raise LTAPIError(f"{path} response did not include a list data field.")
-            for item in page_items:
-                yield _record(item)
+            # Check the entire page before a lookup can reuse a record, edit it
+            # or write a sidecar based on a stale project selection.
+            rows = [_record(item) for item in data]
+            if not project_rows_match(project_id, rows, shared_goals=goal_project_id is not None):
+                raise LTAPIError("The response belongs to a different project.")
+            if not rows:
+                break
+            yield from rows if remaining is None else rows[:remaining]
+            current_offset += len(rows)
+            if remaining is not None:
+                remaining -= len(rows)
             meta = payload.get("meta")
-            returned_count = len(page_items)
-            if not isinstance(meta, dict):
-                if returned_count < MAX_PAGE_SIZE:
+            if isinstance(meta, dict):
+                if current_offset >= int(meta.get("total") or 0):
                     break
-                current_offset += returned_count
-                continue
-            total = int(meta.get("total") or 0)
-            current_offset += returned_count
-            if current_offset >= total or returned_count == 0:
+            elif remaining is not None or len(rows) < page_size:
                 break
 
     def _list_all(
@@ -1831,37 +1834,7 @@ class LabTracker:
         limit: int | None = MAX_PAGE_SIZE,
         offset: int = 0,
     ) -> list[LTRecord]:
-        if limit is None:
-            return list(self._iter_all(path, params=params, offset=offset))
-        page_size = _validate_limit(limit)
-        current_offset = _validate_offset(offset)
-        items: list[LTRecord] = []
-        while True:
-            remaining = page_size - len(items)
-            if remaining <= 0:
-                break
-            payload = self._request(
-                "GET",
-                path,
-                params={
-                    **(params or {}),
-                    "limit": min(page_size, remaining),
-                    "offset": current_offset,
-                },
-            )
-            page_items = payload.get("data")
-            if not isinstance(page_items, list):
-                raise LTAPIError(f"{path} response did not include a list data field.")
-            items.extend(_record(item) for item in page_items)
-            meta = payload.get("meta")
-            if not isinstance(meta, dict):
-                break
-            total = int(meta.get("total") or 0)
-            returned_count = len(page_items)
-            current_offset += returned_count
-            if len(items) >= page_size or current_offset >= total or returned_count == 0:
-                break
-        return items
+        return list(self._iter_all(path, params=params, limit=limit, offset=offset))
 
     def _request(
         self,

@@ -9,6 +9,7 @@ from lab_tracker.mcp_api_client import (
     GRAPH_NEIGHBORHOOD_ENTITY_TYPE_VALUES,
     JsonObject,
     LabTrackerAPIError,
+    next_action_arguments,
 )
 
 
@@ -79,9 +80,8 @@ def _project_labels(data: object) -> Iterator[object]:
 
 def _response_projects(payload: JsonObject) -> Iterator[object]:
     yield from _project_labels(payload.get("data"))
-    action = payload.get("next_action")
-    arguments = action.get("arguments") if isinstance(action, dict) else None
-    if isinstance(arguments, dict) and "project_id" in arguments:
+    arguments = next_action_arguments(payload)
+    if "project_id" in arguments:
         yield arguments["project_id"]
 
 

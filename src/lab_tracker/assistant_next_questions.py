@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from collections.abc import Iterable
-from itertools import chain
 from typing import Any
 from uuid import UUID
 
@@ -44,10 +43,9 @@ def is_research_facing_prompt(text: str) -> bool:
 
 def project_rows_match(
     project_id: str | None,
+    rows: Iterable[JsonObject],
     *,
-    goals: Iterable[JsonObject] = (),
-    questions: Iterable[JsonObject] = (),
-    claims: Iterable[JsonObject] = (),
+    shared_goals: bool = False,
 ) -> bool:
     """A stale row can expose a goal or make a local question look answered.
 
@@ -56,14 +54,14 @@ def project_rows_match(
     """
     if project_id is None:
         return True
-    for row in chain((g for g in goals if g.get("project_id") is not None), questions, claims):
+    for row in rows:
         owner = row.get("project_id", project_id)
-        if owner == project_id:
+        if owner == project_id or (shared_goals and owner is None):
             continue
         if not isinstance(owner, str):
             return False
         try:
-            if UUID(owner) != UUID(project_id):
+            if UUID(owner) != UUID(str(project_id)):
                 return False
         except ValueError:
             return False

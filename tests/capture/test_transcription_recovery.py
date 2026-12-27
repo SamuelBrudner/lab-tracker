@@ -4,10 +4,12 @@ import json
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from threading import Event
+from uuid import UUID
 
 import httpx
 import pytest
 
+from lab_tracker.app_parts.middleware import system_auth_context
 from lab_tracker.auth import Role
 from lab_tracker.graph_drafting import (
     GoogleGraphDraftClient,
@@ -183,6 +185,30 @@ def test_manual_transcription_preserves_metadata_edit_made_mid_flight(race_proje
     assert note["metadata"]["bench_flag"] == "checked"
 
 
+def test_duplicate_background_task_avoids_a_second_paid_transcription(race_project):
+    client, headers, project = race_project
+    client.app.state.settings.auto_transcribe_voice_captures = True
+
+    class SecondProvider:
+        def transcribe_audio(self, **kwargs):
+            pytest.fail("The duplicate task sent the audio twice")
+
+    with _pending_request(client, lambda: _upload(client, headers, project)) as upload:
+        [note] = _read(client, headers, f"/notes?project_id={project}")
+        with client.app.state.db_session_factory() as session:
+            api = client.app.state.session_api_factory(session, surface="background")
+            duplicate = api.auto_transcribe_voice_note(
+                UUID(note["note_id"]),
+                transcription_client=SecondProvider(),
+                actor=system_auth_context(),
+            )
+        assert duplicate.transcribed_text is None
+
+    assert upload.result().status_code == 201
+    saved = _read(client, headers, "/notes/" + note["note_id"])
+    assert saved["transcribed_text"] == "First transcription"
+
+
 def test_auto_transcription_never_overwrites_human_edit_made_mid_flight(race_project):
     client, headers, project = race_project
     client.app.state.settings.auto_transcribe_voice_captures = True
@@ -313,6 +339,30 @@ def test_google_transcription_saves_all_spoken_text_and_no_reasoning(client, adm
         (GoogleGraphDraftClient, 307, _google_reply({"text": "Incomplete spoken words."}), "307"),
         (OpenAIGraphDraftClient, 307, {"text": "Incomplete spoken words."}, "307"),
         (OpenAIGraphDraftClient, 206, {"text": "Incomplete spoken words."}, "206"),
+        (
+            OpenAIGraphDraftClient,
+            200,
+            {"text": "Incomplete spoken words.", "error": {"message": "quota"}},
+            "did not complete",
+        ),
+        (
+            GoogleGraphDraftClient,
+            200,
+            {**_google_reply({"text": "Incomplete spoken words."}), "error": {"code": 429}},
+            "did not complete",
+        ),
+        (
+            OpenAIGraphDraftClient,
+            200,
+            {"text": "Incomplete spoken words.\x00more"},
+            "invalid text",
+        ),
+        (
+            GoogleGraphDraftClient,
+            200,
+            _google_reply({"text": "Incomplete spoken words.\ud800"}),
+            "invalid text",
+        ),
     ],
     ids=[
         "truncated",
@@ -322,6 +372,10 @@ def test_google_transcription_saves_all_spoken_text_and_no_reasoning(client, adm
         "google-redirect",
         "openai-redirect",
         "partial",
+        "openai-error",
+        "google-error",
+        "embedded-nul",
+        "unpaired-surrogate",
     ],
 )
 def test_unfinished_voice_response_stays_retryable(
@@ -334,7 +388,8 @@ def test_unfinished_voice_response_stays_retryable(
 
     def respond(request):
         if not ready:
-            return httpx.Response(status, json=failure)
+            # A provider can send a JSON escape that has no UTF-8 representation.
+            return httpx.Response(status, content=json.dumps(failure).encode())
         final = {"text": "Pulse at noon."}
         answer = _google_reply(final) if provider is GoogleGraphDraftClient else final
         return httpx.Response(200, json=answer)
@@ -363,3 +418,48 @@ def test_unfinished_voice_response_stays_retryable(
     retried = client.post(f"{path}/transcript", headers=headers)
     assert retried.status_code == 200, retried.text
     assert _read(client, headers, path)["transcribed_text"] == "Pulse at noon."
+
+
+@pytest.mark.parametrize("automatic", [False, True], ids=["typed", "corrected"])
+def test_voice_upload_retry_returns_a_reviewed_transcript_without_replacing_it(
+    client, admin_auth_headers, automatic
+):
+    headers = admin_auth_headers
+    project = _project(client, headers)
+    client.app.state.settings.auto_transcribe_voice_captures = automatic
+    _voice_provider(
+        client,
+        OpenAIGraphDraftClient,
+        lambda request: httpx.Response(200, json={"text": "Initial draft"}),
+    )
+    submitted = {
+        "client_capture_id": "offline-memo",
+        "metadata": json.dumps({"capture_hint": "Window", "transcript_status": "pending"}),
+    }
+    first = _upload(client, headers, project, **submitted)
+    assert first.status_code == 201, first.text
+    path = "/notes/" + first.json()["data"]["note_id"]
+    current = _read(client, headers, path)
+    assert current["transcribed_text"] == ("Initial draft" if automatic else None)
+    reviewed = {
+        "transcribed_text": "Human correction",
+        "metadata": {
+            **current["metadata"],
+            "transcript_edited_at": "2026-12-26T12:00:00Z",
+            "transcript_status": "ready",
+        },
+    }
+    edited = client.patch(path, json=reviewed, headers=headers)
+    assert edited.status_code == 200, edited.text
+
+    # The offline device is still waiting for its upload receipt.
+    replay = _upload(client, headers, project, **submitted)
+    assert replay.status_code == 200, replay.text
+    assert replay.json()["data"] == edited.json()["data"]
+    for change in (
+        {"transcribed_text": "Replacement"},
+        {"metadata": json.dumps({"capture_hint": "Door"})},
+    ):
+        changed = _upload(client, headers, project, **{**submitted, **change})
+        assert changed.status_code == 409, changed.text
+    assert _read(client, headers, f"/notes?project_id={project}") == [edited.json()["data"]]

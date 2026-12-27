@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import re
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from datetime import datetime, timedelta
@@ -544,16 +545,27 @@ class NoteService(BaseService):
             "origin_model": origin_model,
             "origin_prompt_version": origin_prompt_version,
         }
+        stored_metadata = _canonical_capture_metadata(existing.metadata)
+        # A phone may still be retrying the original audio after the reviewer
+        # typed or corrected its transcript. Keep comparing all submitted edits.
+        reviewed_audio = (
+            raw_asset is not None
+            and raw_asset.content_type.lower().startswith("audio/")
+            and transcribed_text is None
+            and "transcript_edited_at" not in metadata
+            and bool(stored_metadata.get("transcript_edited_at"))
+        )
+        if reviewed_audio:
+            stored_metadata.pop("transcript_edited_at")
+        stored_text = existing.transcribed_text
+        if transcribed_text is None and (reviewed_audio or _has_provider_transcript(existing)):
+            stored_text = None
         stored = {
             "raw_content": existing.raw_content,
             "raw_asset": _canonical_raw_asset(existing.raw_asset),
-            "transcribed_text": (
-                None
-                if transcribed_text is None and _has_provider_transcript(existing)
-                else existing.transcribed_text
-            ),
+            "transcribed_text": stored_text,
             "targets": _canonical_targets(existing.targets),
-            "metadata": _canonical_capture_metadata(existing.metadata),
+            "metadata": stored_metadata,
             "status": existing.status,
             "origin": existing.origin,
             "change_set_id": existing.change_set_id,
@@ -752,6 +764,10 @@ class NoteService(BaseService):
         text = _transcript_text(transcript)
         if not text:
             raise ValidationError("Voice transcription response did not include text.")
+        # A JSON string can contain a lone surrogate or a NUL. Reject it
+        # before it can break a UTF-8 response or a PostgreSQL write.
+        if re.search(r"[\x00\ud800-\udfff]", text):
+            raise ValidationError("Voice transcription response contained invalid text.")
         completed_at = utc_now()
         transcript_metadata: dict[str, NoteMetadataScalar] = {
             "transcript_status": "ready",

@@ -125,6 +125,7 @@ def test_unreadable_run_cannot_claim_a_successful_retry(delivery):
         ("upload", "unavailable"),
         ("upload", "missing-id"),
         ("upload", "wrong-project"),
+        ("upload", "wrong-run"),
         ("draft", "unavailable"),
         ("draft", "missing-id"),
         ("draft", "wrong-project"),
@@ -152,6 +153,11 @@ def test_unconfirmed_delivery_can_retry_without_resending_a_saved_note(
             if problem == "wrong-project":
                 field = "note_id" if upload else "change_set_id"
                 data = {"project_id": "another-project", field: "another-id"}
+            if problem == "wrong-run":
+                data.update(
+                    note_id="another-note",
+                    metadata={"evidence_source_external_id": "another-run"},
+                )
             if problem == "wrong-note":
                 data.update(change_set_id="other-draft", source_note_id="another-note")
             return httpx.Response(201, json={"data": data})

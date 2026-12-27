@@ -141,3 +141,26 @@ def test_a_damaged_page_cannot_be_mistaken_for_an_empty_or_complete_ranking(call
     assert reply.get("error", {}).get("code") == "invalid_response"
     assert not reply.get("data")
     assert "Run controls?" not in str(reply)
+
+
+@pytest.mark.parametrize("tool", ["lab_tracker_list_goals", "lab_tracker_list_node_goals"])
+def test_goal_follow_up_cannot_switch_the_selected_project(call, tool):
+    options = (
+        {}
+        if tool == "lab_tracker_list_goals"
+        else {"entity_type": "question", "entity_id": QUESTION}
+    )
+    reply = {
+        "data": [{"title": "Shared plan", "project_id": None}],
+        "next_action": {
+            "tool": "lab_tracker_next_questions",
+            "arguments": {"project_id": OTHER_ID},
+        },
+    }
+    denied = call(tool, response=reply, **options)
+    assert denied.get("error", {}).get("code") == "project_mismatch"
+    assert OTHER_ID not in str(denied)
+    reply["next_action"]["arguments"]["project_id"] = PROJECT_ID.upper()
+    listed = call(tool, response=reply, **options)
+    assert listed["data"] == reply["data"]
+    assert listed["next_action"] == reply["next_action"]

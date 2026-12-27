@@ -132,3 +132,39 @@ test("an admin can revoke a saved invitation when its reply was lost", async ({
   await expect(row.getByText("revoked")).toBeVisible();
   await expect(row).toHaveCount(1);
 });
+
+test("a stale invite receipt cannot resend the previous member's link", async ({
+  page, request,
+}, info) => {
+  await ownerSession(page, request, "/app/users");
+  const suffix = `${info.repeatEachIndex}-${info.retry}@example.org`;
+  const email = `later-${suffix}`;
+  const address = page.getByLabel("Email", { exact: true });
+  const submit = page.getByRole("button", { name: "Create invite" });
+  const row = invitationRow(page, email);
+  const first = waitForPost(page, "/auth/invitations");
+  await address.fill(`earlier-${suffix}`);
+  await submit.click();
+  const previous = await responseData(await first);
+  await expect(page.getByLabel("Invite link")).toBeVisible();
+
+  await page.route(url => url.pathname === "/auth/invitations", async route => {
+    if (route.request().method() !== "POST") return route.continue();
+    const response = await route.fetch();
+    await expect(response).toBeOK();
+    await route.fulfill({ status: 201, json: { data: previous } });
+  });
+  await address.fill(email);
+  await submit.click();
+  await expect(row.getByText("pending")).toBeVisible();
+  await expect(address).toHaveValue(email);
+  await expect(page.getByLabel("Invite link")).toHaveCount(0);
+  await expect(page.getByRole("link", { name: "Email invite" })).toHaveCount(0);
+  await expect(page.getByText(/check the invitations before retrying/i)).toBeVisible();
+
+  await row.getByRole("button", { name: "Revoke invite" }).click();
+  await expect(row.getByText("revoked")).toBeVisible();
+  await page.reload();
+  await expect(row.getByText("revoked")).toBeVisible();
+  await expect(invitationRow(page, previous.email).getByText("pending")).toBeVisible();
+});

@@ -56,8 +56,14 @@ function useDirectory(load, token, label, onLoaded) {
   return { rows, refresh, notice };
 }
 
-function inviteStatus(rows, id) {
-  return rows?.find(row => row.invitation_id === id)?.status;
+function listedInvite(rows, id) {
+  return rows?.find(row => row.invitation_id === id);
+}
+
+function matchesPendingInvite(invitation, email, role) {
+  return invitation?.status === "pending" &&
+    invitation.role === role &&
+    invitation.email.toLowerCase() === email.trim().toLowerCase();
 }
 
 function UserAdministration({ token, setBusy, setFlash }) {
@@ -69,9 +75,11 @@ function UserAdministration({ token, setBusy, setFlash }) {
   const users = useDirectory(authGateway.listUsers, token, "users");
   // A recipient or a second admin may already have used or revoked the link.
   const reconcileLink = React.useCallback(rows => {
-    setLatestInvitation(current =>
-      current && inviteStatus(rows, current.invitation_id) === "pending" ? current : null
-    );
+    setLatestInvitation(current => {
+      if (!current) return null;
+      const saved = listedInvite(rows, current.invitation_id);
+      return matchesPendingInvite(saved, current.email, current.role) ? current : null;
+    });
   }, []);
   const invitations = useDirectory(authGateway.listInvitations, token, "invitations", reconcileLink);
 
@@ -148,17 +156,28 @@ function UserAdministration({ token, setBusy, setFlash }) {
         if (err.status >= 400 && err.status < 500) throw err;
         // A lost reply can leave a valid grant without its one-time link.
         // Show the updated list so it can be revoked before another submit.
+        setLatestInvitation(null);
         await invitations.refresh();
         throw new Error("Could not confirm the invite. Check the invitations before retrying.", {
           cause: err,
         });
       }
+      // Never leave the previous recipient's link beside a new result.
+      setLatestInvitation(null);
       const rows = await invitations.refresh();
-      if (rows && inviteStatus(rows, invitation.invitation_id) !== "pending") {
+      const saved = listedInvite(rows, invitation.invitation_id);
+      if (rows && saved?.status !== "pending") {
         throw new Error("This invitation is no longer pending. Check the invitations before retrying.");
       }
+      // A stale receipt can name another valid, pending invitation.
+      if (
+        listedInvite(invitations.rows, invitation.invitation_id) ||
+        !matchesPendingInvite(invitation, inviteEmail, inviteRole) ||
+        (saved && !matchesPendingInvite(saved, inviteEmail, inviteRole))
+      ) {
+        throw new Error("Could not confirm the invite. Check the invitations before retrying.");
+      }
       if (!invitation.invite_url?.trim()) {
-        setLatestInvitation(null);
         throw new Error("No invite link was returned. Check the invitations before retrying.");
       }
       setLatestInvitation(invitation);
@@ -168,17 +187,24 @@ function UserAdministration({ token, setBusy, setFlash }) {
 
   function revokeInvitation(invitationId) {
     return save(async () => {
+      let receipt;
+      let failure;
       try {
-        await authGateway.revokeInvitation(invitationId, { token });
+        receipt = await authGateway.revokeInvitation(invitationId, { token });
       } catch (err) {
-        const rows = await invitations.refresh();
-        if (inviteStatus(rows, invitationId) !== "revoked") throw err;
-        return;
+        failure = err;
       }
-      setLatestInvitation((current) =>
-        current?.invitation_id === invitationId ? null : current
-      );
-      await invitations.refresh();
+      const revoked = receipt?.invitation_id === invitationId && receipt.status === "revoked";
+      if (revoked) {
+        setLatestInvitation(current =>
+          current?.invitation_id === invitationId ? null : current
+        );
+      }
+      const rows = await invitations.refresh();
+      const confirmed = rows ? listedInvite(rows, invitationId)?.status === "revoked" : revoked;
+      if (!confirmed) {
+        throw failure || new Error("Could not confirm the revocation. Check the invitations before retrying.");
+      }
     }, "Invitation revoked.", "Failed to revoke invitation.");
   }
 
