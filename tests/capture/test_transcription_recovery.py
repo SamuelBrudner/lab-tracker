@@ -463,3 +463,27 @@ def test_voice_upload_retry_returns_a_reviewed_transcript_without_replacing_it(
         changed = _upload(client, headers, project, **{**submitted, **change})
         assert changed.status_code == 409, changed.text
     assert _read(client, headers, f"/notes?project_id={project}") == [edited.json()["data"]]
+
+
+@pytest.mark.parametrize("provider", [OpenAIGraphDraftClient, GoogleGraphDraftClient])
+def test_unreadable_quota_message_keeps_the_draft_retryable(client, admin_auth_headers, provider):
+    headers = admin_auth_headers
+    project = _project(client, headers)
+    first = _upload(client, headers, project, transcribed_text="Keep draft")
+    note = first.json()["data"]
+    path = f"/notes/{note['note_id']}"
+    failure = {"error": {"message": "quota \ud800 exceeded for demo-key"}}
+    _voice_provider(
+        client, provider, lambda request: httpx.Response(429, content=json.dumps(failure).encode())
+    )
+    response = client.post(f"{path}/transcript", headers=headers)
+    assert response.status_code == 422, response.text
+    assert "quota" in response.text
+    assert "demo-key" not in response.text
+    assert _read(client, headers, path) == note
+    final = {"text": "Reviewed recording."}
+    reply = _google_reply(final) if provider is GoogleGraphDraftClient else final
+    _voice_provider(client, provider, lambda request: httpx.Response(200, json=reply))
+    retried = client.post(f"{path}/transcript", headers=headers)
+    assert retried.status_code == 200, retried.text
+    assert _read(client, headers, path)["transcribed_text"] == "Reviewed recording."

@@ -7,7 +7,7 @@ import re
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from datetime import datetime, timedelta
-from typing import TYPE_CHECKING, Any, BinaryIO
+from typing import TYPE_CHECKING, BinaryIO
 from uuid import UUID, uuid4
 
 from sqlalchemy.exc import IntegrityError
@@ -130,6 +130,14 @@ def _canonical_capture_metadata(
         and key not in _TRANSCRIPTION_MUTATION_METADATA_KEYS
         and key not in DECODED_CODE_METADATA_KEYS
     }
+
+
+def _normalize_transcript(text: str | None) -> str | None:
+    # JSON strings can contain a lone surrogate or a NUL. Both human and
+    # provider transcripts must survive a UTF-8 response and a PostgreSQL write.
+    if text and re.search(r"[\x00\ud800-\udfff]", text):
+        raise ValidationError("Transcript contained invalid text.")
+    return (text or "").strip() or None
 
 
 def _has_provider_transcript(note: Note) -> bool:
@@ -261,7 +269,7 @@ class NoteService(BaseService):
         raw_text = raw_content.strip() if raw_content else ""
         if not raw_text and raw_asset is None:
             raise ValidationError("raw_content or raw_asset must be provided.")
-        resolved_transcribed_text = transcribed_text.strip() if transcribed_text else None
+        resolved_transcribed_text = _normalize_transcript(transcribed_text)
         resolved_targets = _unique_targets(targets or [])
         if not allow_member_onboarding_reserved and has_reserved_capture_key(client_capture_id):
             raise ValidationError(
@@ -451,12 +459,11 @@ class NoteService(BaseService):
                     content_type=(content_type or "").strip(),
                 )
                 created_asset = True
-            resolved_transcribed_text = transcribed_text.strip() if transcribed_text else None
             result = self.create_note_result(
                 project_id=project_id,
                 raw_content=None,
                 raw_asset=asset,
-                transcribed_text=resolved_transcribed_text,
+                transcribed_text=transcribed_text,
                 targets=targets,
                 metadata=metadata,
                 client_capture_id=resolved_client_capture_id,
@@ -761,13 +768,10 @@ class NoteService(BaseService):
                 exc, secrets=configured_provider_secrets(self._context.active_settings())
             )
             raise ValidationError(f"Voice transcription failed: {message}") from exc
-        text = _transcript_text(transcript)
+        answer = transcript.get("text") if isinstance(transcript, dict) else transcript
+        text = _normalize_transcript(answer) if isinstance(answer, str) else None
         if not text:
             raise ValidationError("Voice transcription response did not include text.")
-        # A JSON string can contain a lone surrogate or a NUL. Reject it
-        # before it can break a UTF-8 response or a PostgreSQL write.
-        if re.search(r"[\x00\ud800-\udfff]", text):
-            raise ValidationError("Voice transcription response contained invalid text.")
         completed_at = utc_now()
         transcript_metadata: dict[str, NoteMetadataScalar] = {
             "transcript_status": "ready",
@@ -894,7 +898,7 @@ class NoteService(BaseService):
                         "The designated first capture must remain a direct human record."
                     )
             if is_provided(transcribed_text):
-                note.transcribed_text = transcribed_text.strip() if transcribed_text else None
+                note.transcribed_text = _normalize_transcript(transcribed_text)
             if is_provided(targets):
                 if targets is None:
                     raise ValidationError("targets must not be null.")
@@ -1280,13 +1284,3 @@ class NoteService(BaseService):
             return
         if hasattr(entity, "project_id") and entity.project_id != project_id:
             raise ValidationError("Target must belong to the same project.")
-
-
-def _transcript_text(transcript: Any) -> str:
-    if isinstance(transcript, str):
-        return transcript.strip()
-    if isinstance(transcript, dict):
-        text = transcript.get("text")
-        if isinstance(text, str):
-            return text.strip()
-    return ""

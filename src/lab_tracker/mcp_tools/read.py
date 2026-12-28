@@ -34,6 +34,7 @@ from lab_tracker.mcp_tools.hints import (
     with_orientation_hint,
 )
 from lab_tracker_client.connection_diagnostics import connection_error_metadata
+from lab_tracker_client.record_documents import record_document_matches
 
 _cached_read_client: Any | None = None
 _cached_read_client_factory: Any | None = None
@@ -714,11 +715,24 @@ def lab_tracker_list_node_goals(
     )
 
 
+def _checked_document(
+    document: JsonObject, collection: str, record_id: str, layer: str | None = None
+) -> JsonObject:
+    if not record_document_matches(document, collection, record_id, layer):
+        raise LabTrackerAPIError(
+            "Could not confirm the requested record or layer. Retry the export.",
+            code="invalid_response",
+        )
+    return document
+
+
 def lab_tracker_get_dataset_provenance(dataset_id: str) -> JsonObject:
     """Get dataset provenance JSON-LD before reusing evidence."""
     return _read_tool(
         "lab_tracker_get_dataset_provenance",
-        lambda client: client.get_dataset_provenance(dataset_id),
+        lambda client: _checked_document(
+            client.get_dataset_provenance(dataset_id), "datasets", dataset_id
+        ),
         hint=next_action(
             "lab_tracker_list_analyses",
             "Find analyses derived from this dataset before creating new claims.",
@@ -730,7 +744,9 @@ def lab_tracker_get_analysis_provenance(analysis_id: str) -> JsonObject:
     """Get analysis provenance JSON-LD before reusing derived evidence."""
     return _read_tool(
         "lab_tracker_get_analysis_provenance",
-        lambda client: client.get_analysis_provenance(analysis_id),
+        lambda client: _checked_document(
+            client.get_analysis_provenance(analysis_id), "analyses", analysis_id
+        ),
         hint=next_action(
             "lab_tracker_list_claims",
             "Find claims supported by this analysis before writing new claims.",
@@ -742,7 +758,7 @@ def lab_tracker_get_claim_provenance(claim_id: str) -> JsonObject:
     """Get claim-centric provenance JSON-LD with analysis/dataset/question ancestry."""
     return _read_tool(
         "lab_tracker_get_claim_provenance",
-        lambda client: client.get_claim_provenance(claim_id),
+        lambda client: _checked_document(client.get_claim_provenance(claim_id), "claims", claim_id),
         hint=next_action(
             "lab_tracker_export_goal_artifact",
             "Use the surrounding goal artifact when compiling publication evidence.",
@@ -826,7 +842,9 @@ def lab_tracker_export_goal_artifact(
     """Compile a goal into an Ara artifact; pass layer logic/src/trace/evidence for one layer."""
     return _read_tool(
         "lab_tracker_export_goal_artifact",
-        lambda client: client.export_goal_artifact(goal_id, layer=layer),
+        lambda client: _checked_document(
+            client.export_goal_artifact(goal_id, layer=layer), "goals", goal_id, layer
+        ),
         hint=next_action(
             "lab_tracker_get_claim_provenance",
             "Inspect claim provenance when a layer binding needs ancestry details.",
@@ -841,7 +859,12 @@ def lab_tracker_export_question_subtree(
     """Compile a question subtree into layered Ara JSON-LD."""
     return _read_tool(
         "lab_tracker_export_question_subtree",
-        lambda client: client.export_question_subtree(question_id, layer=layer),
+        lambda client: _checked_document(
+            client.export_question_subtree(question_id, layer=layer),
+            "questions",
+            question_id,
+            layer,
+        ),
         hint=next_action(
             "lab_tracker_get_claim_provenance",
             "Inspect claim provenance for any claims in the compiled subtree.",

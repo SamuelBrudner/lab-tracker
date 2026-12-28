@@ -18,8 +18,14 @@ function Admin({ token = "admin-token", canManageUsers = true }) {
 }
 
 describe("UsersPage invitations", () => {
+  const issuedLink = "https://lab.example.org/app/#invite=signed-token";
+  function emailAction(recipient, link) {
+    return `mailto:${encodeURIComponent(recipient)}?subject=Lab%20Tracker%20invitation&body=${encodeURIComponent(link)}`;
+  }
+
   function renderInvites({
-    link = "https://lab.example.org/app/#invite=signed-token",
+    link = issuedLink,
+    mailto,
     delay,
     revokeFailure,
     afterIssue = {},
@@ -47,8 +53,8 @@ describe("UsersPage invitations", () => {
           await delay;
           invitation = {
             ...JSON.parse(init.body),
-            created_at: "2026-06-16T12:00:00Z",
-            expires_at: "2026-06-22T12:00:00Z",
+            created_at: new Date().toISOString(),
+            expires_at: new Date(Date.now() + 60_000).toISOString(),
             invitation_id: invitationId,
             status: "pending",
           };
@@ -57,7 +63,7 @@ describe("UsersPage invitations", () => {
             ...invitation,
             ...receipt,
             invite_url: link,
-            mailto_url: "mailto:member%40example.org?subject=Lab%20Tracker%20invitation",
+            mailto_url: mailto === undefined ? emailAction(invitation.email, link) : mailto,
           }, 201);
           invitation = { ...invitation, ...afterIssue };
           return result;
@@ -75,7 +81,7 @@ describe("UsersPage invitations", () => {
             return apiResponse({ ...invitation, invitation_id: "older", status: "revoked" });
           }
           if (revokeFailure === "request") throw new TypeError("Network unavailable");
-          invitation = { ...invitation, status: "revoked", revoked_at: "2026-06-16T12:01:00Z" };
+          invitation = { ...invitation, status: "revoked", revoked_at: new Date().toISOString() };
           if (revokeFailure === "reply") throw new TypeError("Network unavailable");
           return apiResponse(invitation);
         },
@@ -108,10 +114,11 @@ describe("UsersPage invitations", () => {
     ).toBeInTheDocument();
     expect(await screen.findByText("pending")).toBeVisible();
     expect(screen.getByText("Role: viewer")).toBeVisible();
-    expect(screen.getByRole("link", { name: "Email invite" })).toHaveAttribute(
-      "href",
-      "mailto:member%40example.org?subject=Lab%20Tracker%20invitation"
-    );
+    const message = new URL(screen.getByRole("link", { name: "Email invite" }).href);
+    expect(message.protocol).toBe("mailto:");
+    expect(decodeURIComponent(message.pathname)).toBe("member@example.org");
+    expect(message.searchParams.get("subject")).toBe("Lab Tracker invitation");
+    expect(message.searchParams.get("body")).toContain(screen.getByLabelText("Invite link").value);
 
     fireEvent.click(screen.getByRole("button", { name: "Revoke invite" }));
     expect(await screen.findByText("revoked")).toBeVisible();
@@ -159,6 +166,8 @@ describe("UsersPage invitations", () => {
     ["another role", { receipt: { role: "admin" } }],
     ["a consumed receipt", { receipt: { status: "consumed" } }],
     ["a different saved role", { afterIssue: { role: "admin" } }],
+    ["the previous recipient's link", { link: "https://lab.test/app#invite=old&email=other%40example.org" }],
+    ["a missing invitation code", { link: "https://lab.test/app#email=member%40example.org" }],
   ])("keeps the draft and withholds the link for %s", async (_, options) => {
     renderInvites(options);
     const email = screen.getByLabelText("Email");
@@ -171,6 +180,29 @@ describe("UsersPage invitations", () => {
     expect(screen.queryByRole("link", { name: "Email invite" })).not.toBeInTheDocument();
     expect(email).toHaveValue("member@example.org");
     expect(screen.getByRole("button", { name: "Revoke invite" })).toBeEnabled();
+  });
+
+  it.each([
+    ["a stale recipient", emailAction("other@example.org", issuedLink)],
+    ["a second recipient", `${emailAction("member@example.org", issuedLink)}&cc=other%40example.org`],
+    ["an older link", emailAction("member@example.org", "https://lab.example.org/app/#invite=expired")],
+    ["no message", null],
+  ])("keeps the confirmed link available for copying when the email contains %s", async (_, mailto) => {
+    await issueInvite({ mailto });
+    expect(screen.queryByRole("link", { name: "Email invite" })).not.toBeInTheDocument();
+    expect(screen.getByText(/copy the invite link/i)).toBeVisible();
+  });
+
+  it("keeps the address when the invitation expires before confirmation", async () => {
+    renderInvites({ afterIssue: { expires_at: "2000-01-01T00:00:00Z" } });
+    const email = screen.getByLabelText("Email");
+    fireEvent.change(email, { target: { value: "member@example.org" } });
+    fireEvent.click(screen.getByRole("button", { name: "Create invite" }));
+    await waitFor(() => expect(screen.getByRole("button", { name: "Create invite" })).toBeEnabled());
+    expect(screen.getByText("expired")).toBeVisible();
+    expect(email).toHaveValue("member@example.org");
+    expect(screen.queryByLabelText("Invite link")).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Revoke invite" })).not.toBeInTheDocument();
   });
 
   it("will not offer the previous link again when reissuing to the same address", async () => {

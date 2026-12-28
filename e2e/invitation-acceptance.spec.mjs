@@ -89,17 +89,50 @@ test("a slow invite leaves the next address and role ready to send", async ({
   }
   await expect(link).toHaveValue(/#invite=linv_/);
   const firstLink = await link.inputValue();
+  const compose = page.getByRole("link", { name: "Email invite" });
+  const firstMessage = new URL(await compose.getAttribute("href"));
+  expect(decodeURIComponent(firstMessage.pathname)).toBe(first);
+  expect(firstMessage.searchParams.get("body")).toContain(firstLink);
   await expect(address).toHaveValue(second);
   await expect(role).toHaveValue("viewer");
   await submit.click();
   await expect(link).not.toHaveValue(firstLink);
   await expect(link).toHaveValue(/#invite=linv_/);
+  const secondMessage = new URL(await compose.getAttribute("href"));
+  expect(decodeURIComponent(secondMessage.pathname)).toBe(second);
+  expect(secondMessage.searchParams.get("body")).toContain(await link.inputValue());
+  expect(secondMessage.searchParams.get("body")).not.toContain(firstLink);
   await page.reload();
   for (const [email, expected] of [[first, "editor"], [second, "viewer"]]) {
     const row = invitationRow(page, email);
     await expect(row.getByText("pending")).toBeVisible();
     await expect(row.getByText(new RegExp(`^${expected} · expires`))).toBeVisible();
   }
+});
+
+test("an open directory retires an expired link and keeps the next draft", async ({
+  page, request,
+}, info) => {
+  await page.clock.install();
+  await ownerSession(page, request, "/app/users");
+  const email = `open-${info.repeatEachIndex}-${info.retry}@example.org`;
+  const address = page.getByLabel("Email", { exact: true });
+  const row = invitationRow(page, email);
+  const posted = waitForPost(page, "/auth/invitations");
+  await address.fill(email);
+  await page.getByRole("button", { name: "Create invite" }).click();
+  const invitation = await responseData(await posted);
+  await expect(page.getByLabel("Invite link")).toBeVisible();
+  await expect(row.getByText("pending")).toBeVisible();
+  await address.fill("next-member@example.org");
+
+  const lifetime = Date.parse(invitation.expires_at) - Date.parse(invitation.created_at);
+  await page.clock.fastForward(lifetime + 1000);
+  await expect(row.getByText("expired")).toBeVisible();
+  await expect(row.getByRole("button", { name: "Revoke invite" })).toHaveCount(0);
+  await expect(page.getByLabel("Invite link")).toHaveCount(0);
+  await expect(page.getByRole("link", { name: "Email invite" })).toHaveCount(0);
+  await expect(address).toHaveValue("next-member@example.org");
 });
 
 test("an admin can revoke a saved invitation when its reply was lost", async ({

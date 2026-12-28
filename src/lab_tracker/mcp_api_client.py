@@ -1483,6 +1483,11 @@ class LabTrackerAPIClient:
         )
         if response.status_code >= 400:
             raise _api_error_from_response(response)
+        if method == "GET" and response.status_code != 200:
+            raise LabTrackerAPIError(
+                f"Read did not complete (HTTP {response.status_code}). Retry the request.",
+                code="invalid_response",
+            )
         return _response_json(response)
 
     def _has_credentials(self) -> bool:

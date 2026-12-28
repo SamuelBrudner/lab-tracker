@@ -931,7 +931,13 @@ def _deliver_capture(
         note, status_code = existing_note, 200
     # The endpoint answered: close any open breaker for it.
     _close_circuit(endpoint_key)
-    _remember_capture_note(endpoint_key, project_id, client_capture_id, note)
+    _remember_capture_note(
+        endpoint_key,
+        project_id,
+        client_capture_id,
+        note,
+        content_hash=content_hash if status_code == 201 else None,
+    )
     if (
         status_code == 200
         and not _note_is_staged(note)
@@ -958,6 +964,7 @@ def _deliver_capture(
     if status_code == 200:
         return _coalesced_result(
             client=client,
+            project_id=project_id,
             note=note,
             result_defaults=result_defaults,
             current_metadata=upload_metadata,
@@ -1047,7 +1054,7 @@ def _capture_curated_revision(
         if existing is None:
             raise
         note, status_code = existing, 200
-    _remember_capture_note(endpoint_key, project_id, revision_id, note)
+    _remember_capture_note(endpoint_key, project_id, revision_id, note, content_hash=content_hash)
     action = "coalesced" if status_code == 200 else "imported"
     return FigureCaptureResult(
         **{
@@ -1060,12 +1067,41 @@ def _capture_curated_revision(
     )
 
 
+def _confirm_capture_note(
+    note: LTRecord, project_id: str, capture_id: str, *, content_hash: str | None = None
+) -> str:
+    """A stale reply must never identify the next note to update or draft."""
+    note_id = note.get("note_id")
+    if not isinstance(note_id, str) or not note_id.strip():
+        raise LTValidationError("The capture reply did not identify a saved note.")
+    if (
+        str(note.get("project_id", project_id)).lower() != str(project_id).lower()
+        or note.get("client_capture_id", capture_id) != capture_id
+    ):
+        raise LTValidationError("The reply names another project or capture.")
+    # Legacy replies can omit metadata. A coalesced note retains its first
+    # review image, so only a new note or a versioned revision must match bytes.
+    metadata = note.get("metadata")
+    if isinstance(metadata, Mapping) and (
+        metadata.get("evidence_source_external_id", capture_id) != capture_id
+        or (content_hash and metadata.get("evidence_content_hash", content_hash) != content_hash)
+    ):
+        raise LTValidationError("The reply names another capture or image.")
+    return note_id
+
+
 def _remember_capture_note(
-    endpoint_key: str | None, project_id: str, client_capture_id: str, note: Any
+    endpoint_key: str | None,
+    project_id: str,
+    client_capture_id: str,
+    note: LTRecord,
+    *,
+    content_hash: str | None,
 ) -> None:
-    with suppress(AttributeError, KeyError, TypeError):
-        key = (endpoint_key or "", str(project_id), client_capture_id)
-        _CAPTURE_NOTE_IDS[key] = str(note.id)
+    key = (endpoint_key or "", str(project_id), client_capture_id)
+    _CAPTURE_NOTE_IDS[key] = _confirm_capture_note(
+        note, project_id, client_capture_id, content_hash=content_hash
+    )
 
 
 def _existing_capture_note(
@@ -1092,7 +1128,11 @@ def _existing_capture_note(
             )
         except LTError:
             note = None
-        if note is not None and note.get("client_capture_id") == client_capture_id:
+        if (
+            note is not None
+            and note.get("note_id") == remembered
+            and note.get("client_capture_id") == client_capture_id
+        ):
             return note
     for params in (
         {"project_id": str(project_id), "evidence_content_hash": content_hash},
@@ -1129,6 +1169,7 @@ def _capture_instant(value: object) -> datetime | None:
 def _coalesced_result(
     *,
     client: LabTracker,
+    project_id: str,
     note: LTRecord,
     result_defaults: dict[str, Any],
     current_metadata: dict[str, NoteMetadataScalar],
@@ -1182,8 +1223,8 @@ def _coalesced_result(
         kind=kind,
     )
     try:
-        note = client._patch_note_metadata(
-            str(note.id), merged_metadata, status="staged", timeout=timeout
+        updated = client._patch_note_metadata(
+            note["note_id"], merged_metadata, status="staged", timeout=timeout
         )
     except Exception as exc:
         if _is_transport_failure(exc):
@@ -1200,12 +1241,14 @@ def _coalesced_result(
                 "errors": [str(exc)],
             }
         )
+    if _confirm_capture_note(updated, project_id, source_external_id) != note["note_id"]:
+        raise LTValidationError("The capture update reply names another note.")
     return FigureCaptureResult(
         **{
             **result_defaults,
             "action": "coalesced",
             "metadata": merged_metadata,
-            "note": note,
+            "note": updated,
             "no_preview": no_preview,
             "stale_review_bytes": stale_review_bytes,
         }

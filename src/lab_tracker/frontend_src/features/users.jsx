@@ -60,8 +60,63 @@ function listedInvite(rows, id) {
   return rows?.find(row => row.invitation_id === id);
 }
 
+function invitationStatus(invitation, now) {
+  if (invitation?.status === "pending" && Date.parse(invitation.expires_at) <= now) {
+    return "expired";
+  }
+  return invitation?.status;
+}
+
+// An open Users tab may outlive several invitations. Wake once at the next
+// deadline, including a newly issued link whose directory reload failed.
+function useInvitationClock(rows, latest) {
+  const [now, setNow] = React.useState(Date.now);
+  React.useEffect(() => {
+    let next = Infinity;
+    for (const invite of [...(rows || []), latest]) {
+      if (invite?.status !== "pending") continue;
+      const deadline = Date.parse(invite.expires_at);
+      if (deadline > now && deadline < next) next = deadline;
+    }
+    if (!Number.isFinite(next)) return;
+    const wait = Math.min(next - Date.now(), 2_147_483_647);
+    const timer = window.setTimeout(() => setNow(Date.now()), Math.max(0, wait));
+    return () => window.clearTimeout(timer);
+  }, [rows, latest, now]);
+  return now;
+}
+
+function matchesInviteLink(invitation) {
+  try {
+    const url = new URL(invitation.invite_url);
+    const fragment = new URLSearchParams(url.hash.slice(1));
+    const params = fragment.get("invite") ? fragment : url.searchParams;
+    const email = params.get("email") || url.searchParams.get("email");
+    return ["http:", "https:"].includes(url.protocol) && Boolean(params.get("invite")?.trim()) &&
+      (!email || email.toLowerCase() === invitation.email.toLowerCase());
+  } catch {
+    return false;
+  }
+}
+
+function matchesInviteMessage(invitation) {
+  try {
+    const message = new URL(invitation.mailto_url);
+    // Only the subject and message belong in an invitation. Extra fields
+    // can add another recipient even when the primary address is correct.
+    const fields = [...message.searchParams.keys()];
+    const bodies = message.searchParams.getAll("body");
+    return message.protocol === "mailto:" &&
+      decodeURIComponent(message.pathname).toLowerCase() === invitation.email.toLowerCase() &&
+      fields.every(name => name === "subject" || name === "body") &&
+      bodies.length === 1 && bodies[0].split(/\r?\n/).includes(invitation.invite_url);
+  } catch {
+    return false;
+  }
+}
+
 function matchesPendingInvite(invitation, email, role) {
-  return invitation?.status === "pending" &&
+  return invitationStatus(invitation, Date.now()) === "pending" &&
     invitation.role === role &&
     invitation.email.toLowerCase() === email.trim().toLowerCase();
 }
@@ -83,6 +138,7 @@ function UserAdministration({ token, setBusy, setFlash }) {
   }, []);
   const invitations = useDirectory(authGateway.listInvitations, token, "invitations", reconcileLink);
 
+  const now = useInvitationClock(invitations.rows, latestInvitation);
   const active = React.useRef(true);
   React.useEffect(() => {
     active.current = true;
@@ -166,7 +222,7 @@ function UserAdministration({ token, setBusy, setFlash }) {
       setLatestInvitation(null);
       const rows = await invitations.refresh();
       const saved = listedInvite(rows, invitation.invitation_id);
-      if (rows && saved?.status !== "pending") {
+      if (rows && invitationStatus(saved, Date.now()) !== "pending") {
         throw new Error("This invitation is no longer pending. Check the invitations before retrying.");
       }
       // A stale receipt can name another valid, pending invitation.
@@ -179,6 +235,9 @@ function UserAdministration({ token, setBusy, setFlash }) {
       }
       if (!invitation.invite_url?.trim()) {
         throw new Error("No invite link was returned. Check the invitations before retrying.");
+      }
+      if (!matchesInviteLink(invitation)) {
+        throw new Error("Could not confirm the invite link. Check the invitations before retrying.");
       }
       setLatestInvitation(invitation);
       setInviteEmail(current => current === inviteEmail ? "" : current);
@@ -247,7 +306,7 @@ function UserAdministration({ token, setBusy, setFlash }) {
           </label>
           <button className="btn-primary" disabled={saving}>Create invite</button>
         </form>
-        {latestInvitation ? (
+        {invitationStatus(latestInvitation, now) === "pending" ? (
           <div className="invite-result">
             <div>
               <strong>{latestInvitation.email}</strong>
@@ -260,39 +319,46 @@ function UserAdministration({ token, setBusy, setFlash }) {
               Invite link
               <input value={latestInvitation.invite_url} readOnly />
             </label>
-            <a className="btn-secondary" href={latestInvitation.mailto_url}>
-              Email invite
-            </a>
+            {matchesInviteMessage(latestInvitation) ? (
+              <a className="btn-secondary" href={latestInvitation.mailto_url}>
+                Email invite
+              </a>
+            ) : (
+              <p className="warn">Email unavailable. Copy the invite link to send it directly.</p>
+            )}
           </div>
         ) : null}
         {invitations.notice}
         {invitations.rows?.length ? (
           <div className="stack">
-            {invitations.rows.map((invitation) => (
-              <article className="item" key={invitation.invitation_id}>
-                <div className="item-head">
-                  <div>
-                    <strong>{invitation.email}</strong>
-                    <p className="subtle">
-                      {invitation.role} · expires {new Date(invitation.expires_at).toLocaleString()}
-                    </p>
+            {invitations.rows.map((invitation) => {
+              const status = invitationStatus(invitation, now);
+              return (
+                <article className="item" key={invitation.invitation_id}>
+                  <div className="item-head">
+                    <div>
+                      <strong>{invitation.email}</strong>
+                      <p className="subtle">
+                        {invitation.role} · expires {new Date(invitation.expires_at).toLocaleString()}
+                      </p>
+                    </div>
+                    <span className={`pill status-${status}`}>
+                      {status}
+                    </span>
                   </div>
-                  <span className={`pill status-${invitation.status}`}>
-                    {invitation.status}
-                  </span>
-                </div>
-                {invitation.status === "pending" ? (
-                  <button
-                    className="btn-secondary"
-                    type="button"
-                    disabled={saving}
-                    onClick={() => revokeInvitation(invitation.invitation_id)}
-                  >
-                    Revoke invite
-                  </button>
-                ) : null}
-              </article>
-            ))}
+                  {status === "pending" ? (
+                    <button
+                      className="btn-secondary"
+                      type="button"
+                      disabled={saving}
+                      onClick={() => revokeInvitation(invitation.invitation_id)}
+                    >
+                      Revoke invite
+                    </button>
+                  ) : null}
+                </article>
+              );
+            })}
           </div>
         ) : null}
       </section>

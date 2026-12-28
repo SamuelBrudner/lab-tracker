@@ -82,7 +82,9 @@ def call(monkeypatch):
             )
 
         monkeypatch.setattr(read_tools, "client_from_env", connect)
-        arguments = {"project_id": project_id, **options}
+        arguments = dict(options)
+        if project_id is not None:
+            arguments["project_id"] = project_id
         if tool == CONTEXT:
             arguments.update(task_kind="summary", query="where does the work stand")
         try:

@@ -53,6 +53,7 @@ from lab_tracker.models import (
     StoreKind,
     normalize_scalar_metadata,
 )
+from lab_tracker_client.record_documents import record_document_matches
 from lab_tracker_client.transport import (
     MAX_UPLOAD_BYTES,
     HttpTransport,
@@ -949,7 +950,10 @@ class LabTracker:
             raise LTValidationError(
                 f"provenance entity_type must be one of {sorted(allowed)}; got {entity_type!r}."
             )
-        return self._request("GET", f"/{entity_type}/{entity_id}/provenance")
+        document = self._request("GET", f"/{entity_type}/{entity_id}/provenance")
+        if not record_document_matches(document, entity_type, entity_id):
+            raise LTAPIError("Could not confirm the requested provenance record. Retry the export.")
+        return document
 
     def ara_artifact(
         self,
@@ -970,10 +974,14 @@ class LabTracker:
             raise LTValidationError(
                 f"ara_artifact scope must be one of {sorted(ARA_ARTIFACT_SCOPES)}; got {scope!r}."
             )
-        path = f"/{scope}/{_require_non_empty(entity_id, field_name='entity_id')}/ara-artifact"
+        entity_id = _require_non_empty(entity_id, field_name="entity_id")
+        path = f"/{scope}/{entity_id}/ara-artifact"
         if layer is not None:
             path = f"{path}/{layer}"
-        return self._request("GET", path)
+        document = self._request("GET", path)
+        if not record_document_matches(document, scope, entity_id, layer):
+            raise LTAPIError("Could not confirm the requested artifact or layer. Retry the export.")
+        return document
 
     def list_goals(
         self,
@@ -1535,6 +1543,7 @@ class LabTracker:
             raise _response_exception(LTPermissionDeniedError, response)
         if response.status_code >= 400:
             raise _response_exception(LTAPIError, response)
+        _require_completed_response("POST", response)
         return self._data_record(_response_json(response))
 
     def _upload_note_file_payload(
@@ -1903,6 +1912,7 @@ class LabTracker:
             raise _response_exception(LTPermissionDeniedError, response)
         if response.status_code >= 400:
             raise _response_exception(LTAPIError, response)
+        _require_completed_response(method, response)
         return _response_json(response), response.status_code
 
     def _has_login_credentials(self) -> bool:
@@ -2497,6 +2507,17 @@ def _normalize_entity_ref(ref: EntityRef | Mapping[str, Any] | tuple[str, str] |
             ) from exc
         return EntityRef(str(entity_type), str(entity_id)).to_payload()
     raise LTValidationError(f"Unsupported entity ref: {ref!r}")
+
+
+def _require_completed_response(method: str, response: httpx.Response) -> None:
+    # A pending job, partial body or redirect can contain a plausible record.
+    # A replayed create can return 200, and a new record returns 201.
+    if response.status_code == 200 or (method == "POST" and response.status_code == 201):
+        return
+    raise LTAPIError(
+        f"Could not confirm a complete response (HTTP {response.status_code}). "
+        "Check the saved result before retrying."
+    )
 
 
 def _response_json(response: httpx.Response) -> JsonObject:
