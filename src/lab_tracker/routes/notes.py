@@ -16,8 +16,8 @@ from starlette.responses import Response, StreamingResponse
 from lab_tracker.api import LabTrackerAPI
 from lab_tracker.auth import AuthContext
 from lab_tracker.config import get_settings
-from lab_tracker.errors import NotFoundError, ValidationError
-from lab_tracker.graph_drafting import make_graph_draft_client
+from lab_tracker.errors import NotFoundError, PermissionDeniedError, ValidationError
+from lab_tracker.graph_drafting import GraphDraftingError, make_graph_draft_client
 from lab_tracker.models import (
     EntityOrigin,
     EntityType,
@@ -38,6 +38,10 @@ from lab_tracker.photo_codes import (
     decoded_upload_metadata,
     ensure_no_client_decoded_code_changes,
     ensure_no_client_decoded_code_keys,
+)
+from lab_tracker.provider_error_redaction import (
+    configured_provider_secrets,
+    provider_error_message,
 )
 from lab_tracker.schemas import (
     Envelope,
@@ -146,8 +150,7 @@ def build_notes_router(api: LabTrackerAPI) -> APIRouter:
         )
         content_type = validate_upload_content_type(file.content_type)
         parsed_targets = parse_entity_refs_form(targets)
-        parsed_metadata = device_capture_metadata(actor, parse_metadata_form(metadata))
-        ensure_no_client_decoded_code_keys(parsed_metadata)
+        parsed_metadata = _upload_metadata(actor, metadata)
         # Multipart captures carry no origin field: a person or a hook captured
         # the file, so the origin stays "user" while the token label is recorded.
         stamp = origin_stamp(actor, EntityOrigin.USER)
@@ -209,8 +212,7 @@ def build_notes_router(api: LabTrackerAPI) -> APIRouter:
             max_bytes=request.app.state.settings.max_upload_bytes,
         )
         content_type = validate_upload_content_type(file.content_type)
-        parsed_metadata = device_capture_metadata(actor, parse_metadata_form(metadata))
-        ensure_no_client_decoded_code_keys(parsed_metadata)
+        parsed_metadata = _upload_metadata(actor, metadata)
         stamp = origin_stamp(actor, EntityOrigin.USER)
         asset = request_api.store_note_raw_asset(
             file.file,
@@ -397,9 +399,7 @@ def build_notes_router(api: LabTrackerAPI) -> APIRouter:
                 actor=actor,
             )
         finally:
-            close = getattr(transcription_client, "close", None)
-            if callable(close):
-                close()
+            _close_transcription_client(transcription_client, note_id)
         return Envelope(data=note)
 
     @router.post("/notes/{note_id:uuid}/archive", response_model=Envelope[Note])
@@ -430,39 +430,45 @@ def build_notes_router(api: LabTrackerAPI) -> APIRouter:
     return router
 
 
+def _upload_metadata(actor: AuthContext, raw: str | None) -> dict[str, NoteMetadataScalar]:
+    """Validate client clocks before storing the file, so a bad date leaves no orphan."""
+    metadata = device_capture_metadata(actor, parse_metadata_form(raw)) or {}
+    ensure_no_client_decoded_code_keys(metadata)
+    for key in ("source_file_created_at", "source_file_last_modified_at"):
+        stamp = _optional_iso_datetime(metadata.get(key))
+        if stamp is not None:
+            metadata[key] = stamp
+
+    raw_ms = str(metadata.get("source_file_last_modified_ms", "")).strip()
+    if raw_ms:
+        try:
+            milliseconds = int(float(raw_ms))
+            modified_at = datetime.fromtimestamp(milliseconds / 1000, timezone.utc)
+        except (OverflowError, OSError, ValueError) as exc:
+            raise ValidationError(
+                "source_file_last_modified_ms must be epoch milliseconds."
+            ) from exc
+        if milliseconds < 0:
+            raise ValidationError("source_file_last_modified_ms must be non-negative.")
+        metadata["source_file_last_modified_ms"] = str(milliseconds)
+        if not str(metadata.get("source_file_last_modified_at", "")).strip():
+            metadata["source_file_last_modified_at"] = modified_at.isoformat()
+    return metadata
+
+
 def source_file_metadata(
     asset: NoteRawAsset,
     client_metadata: dict[str, NoteMetadataScalar] | None = None,
 ) -> dict[str, NoteMetadataScalar]:
-    """Merge trusted stored-file metadata with optional client file timestamps."""
-
-    metadata: dict[str, NoteMetadataScalar] = dict(client_metadata or {})
-    source_metadata: dict[str, NoteMetadataScalar] = {
+    """Add trusted stored-file metadata to validated capture fields."""
+    return {
+        **(client_metadata or {}),
         "source_file_name": asset.filename,
         "source_file_content_type": asset.content_type,
         "source_file_size_bytes": asset.size_bytes,
         "source_file_checksum": asset.checksum,
         "source_file_ingested_at": utc_now().isoformat(),
     }
-
-    created_at = _optional_iso_datetime(metadata.get("source_file_created_at"))
-    if created_at is not None:
-        source_metadata["source_file_created_at"] = created_at
-
-    last_modified_at = _optional_iso_datetime(metadata.get("source_file_last_modified_at"))
-    last_modified_ms = _optional_epoch_ms(metadata.get("source_file_last_modified_ms"))
-    if last_modified_ms is not None:
-        source_metadata["source_file_last_modified_ms"] = last_modified_ms
-        if last_modified_at is None:
-            last_modified_at = datetime.fromtimestamp(
-                int(last_modified_ms) / 1000,
-                timezone.utc,
-            ).isoformat()
-    if last_modified_at is not None:
-        source_metadata["source_file_last_modified_at"] = last_modified_at
-
-    metadata.update(source_metadata)
-    return metadata
 
 
 def device_capture_metadata(
@@ -498,26 +504,11 @@ def _optional_iso_datetime(value: object) -> str | None:
     normalized = text[:-1] + "+00:00" if text.endswith("Z") else text
     try:
         parsed = datetime.fromisoformat(normalized)
-    except ValueError as exc:
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        return parsed.astimezone(timezone.utc).isoformat()
+    except (OverflowError, ValueError) as exc:
         raise ValidationError("source file timestamps must be ISO 8601 datetimes.") from exc
-    if parsed.tzinfo is None:
-        parsed = parsed.replace(tzinfo=timezone.utc)
-    return parsed.astimezone(timezone.utc).isoformat()
-
-
-def _optional_epoch_ms(value: object) -> str | None:
-    if value is None:
-        return None
-    text = str(value).strip()
-    if not text:
-        return None
-    try:
-        milliseconds = int(float(text))
-    except ValueError as exc:
-        raise ValidationError("source_file_last_modified_ms must be epoch milliseconds.") from exc
-    if milliseconds < 0:
-        raise ValidationError("source_file_last_modified_ms must be non-negative.")
-    return str(milliseconds)
 
 
 def _decoded_photo_metadata(
@@ -619,18 +610,30 @@ def _auto_transcribe_uploaded_note(
                 transcription_client=transcription_client,
                 actor=actor,
             )
+    except PermissionDeniedError:
+        _logger.info("Skipped transcription after an access change for note %s.", note_id)
+    except (GraphDraftingError, ValidationError) as exc:
+        # The original provider exception can include credentials in its traceback.
+        secrets = configured_provider_secrets(getattr(app.state, "settings", None))
+        _logger.warning(
+            "Automatic voice transcription failed for note %s: %s",
+            note_id,
+            provider_error_message(exc, secrets=secrets),
+        )
     except Exception:
         _logger.exception(
             "Automatic voice transcription failed for note %s; transcript stays pending.",
             note_id,
         )
     finally:
-        close = getattr(transcription_client, "close", None)
+        _close_transcription_client(transcription_client, note_id)
+
+
+def _close_transcription_client(client: object, note_id: UUID) -> None:
+    """A teardown fault must not undo a paid transcription or hide its error."""
+    try:
+        close = getattr(client, "close", None)
         if callable(close):
-            try:
-                close()
-            except Exception:
-                _logger.exception(
-                    "Closing the transcription client for note %s failed.",
-                    note_id,
-                )
+            close()
+    except Exception:
+        _logger.warning("Closing the transcription client for note %s failed.", note_id)

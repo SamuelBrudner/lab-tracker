@@ -108,8 +108,12 @@ class _Server:
         if request.method == "GET" and request.url.path == "/notes":
             return httpx.Response(200, json={"data": [], "meta": {"total": 0}})
         if request.method == "POST" and request.url.path == "/notes/upload-file":
-            self.metadata.append(json.loads(multipart_fields(request)["metadata"]))
-            return httpx.Response(201, json={"data": {"note_id": "note-1", "project_id": "p"}})
+            fields = multipart_fields(request)
+            assert fields["project_id"] == PROJECT_ID
+            self.metadata.append(json.loads(fields["metadata"]))
+            return httpx.Response(
+                201, json={"data": {"note_id": "note-1", "project_id": PROJECT_ID}}
+            )
         return httpx.Response(500, json={"error": {"message": "unexpected request"}})
 
     def client(self) -> LabTracker:

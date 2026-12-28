@@ -448,12 +448,13 @@ def test_changed_coalesced_capture_patches_metadata_preserving_first_evidence_ke
         default_project_id="project-1",
         transport=httpx.MockTransport(handler),
     ) as lt:
-        result = savefig(FakeFigure(b"new-bytes"), figure_path, client=lt)
+        result = savefig(FakeFigure(b"new-bytes"), figure_path, client=lt, logical_id="plot.png")
 
     new_hash = sha256(b"new-bytes").hexdigest()
     assert result.action == "coalesced"
     assert result.stale_review_bytes is True
     assert patched_metadata["evidence_source_uri"] == "file:///first/plot.png"
+    assert patched_metadata["evidence_source_external_id"] == result.client_capture_id
     assert patched_metadata["evidence_content_hash"] == "oldhash"
     assert patched_metadata["figure_content_hash_current"] == new_hash
     assert patched_metadata["content_hash_current"] == new_hash

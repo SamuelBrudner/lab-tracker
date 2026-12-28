@@ -3,16 +3,17 @@
 from __future__ import annotations
 
 import logging
+import re
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from datetime import datetime, timedelta
-from typing import TYPE_CHECKING, Any, BinaryIO
+from typing import TYPE_CHECKING, BinaryIO
 from uuid import UUID, uuid4
 
 from sqlalchemy.exc import IntegrityError
 
-from lab_tracker.auth import AuthContext
-from lab_tracker.errors import ConflictError, NotFoundError, ValidationError
+from lab_tracker.auth import AuthContext, Role
+from lab_tracker.errors import ConflictError, NotFoundError, PermissionDeniedError, ValidationError
 from lab_tracker.graph_drafting import PROVIDER, GraphDraftingError
 from lab_tracker.member_onboarding import (
     CHECKPOINT_CLIENT_KEY_PREFIX,
@@ -41,7 +42,10 @@ from lab_tracker.models import (
 from lab_tracker.note_text import NoteTextExcerpt, decode_utf8_excerpt, is_text_content_type
 from lab_tracker.patching import NOT_PROVIDED, PatchValue, is_provided
 from lab_tracker.photo_codes import DECODED_CODE_METADATA_KEYS
-from lab_tracker.provider_error_redaction import provider_error_message
+from lab_tracker.provider_error_redaction import (
+    configured_provider_secrets,
+    provider_error_message,
+)
 from lab_tracker.reference_registry import DeletableEntity
 from lab_tracker.services.analysis_service import AnalysisService
 from lab_tracker.services.base import BaseService, IdempotentCreateResult, ServiceContext
@@ -126,6 +130,14 @@ def _canonical_capture_metadata(
         and key not in _TRANSCRIPTION_MUTATION_METADATA_KEYS
         and key not in DECODED_CODE_METADATA_KEYS
     }
+
+
+def _normalize_transcript(text: str | None) -> str | None:
+    # JSON strings can contain a lone surrogate or a NUL. Both human and
+    # provider transcripts must survive a UTF-8 response and a PostgreSQL write.
+    if text and re.search(r"[\x00\ud800-\udfff]", text):
+        raise ValidationError("Transcript contained invalid text.")
+    return (text or "").strip() or None
 
 
 def _has_provider_transcript(note: Note) -> bool:
@@ -257,7 +269,7 @@ class NoteService(BaseService):
         raw_text = raw_content.strip() if raw_content else ""
         if not raw_text and raw_asset is None:
             raise ValidationError("raw_content or raw_asset must be provided.")
-        resolved_transcribed_text = transcribed_text.strip() if transcribed_text else None
+        resolved_transcribed_text = _normalize_transcript(transcribed_text)
         resolved_targets = _unique_targets(targets or [])
         if not allow_member_onboarding_reserved and has_reserved_capture_key(client_capture_id):
             raise ValidationError(
@@ -447,12 +459,11 @@ class NoteService(BaseService):
                     content_type=(content_type or "").strip(),
                 )
                 created_asset = True
-            resolved_transcribed_text = transcribed_text.strip() if transcribed_text else None
             result = self.create_note_result(
                 project_id=project_id,
                 raw_content=None,
                 raw_asset=asset,
-                transcribed_text=resolved_transcribed_text,
+                transcribed_text=transcribed_text,
                 targets=targets,
                 metadata=metadata,
                 client_capture_id=resolved_client_capture_id,
@@ -541,16 +552,27 @@ class NoteService(BaseService):
             "origin_model": origin_model,
             "origin_prompt_version": origin_prompt_version,
         }
+        stored_metadata = _canonical_capture_metadata(existing.metadata)
+        # A phone may still be retrying the original audio after the reviewer
+        # typed or corrected its transcript. Keep comparing all submitted edits.
+        reviewed_audio = (
+            raw_asset is not None
+            and raw_asset.content_type.lower().startswith("audio/")
+            and transcribed_text is None
+            and "transcript_edited_at" not in metadata
+            and bool(stored_metadata.get("transcript_edited_at"))
+        )
+        if reviewed_audio:
+            stored_metadata.pop("transcript_edited_at")
+        stored_text = existing.transcribed_text
+        if transcribed_text is None and (reviewed_audio or _has_provider_transcript(existing)):
+            stored_text = None
         stored = {
             "raw_content": existing.raw_content,
             "raw_asset": _canonical_raw_asset(existing.raw_asset),
-            "transcribed_text": (
-                None
-                if transcribed_text is None and _has_provider_transcript(existing)
-                else existing.transcribed_text
-            ),
+            "transcribed_text": stored_text,
             "targets": _canonical_targets(existing.targets),
-            "metadata": _canonical_capture_metadata(existing.metadata),
+            "metadata": stored_metadata,
             "status": existing.status,
             "origin": existing.origin,
             "change_set_id": existing.change_set_id,
@@ -578,6 +600,18 @@ class NoteService(BaseService):
                 raise error from cause
             raise error
 
+    def _check_transcription_admin(self, actor: AuthContext | None) -> None:
+        # Admins bypass project membership. Their request-time role can go
+        # stale while a background task waits or a speech provider runs.
+        if (
+            actor is not None
+            and actor.role == Role.ADMIN
+            and not actor.is_system
+            and self._context.active_settings().is_auth_enabled()
+            and self.repository.user_role(actor.user_id) != Role.ADMIN
+        ):
+            raise PermissionDeniedError("Admin access changed while transcribing this note.")
+
     def auto_transcribe_voice_note(
         self,
         note_id: UUID,
@@ -599,6 +633,7 @@ class NoteService(BaseService):
             raise ValidationError(
                 "Member onboarding checkpoints cannot be transcribed outside the guided workflow."
             )
+        self._check_transcription_admin(actor)
         claimed_at = utc_now()
         claim_id = uuid4()
         with self.unit_of_work() as repository:
@@ -621,6 +656,9 @@ class NoteService(BaseService):
                 on_provider_call=on_provider_call,
             )
             with self.unit_of_work() as repository:
+                repository.lock_project_references(note.project_id)
+                self.authorization.require_contributor(note.project_id, actor=actor)
+                self._check_transcription_admin(actor)
                 current = repository.notes.apply_auto_transcription_result(
                     note_id,
                     claim_id=claim_id,
@@ -632,6 +670,7 @@ class NoteService(BaseService):
         except Exception:
             try:
                 with self.unit_of_work() as repository:
+                    repository.lock_project_references(note.project_id)
                     repository.notes.release_auto_transcription_claim(
                         note_id,
                         claim_id=claim_id,
@@ -663,12 +702,23 @@ class NoteService(BaseService):
             raise ValidationError(
                 "Member onboarding checkpoints cannot be transcribed outside the guided workflow."
             )
+        self._check_transcription_admin(actor)
         text, transcript_metadata, completed_at = self._request_voice_transcript(
             note=note,
             transcription_client=transcription_client,
             prompt=prompt,
         )
-        with self.unit_of_work() as repository:
+        # The provider may take minutes. Recheck access and the specific text
+        # being replaced under the edit lock, retaining unrelated note edits.
+        with self._locked_note(note_id, actor=actor) as latest, self.unit_of_work() as repository:
+            self._check_transcription_admin(actor)
+            if latest.transcribed_text != note.transcribed_text or any(
+                latest.metadata.get(key) != note.metadata.get(key)
+                for key in ("transcript_generated_at", "transcript_edited_at")
+            ):
+                raise ConflictError(
+                    "Transcript changed while waiting. Review the latest text before retrying."
+                )
             current = repository.notes.apply_transcription_result(
                 note_id,
                 text=text,
@@ -714,10 +764,12 @@ class NoteService(BaseService):
                 prompt=prompt,
             )
         except GraphDraftingError as exc:
-            raise ValidationError(
-                f"Voice transcription failed: {provider_error_message(exc)}"
-            ) from exc
-        text = _transcript_text(transcript)
+            message = provider_error_message(
+                exc, secrets=configured_provider_secrets(self._context.active_settings())
+            )
+            raise ValidationError(f"Voice transcription failed: {message}") from exc
+        answer = transcript.get("text") if isinstance(transcript, dict) else transcript
+        text = _normalize_transcript(answer) if isinstance(answer, str) else None
         if not text:
             raise ValidationError("Voice transcription response did not include text.")
         completed_at = utc_now()
@@ -779,8 +831,8 @@ class NoteService(BaseService):
 
     @contextmanager
     def _locked_note(self, note_id: UUID, *, actor: AuthContext | None) -> Iterator[Note]:
-        # Every save replaces all targets, even when only editing text or archiving.
-        # Read them after acquiring the same lock used by target deletion.
+        # A full note save replaces all targets, even for text edits or archiving.
+        # Serialize transcript merges with these saves and target deletion.
         located = self.get_note(note_id)
         self.authorization.require_contributor(located.project_id, actor=actor)
         with self.application_transaction():
@@ -846,7 +898,7 @@ class NoteService(BaseService):
                         "The designated first capture must remain a direct human record."
                     )
             if is_provided(transcribed_text):
-                note.transcribed_text = transcribed_text.strip() if transcribed_text else None
+                note.transcribed_text = _normalize_transcript(transcribed_text)
             if is_provided(targets):
                 if targets is None:
                     raise ValidationError("targets must not be null.")
@@ -1232,13 +1284,3 @@ class NoteService(BaseService):
             return
         if hasattr(entity, "project_id") and entity.project_id != project_id:
             raise ValidationError("Target must belong to the same project.")
-
-
-def _transcript_text(transcript: Any) -> str:
-    if isinstance(transcript, str):
-        return transcript.strip()
-    if isinstance(transcript, dict):
-        text = transcript.get("text")
-        if isinstance(text, str):
-            return text.strip()
-    return ""

@@ -99,4 +99,6 @@ def provider_error_message(
     )
     text = _LAB_TRACKER_BEARER_RE.sub(REDACTED, text)
     text = _GOOGLE_API_KEY_RE.sub(REDACTED, text)
-    return _OPENAI_ANTHROPIC_API_KEY_RE.sub(REDACTED, text)
+    text = _OPENAI_ANTHROPIC_API_KEY_RE.sub(REDACTED, text)
+    # JSON escapes in an upstream error can be invalid in a response or stored log.
+    return re.sub(r"[\x00\ud800-\udfff]", "\ufffd", text)

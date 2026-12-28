@@ -50,7 +50,8 @@ class _RecordingTransport(httpx.BaseTransport):
 
     def handle_request(self, request: httpx.Request) -> httpx.Response:
         self.requests.append(request)
-        return httpx.Response(200, json={"data": {"ok": True}, "meta": {}})
+        data = [] if request.url.path.endswith("/goals") else {"ok": True}
+        return httpx.Response(200, json={"data": data, "meta": {}})
 
 
 @pytest.fixture

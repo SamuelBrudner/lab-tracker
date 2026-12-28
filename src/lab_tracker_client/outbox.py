@@ -351,7 +351,10 @@ def drain_outbox(
                 errors.append(quarantine_result)
                 return None
             if not is_actionable(event):
-                results.append(on_skipped(path, event))
+                skipped = on_skipped(path, event)
+                results.append(skipped)
+                if skipped.get("error"):
+                    errors.append(skipped)
                 return None
             return event
 

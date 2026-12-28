@@ -279,6 +279,173 @@ def _display_offline_and_sync(lt, data):
         assert not watch.sync_outbox_path(lt, outbox)["errors"]
 
 
+@pytest.mark.parametrize("offline", [False, True], ids=["live", "queued"])
+@pytest.mark.parametrize(
+    "damage",
+    [
+        {"client_capture_id": "another-figure"},
+        {"metadata": {"evidence_source_external_id": "another-file"}},
+        {"metadata": {"evidence_content_hash": "f" * 64}},
+        {"note_id": None},
+        {"project_id": "another-project"},
+    ],
+    ids=["wrong-capture", "wrong-file", "wrong-content", "no-note", "wrong-project"],
+)
+def test_figure_retry_confirms_the_original_image_after_an_unusable_receipt(
+    client, admin_auth_headers, damage, offline
+):
+    project = _project(client, admin_auth_headers, "Interrupted delivery")
+
+    def damaged_response(request):
+        response = client.send(request)
+        if request.url.path == "/notes/upload-file" and response.status_code == 201:
+            return httpx.Response(201, json={"data": {**response.json()["data"], **damage}})
+        return response
+
+    with (
+        in_process_tracker(client, admin_auth_headers, project) as connected,
+        in_process_tracker(
+            client, admin_auth_headers, project, transport=httpx.MockTransport(damaged_response)
+        ) as interrupted,
+    ):
+        if offline:
+            outbox = _queue_display(connected, PNG)
+            assert watch.sync_outbox_path(interrupted, outbox)["errors"]
+            [event] = watch.outbox_status(outbox)["events"]
+            assert event["sync_status"] == "failed" and event["note_id"] is None
+        else:
+            result = _display(interrupted, PNG)
+            assert result.action == "failed" and result.errors
+            assert result.note is None
+        [saved] = _notes(client, admin_auth_headers, project)
+        if offline:
+            assert not watch.sync_outbox_path(connected, outbox)["errors"]
+            [event] = watch.outbox_status(outbox)["events"]
+            assert event["sync_status"] == "synced"
+            confirmed_id = event["note_id"]
+        else:
+            retry = _display(connected, PNG)
+            assert retry.action == "coalesced"
+            confirmed_id = retry.note["note_id"]
+    [note] = _notes(client, admin_auth_headers, project)
+    assert confirmed_id == saved["note_id"] == note["note_id"]
+    assert download_note(client, admin_auth_headers, note) == PNG
+
+
+def test_recapture_does_not_apply_edits_to_the_same_notebook_cell_in_another_project(
+    client, admin_auth_headers
+):
+    old, new = [_project(client, admin_auth_headers, name) for name in ("Old", "New")]
+    with (
+        in_process_tracker(client, admin_auth_headers, old) as previous,
+        in_process_tracker(client, admin_auth_headers, new) as current,
+    ):
+        _display(previous, PNG + b"old")
+        _display(current, PNG)
+        [other] = _notes(client, admin_auth_headers, old)
+        [original] = _notes(client, admin_auth_headers, new)
+        assert other["client_capture_id"] == original["client_capture_id"]
+
+        def stale_lookup(request):
+            if request.method == "GET" and request.url.path == "/notes":
+                return httpx.Response(200, json={"data": [other]})
+            if request.method == "GET" and request.url.path == f"/notes/{original['note_id']}":
+                return httpx.Response(200, json={"data": other})
+            return client.send(request)
+
+        with in_process_tracker(
+            client, admin_auth_headers, new, transport=httpx.MockTransport(stale_lookup)
+        ) as stale:
+            _display(stale, PNG + b"updated")
+        assert _notes(client, admin_auth_headers, old) == [other]
+        confirmed = _display(current, PNG + b"updated")
+        assert confirmed.note["note_id"] == original["note_id"]
+        [updated] = _notes(client, admin_auth_headers, new)
+        assert updated["metadata"]["figure_content_hash_current"] == confirmed.content_hash
+        assert download_note(client, admin_auth_headers, updated) == PNG
+
+
+@pytest.mark.parametrize("status", ["staged", "committed"])
+def test_revised_figure_retry_returns_the_right_note_after_a_stale_reply(
+    client, admin_auth_headers, status
+):
+    project = _project(client, admin_auth_headers, "Changed figure")
+    changed = PNG + b"edited"
+    with in_process_tracker(client, admin_auth_headers, project) as connected:
+        first = _display(connected, PNG).note
+        if status == "committed":
+            _curate(client, admin_auth_headers, first.id, status)
+
+        def stale_update(request):
+            response = client.send(request)
+            if request.method == "PATCH" and response.status_code == 200:
+                data = {
+                    **response.json()["data"],
+                    "note_id": "ab973473-8c5e-4c40-8577-4dc8034d03b3",
+                }
+                return httpx.Response(200, json={"data": data})
+            if request.url.path == "/notes/upload-file" and response.status_code == 201:
+                return httpx.Response(201, json={"data": first})
+            return response
+
+        with in_process_tracker(
+            client, admin_auth_headers, project, transport=httpx.MockTransport(stale_update)
+        ) as interrupted:
+            result = _display(interrupted, changed)
+            assert result.action == "failed" and result.note is None
+
+        retry = _display(connected, changed)
+        notes = _notes(client, admin_auth_headers, project)
+        [saved] = [n for n in notes if n["status"] == "staged"]
+        assert saved["note_id"] == retry.note.id
+        assert (
+            saved["metadata"]["figure_content_hash_current"] == hashlib.sha256(changed).hexdigest()
+        )
+        if status == "committed":
+            assert saved["note_id"] != first.id
+            assert download_note(client, admin_auth_headers, saved) == changed
+        else:
+            assert saved["note_id"] == first.id
+            assert download_note(client, admin_auth_headers, saved) == PNG
+
+
+@pytest.mark.parametrize("status", [202, 307])
+@pytest.mark.parametrize("resave", [False, True], ids=["upload", "update"])
+def test_unfinished_figure_write_keeps_the_offline_image_retryable(
+    client, admin_auth_headers, status, resave
+):
+    project = _project(client, admin_auth_headers, "Offline report")
+    with in_process_tracker(client, admin_auth_headers, project) as connected:
+        if resave:
+            _display(connected, PNG)
+        before = _notes(client, admin_auth_headers, project)
+        changed = PNG + b"new"
+        outbox = _queue_display(connected, changed)
+
+        def unfinished(request):
+            if request.method == ("PATCH" if resave else "POST"):
+                # A provisional note number or the earlier saved note can
+                # accompany a pending response. No bytes were written yet.
+                receipt = before[0] if resave else {"note_id": "pending", "project_id": project}
+                return httpx.Response(status, json={"data": receipt})
+            return client.send(request)
+
+        with in_process_tracker(
+            client, admin_auth_headers, project, transport=httpx.MockTransport(unfinished)
+        ) as interrupted:
+            assert watch.sync_outbox_path(interrupted, outbox)["errors"]
+        assert _notes(client, admin_auth_headers, project) == before
+        assert watch.outbox_status(outbox)["failed"] == 1
+        assert not watch.sync_outbox_path(connected, outbox)["errors"]
+        [note] = _notes(client, admin_auth_headers, project)
+        [event] = watch.outbox_status(outbox)["events"]
+        assert event["note_id"] == note["note_id"]
+        assert (
+            note["metadata"]["figure_content_hash_current"] == hashlib.sha256(changed).hexdigest()
+        )
+        assert download_note(client, admin_auth_headers, note) == (PNG if resave else changed)
+
+
 @pytest.mark.parametrize("latest", [PNG, PNG + b"newest"])
 def test_delayed_offline_edit_cannot_replace_newer_display_state(
     client, admin_auth_headers, latest
