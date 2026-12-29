@@ -417,34 +417,51 @@ class AuthService:
         if password is None:
             raise ValidationError("password must not be null.")
 
+        password_hash = PasswordHasher.hash_password(password) if is_provided(password) else None
         if self._session_factory is None:
-            user = self.get_user_by_id(user_id)
-            if user is None:
-                raise NotFoundError("User does not exist.")
-            if is_provided(role):
-                self._ensure_not_demoting_last_admin(user, role, self.list_users())
-                if user.role != role:
-                    user.role = role
+            with self._memory_lock:
+                user = self.get_user_by_id(user_id)
+                if user is None:
+                    raise NotFoundError("User does not exist.")
+                if is_provided(role):
+                    self._ensure_not_demoting_last_admin(user, role, self.list_users())
+                    if user.role != role:
+                        user.role = role
+                        user.session_epoch += 1
+                if password_hash is not None:
+                    user.password_hash = password_hash
                     user.session_epoch += 1
-            if is_provided(password):
-                user.password_hash = PasswordHasher.hash_password(password)
-                user.session_epoch += 1
-            return user
+                return user
 
         with self._session_factory() as session:
-            row = session.get(UserModel, str(user_id))
+            if is_provided(role):
+                # Lock the target and admins in a consistent order before checking
+                # the last-admin rule. SQLite needs a writer reservation instead.
+                if session.get_bind().dialect.name == "sqlite":
+                    session.connection().exec_driver_sql("BEGIN IMMEDIATE")
+                target_id = ensure_uuid(user_id)
+                accounts = (
+                    select(UserModel)
+                    .where((UserModel.role == Role.ADMIN.value) | (UserModel.user_id == target_id))
+                    .order_by(UserModel.user_id)
+                    .with_for_update()
+                )
+                rows = list(session.scalars(accounts))
+                row = next((item for item in rows if item.user_id == target_id), None)
+            else:
+                row = session.get(UserModel, str(user_id))
             if row is None:
                 raise NotFoundError("User does not exist.")
             changed = False
             if is_provided(role):
-                users = [_user_from_model(item) for item in session.scalars(select(UserModel))]
-                current = _user_from_model(row)
-                self._ensure_not_demoting_last_admin(current, role, users)
+                self._ensure_not_demoting_last_admin(
+                    _user_from_model(row), role, (_user_from_model(item) for item in rows)
+                )
                 if row.role != role.value:
                     row.role = role.value
                     changed = True
-            if is_provided(password):
-                row.password_hash = PasswordHasher.hash_password(password)
+            if password_hash is not None:
+                row.password_hash = password_hash
                 changed = True
             if not changed:
                 return _user_from_model(row)

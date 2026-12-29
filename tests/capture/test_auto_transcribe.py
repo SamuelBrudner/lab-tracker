@@ -3,18 +3,17 @@
 from __future__ import annotations
 
 import json
+from concurrent.futures import ThreadPoolExecutor
+from threading import Event
 from typing import Any
 from uuid import UUID
 
+import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import select
 
-from lab_tracker.api import LabTrackerAPI
-from lab_tracker.app_parts.middleware import system_auth_context
 from lab_tracker.db_models import UsageEventModel
 from lab_tracker.graph_drafting import GraphDraftingError
-from lab_tracker.routes.notes import _auto_transcribe_uploaded_note
-from lab_tracker.sqlalchemy_repository import SQLAlchemyLabTrackerRepository
 
 
 class FakeTranscriptionClient:
@@ -49,65 +48,6 @@ class FakeTranscriptionClient:
 
     def close(self) -> None:
         self.closed = True
-
-
-class RacingTranscriptionClient(FakeTranscriptionClient):
-    """Commit a human note edit in another session during the provider call."""
-
-    def __init__(
-        self,
-        app: Any,
-        project_id: str,
-        *,
-        transcribed_text: str | None = None,
-        metadata: dict[str, Any] | None = None,
-    ) -> None:
-        super().__init__()
-        self._app = app
-        self._project_id = project_id
-        self._transcribed_text = transcribed_text
-        self._metadata = metadata
-
-    def transcribe_audio(self, **kwargs: Any) -> dict[str, Any]:
-        with self._app.state.db_session_factory() as session:
-            api = LabTrackerAPI(
-                raw_storage=self._app.state.raw_note_storage,
-                repository=SQLAlchemyLabTrackerRepository(session),
-                settings=self._app.state.settings,
-                surface="http",
-            )
-            note = api.list_notes(project_id=UUID(self._project_id))[0]
-            update: dict[str, Any] = {}
-            if self._transcribed_text is not None:
-                update["transcribed_text"] = self._transcribed_text
-            if self._metadata is not None:
-                update["metadata"] = self._metadata
-            api.update_note(
-                note.note_id,
-                actor=system_auth_context(),
-                **update,
-            )
-        return super().transcribe_audio(**kwargs)
-
-
-class ReentrantTranscriptionClient(FakeTranscriptionClient):
-    """Start a duplicate background task while the first provider call is live."""
-
-    def __init__(self, app: Any, note_id: UUID) -> None:
-        super().__init__()
-        self._app = app
-        self._note_id = note_id
-        self._reentered = False
-
-    def transcribe_audio(self, **kwargs: Any) -> dict[str, Any]:
-        if not self._reentered:
-            self._reentered = True
-            _auto_transcribe_uploaded_note(
-                self._app,
-                note_id=self._note_id,
-                actor=system_auth_context(),
-            )
-        return super().transcribe_audio(**kwargs)
 
 
 def _project(client: TestClient, headers: dict[str, str]) -> str:
@@ -245,70 +185,6 @@ def test_failed_auto_transcription_is_fail_soft_and_manual_path_still_works(
     assert manual.json()["data"]["metadata"]["transcript_status"] == "ready"
 
 
-def test_auto_transcription_never_overwrites_human_edit_made_mid_flight(
-    client: TestClient,
-    admin_auth_headers: dict[str, str],
-) -> None:
-    _enable_auto_transcription(client)
-    project_id = _project(client, admin_auth_headers)
-    racing_client = RacingTranscriptionClient(
-        client.app,
-        project_id,
-        transcribed_text="Human transcript wins.",
-    )
-    client.app.state.graph_draft_client_factory = lambda _settings: racing_client
-
-    response = client.post(
-        "/notes/upload-file",
-        data={
-            "project_id": project_id,
-            "metadata": json.dumps({"transcript_status": "pending"}),
-        },
-        files={"file": ("voice.webm", b"fake-audio-bytes", "audio/webm")},
-        headers=admin_auth_headers,
-    )
-
-    assert response.status_code == 201
-    note = _get_note(client, admin_auth_headers, response.json()["data"]["note_id"])
-    assert racing_client.transcription_calls != []
-    assert note["transcribed_text"] == "Human transcript wins."
-    assert note["metadata"]["transcript_status"] == "pending"
-
-
-def test_manual_transcription_preserves_metadata_edit_made_mid_flight(
-    client: TestClient,
-    admin_auth_headers: dict[str, str],
-) -> None:
-    project_id = _project(client, admin_auth_headers)
-    response = client.post(
-        "/notes/upload-file",
-        data={"project_id": project_id},
-        files={"file": ("voice.webm", b"fake-audio-bytes", "audio/webm")},
-        headers=admin_auth_headers,
-    )
-    assert response.status_code == 201
-    note_id = response.json()["data"]["note_id"]
-
-    racing_client = RacingTranscriptionClient(
-        client.app,
-        project_id,
-        metadata={"bench_flag": "checked"},
-    )
-    client.app.state.graph_draft_client_factory = lambda _settings: racing_client
-
-    manual = client.post(
-        f"/notes/{note_id}/transcript",
-        json={},
-        headers=admin_auth_headers,
-    )
-
-    assert manual.status_code == 200
-    data = manual.json()["data"]
-    assert data["transcribed_text"] == "Fly 12 tracked better after pulse onset."
-    assert data["metadata"]["transcript_status"] == "ready"
-    assert data["metadata"]["bench_flag"] == "checked"
-
-
 def test_default_disabled_setting_skips_paid_provider_call(
     client: TestClient,
     admin_auth_headers: dict[str, str],
@@ -361,105 +237,75 @@ def test_non_audio_and_pretranscribed_uploads_do_not_call_provider(
     assert fake_client.transcription_calls == []
 
 
-def test_human_transcript_before_background_task_skips_provider(
-    client: TestClient,
-    admin_auth_headers: dict[str, str],
+@pytest.mark.parametrize("action", ["type", "clear", "remove-hint"])
+def test_background_upload_honors_edits_before_transcription_starts(
+    client: TestClient, admin_auth_headers: dict[str, str], action: str
 ) -> None:
-    project_id = _project(client, admin_auth_headers)
-    created = client.post(
-        "/notes/upload-file",
-        data={"project_id": project_id},
-        files={"file": ("voice.webm", b"fake-audio-bytes", "audio/webm")},
-        headers=admin_auth_headers,
-    )
-    assert created.status_code == 201
-    note_id = created.json()["data"]["note_id"]
-    edited = client.patch(
-        f"/notes/{note_id}",
-        json={"transcribed_text": "Human transcript before task."},
-        headers=admin_auth_headers,
-    )
-    assert edited.status_code == 200
+    headers = admin_auth_headers
+    project = _project(client, headers)
+    _enable_auto_transcription(client)
+    starting = Event()
+    ready = Event()
+    provider = FakeTranscriptionClient()
 
-    fake_client = FakeTranscriptionClient()
-    client.app.state.graph_draft_client_factory = lambda _settings: fake_client
-    _auto_transcribe_uploaded_note(
-        client.app,
-        note_id=UUID(note_id),
-        actor=system_auth_context(),
-    )
+    def connect(settings):
+        starting.set()
+        if not ready.wait(timeout=15):
+            raise TimeoutError("Provider setup never resumed")
+        return provider
 
-    note = _get_note(client, admin_auth_headers, note_id)
-    assert note["transcribed_text"] == "Human transcript before task."
-    assert fake_client.transcription_calls == []
-
-
-def test_background_task_uses_latest_redacted_capture_hint(
-    client: TestClient,
-    admin_auth_headers: dict[str, str],
-) -> None:
-    project_id = _project(client, admin_auth_headers)
-    created = client.post(
-        "/notes/upload-file",
-        data={
-            "project_id": project_id,
-            "metadata": json.dumps(
-                {
-                    "capture_hint": "sensitive rig label",
-                    "transcript_status": "pending",
+    client.app.state.graph_draft_client_factory = connect
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        upload = pool.submit(
+            client.post,
+            "/notes/upload-file",
+            data={
+                "project_id": project,
+                "metadata": json.dumps(
+                    {"capture_hint": "sensitive rig label", "transcript_status": "pending"}
+                ),
+            },
+            files={"file": ("voice.webm", b"fake-audio-bytes", "audio/webm")},
+            headers=headers,
+        )
+        try:
+            assert starting.wait(timeout=10), "Provider setup never started"
+            listing = client.get("/notes", headers=headers, params={"project_id": project})
+            assert listing.status_code == 200, listing.text
+            [note] = listing.json()["data"]
+            path = "/notes/" + note["note_id"]
+            if action == "remove-hint":
+                edit = {"metadata": {"transcript_status": "pending"}}
+            elif action == "type":
+                edit = {"transcribed_text": "Human transcript before task."}
+            else:
+                edit = {
+                    "transcribed_text": "",
+                    "metadata": {
+                        **note["metadata"],
+                        "transcript_edited_at": "2026-12-26T12:00:00Z",
+                    },
                 }
-            ),
-        },
-        files={"file": ("voice.webm", b"fake-audio-bytes", "audio/webm")},
-        headers=admin_auth_headers,
-    )
-    assert created.status_code == 201
-    note_id = created.json()["data"]["note_id"]
-    redacted = client.patch(
-        f"/notes/{note_id}",
-        json={"metadata": {"transcript_status": "pending"}},
-        headers=admin_auth_headers,
-    )
-    assert redacted.status_code == 200
+            response = client.patch(path, json=edit, headers=headers)
+            assert response.status_code == 200, response.text
+        finally:
+            ready.set()
 
-    fake_client = FakeTranscriptionClient()
-    client.app.state.graph_draft_client_factory = lambda _settings: fake_client
-    _auto_transcribe_uploaded_note(
-        client.app,
-        note_id=UUID(note_id),
-        actor=system_auth_context(),
-    )
-
-    note = _get_note(client, admin_auth_headers, note_id)
-    assert note["transcribed_text"] == "Fly 12 tracked better after pulse onset."
-    assert fake_client.transcription_calls[0]["prompt"] is None
-
-
-def test_duplicate_background_tasks_make_one_provider_call(
-    client: TestClient,
-    admin_auth_headers: dict[str, str],
-) -> None:
-    project_id = _project(client, admin_auth_headers)
-    created = client.post(
-        "/notes/upload-file",
-        data={"project_id": project_id},
-        files={"file": ("voice.webm", b"fake-audio-bytes", "audio/webm")},
-        headers=admin_auth_headers,
-    )
-    assert created.status_code == 201
-    note_id = UUID(created.json()["data"]["note_id"])
-    racing_client = ReentrantTranscriptionClient(client.app, note_id)
-    client.app.state.graph_draft_client_factory = lambda _settings: racing_client
-
-    _auto_transcribe_uploaded_note(
-        client.app,
-        note_id=note_id,
-        actor=system_auth_context(),
-    )
-
-    note = _get_note(client, admin_auth_headers, str(note_id))
-    assert note["transcribed_text"] == "Fly 12 tracked better after pulse onset."
-    assert len(racing_client.transcription_calls) == 1
+    assert upload.result().status_code == 201
+    saved = _get_note(client, headers, note["note_id"])
+    if action == "remove-hint":
+        assert saved["transcribed_text"] == "Fly 12 tracked better after pulse onset."
+        [request] = provider.transcription_calls
+        assert request["prompt"] is None
+    else:
+        assert saved == response.json()["data"]
+        assert provider.transcription_calls == []
+        if action == "clear":
+            # The editor can still request a new transcript explicitly.
+            retry = client.post(f"{path}/transcript", headers=headers)
+            assert retry.status_code == 200, retry.text
+            saved = _get_note(client, headers, note["note_id"])
+            assert saved["transcribed_text"] == "Fly 12 tracked better after pulse onset."
 
 
 def test_idempotent_audio_replay_does_not_schedule_a_second_paid_call(

@@ -9,6 +9,7 @@ import sys
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import datetime
+from itertools import chain
 from pathlib import Path
 from typing import Any, get_args
 from urllib.parse import quote
@@ -25,6 +26,7 @@ from lab_tracker.assistant_next_questions import (
     OPEN_QUESTION_STATUSES,
     build_next_questions_payload,
     project_ids_for_next_question_lookup,
+    project_rows_match,
 )
 from lab_tracker.instance_url import (
     BASE_URL_ENV,
@@ -660,7 +662,7 @@ class LabTrackerAPIClient:
             if project_id is None
             else _api_path("projects", _uuid_path_id(project_id, "project_id"), "goals")
         )
-        return self._request(
+        response = self._request(
             "GET",
             path,
             params={
@@ -670,6 +672,7 @@ class LabTrackerAPIClient:
                 "offset": offset,
             },
         )
+        return _checked_goals(response, project_id)
 
     def get_goal(self, goal_id: str) -> JsonObject:
         return self._request("GET", _api_path("goals", _uuid_path_id(goal_id, "goal_id")))
@@ -880,6 +883,10 @@ class LabTrackerAPIClient:
             for claim_status in ANSWERING_CLAIM_STATUSES:
                 claims.extend(collect("claims", self.list_claims, lookup_project_id, claim_status))
 
+        if not project_rows_match(project_id, chain(questions, claims)):
+            raise LabTrackerAPIError(
+                "The response belongs to a different project.", code="project_mismatch"
+            )
         return build_next_questions_payload(
             goals,
             questions,
@@ -1391,7 +1398,7 @@ class LabTrackerAPIClient:
         limit: int = 50,
         offset: int = 0,
     ) -> JsonObject:
-        return self._request(
+        response = self._request(
             "GET",
             _api_path(
                 "projects",
@@ -1403,6 +1410,7 @@ class LabTrackerAPIClient:
             ),
             params={"limit": limit, "offset": offset},
         )
+        return _checked_goals(response, project_id)
 
     def upload_visualization_file(
         self,
@@ -1475,6 +1483,11 @@ class LabTrackerAPIClient:
         )
         if response.status_code >= 400:
             raise _api_error_from_response(response)
+        if method == "GET" and response.status_code != 200:
+            raise LabTrackerAPIError(
+                f"Read did not complete (HTTP {response.status_code}). Retry the request.",
+                code="invalid_response",
+            )
         return _response_json(response)
 
     def _has_credentials(self) -> bool:
@@ -1661,6 +1674,24 @@ def _validate_claim_status(status: str | None) -> str | None:
     )
 
 
+def next_action_arguments(payload: JsonObject) -> JsonObject:
+    action = payload.get("next_action")
+    arguments = action.get("arguments") if isinstance(action, dict) else None
+    return arguments if isinstance(arguments, dict) else {}
+
+
+def _checked_goals(response: JsonObject, project_id: str | None) -> JsonObject:
+    # A shared goal can have no owner. Its follow-up still has to respect
+    # the project the caller selected.
+    if not project_rows_match(
+        project_id, _payload_items(response), shared_goals=True
+    ) or not project_rows_match(project_id, [next_action_arguments(response)]):
+        raise LabTrackerAPIError(
+            "The response belongs to a different project.", code="project_mismatch"
+        )
+    return response
+
+
 def _validate_goal_status(status: str | None) -> str | None:
     return _validate_status(
         status,
@@ -1844,7 +1875,12 @@ def _payload_items(payload: JsonObject) -> list[JsonObject]:
     data = payload.get("data")
     if not isinstance(data, list):
         raise LabTrackerAPIError("Lab Tracker API response did not include list data.")
-    return [item for item in data if isinstance(item, dict)]
+    if any(not isinstance(item, dict) for item in data):
+        raise LabTrackerAPIError(
+            "The response includes an unreadable record. Retry the request.",
+            code="invalid_response",
+        )
+    return data
 
 
 def _collect_list_pages(

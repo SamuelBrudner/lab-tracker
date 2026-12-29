@@ -25,6 +25,7 @@ from lab_tracker.assistant_next_questions import (
     OPEN_QUESTION_STATUSES,
     build_next_questions_payload,
     project_ids_for_next_question_lookup,
+    project_rows_match,
 )
 from lab_tracker.client_release import ReleaseIdentity, installed_release
 from lab_tracker.file_watch import NotRegularFileError, open_regular_file
@@ -52,6 +53,7 @@ from lab_tracker.models import (
     StoreKind,
     normalize_scalar_metadata,
 )
+from lab_tracker_client.record_documents import record_document_matches
 from lab_tracker_client.transport import (
     MAX_UPLOAD_BYTES,
     HttpTransport,
@@ -948,7 +950,10 @@ class LabTracker:
             raise LTValidationError(
                 f"provenance entity_type must be one of {sorted(allowed)}; got {entity_type!r}."
             )
-        return self._request("GET", f"/{entity_type}/{entity_id}/provenance")
+        document = self._request("GET", f"/{entity_type}/{entity_id}/provenance")
+        if not record_document_matches(document, entity_type, entity_id):
+            raise LTAPIError("Could not confirm the requested provenance record. Retry the export.")
+        return document
 
     def ara_artifact(
         self,
@@ -969,10 +974,14 @@ class LabTracker:
             raise LTValidationError(
                 f"ara_artifact scope must be one of {sorted(ARA_ARTIFACT_SCOPES)}; got {scope!r}."
             )
-        path = f"/{scope}/{_require_non_empty(entity_id, field_name='entity_id')}/ara-artifact"
+        entity_id = _require_non_empty(entity_id, field_name="entity_id")
+        path = f"/{scope}/{entity_id}/ara-artifact"
         if layer is not None:
             path = f"{path}/{layer}"
-        return self._request("GET", path)
+        document = self._request("GET", path)
+        if not record_document_matches(document, scope, entity_id, layer):
+            raise LTAPIError("Could not confirm the requested artifact or layer. Retry the export.")
+        return document
 
     def list_goals(
         self,
@@ -982,18 +991,22 @@ class LabTracker:
         limit: int = MAX_PAGE_SIZE,
         offset: int = 0,
     ) -> list[LTRecord]:
+        status = _validate_optional_enum(
+            status, field_name="goal status", allowed_values=GOAL_STATUS_VALUES
+        )
+        return list(self._iter_goals(project_id, status=status, limit=limit, offset=offset))
+
+    def _iter_goals(
+        self,
+        project_id: str | None,
+        *,
+        status: str | None = None,
+        limit: int | None = None,
+        offset: int = 0,
+    ) -> Iterator[LTRecord]:
         path = "/goals" if project_id is None else f"/projects/{project_id}/goals"
-        return self._list_all(
-            path,
-            params={
-                "status": _validate_optional_enum(
-                    status,
-                    field_name="goal status",
-                    allowed_values=GOAL_STATUS_VALUES,
-                ),
-            },
-            limit=limit,
-            offset=offset,
+        return self._iter_all(
+            path, params={"status": status}, offset=offset, limit=limit, goal_project_id=project_id
         )
 
     def next_questions(
@@ -1003,10 +1016,9 @@ class LabTracker:
         limit: int = 5,
     ) -> JsonObject:
         # The requested limit applies after ranking, across every page.
-        goal_path = "/goals" if project_id is None else f"/projects/{project_id}/goals"
         goals: list[JsonObject] = []
         for status in OPEN_GOAL_STATUSES:
-            goals.extend(self._iter_all(goal_path, params={"status": status}))
+            goals.extend(self._iter_goals(project_id, status=status))
         if not goals:
             return build_next_questions_payload([], [], [], limit=limit)
 
@@ -1531,6 +1543,7 @@ class LabTracker:
             raise _response_exception(LTPermissionDeniedError, response)
         if response.status_code >= 400:
             raise _response_exception(LTAPIError, response)
+        _require_completed_response("POST", response)
         return self._data_record(_response_json(response))
 
     def _upload_note_file_payload(
@@ -1788,33 +1801,38 @@ class LabTracker:
         *,
         params: JsonObject | None = None,
         offset: int = 0,
+        limit: int | None = None,
+        goal_project_id: str | None = None,
     ) -> Iterator[LTRecord]:
+        # A goal's project is in the URL. Other lists use a query filter.
+        filters = params or {}
+        project_id = filters.get("project_id", goal_project_id)
+        remaining = _validate_limit(limit) if limit is not None else None
         current_offset = _validate_offset(offset)
-        while True:
+        while remaining is None or remaining > 0:
+            page_size = remaining if remaining is not None else MAX_PAGE_SIZE
             payload = self._request(
-                "GET",
-                path,
-                params={
-                    **(params or {}),
-                    "limit": MAX_PAGE_SIZE,
-                    "offset": current_offset,
-                },
+                "GET", path, params={**filters, "limit": page_size, "offset": current_offset}
             )
-            page_items = payload.get("data")
-            if not isinstance(page_items, list):
+            data = payload.get("data")
+            if not isinstance(data, list):
                 raise LTAPIError(f"{path} response did not include a list data field.")
-            for item in page_items:
-                yield _record(item)
+            # Check the entire page before a lookup can reuse a record, edit it
+            # or write a sidecar based on a stale project selection.
+            rows = [_record(item) for item in data]
+            if not project_rows_match(project_id, rows, shared_goals=goal_project_id is not None):
+                raise LTAPIError("The response belongs to a different project.")
+            if not rows:
+                break
+            yield from rows if remaining is None else rows[:remaining]
+            current_offset += len(rows)
+            if remaining is not None:
+                remaining -= len(rows)
             meta = payload.get("meta")
-            returned_count = len(page_items)
-            if not isinstance(meta, dict):
-                if returned_count < MAX_PAGE_SIZE:
+            if isinstance(meta, dict):
+                if current_offset >= int(meta.get("total") or 0):
                     break
-                current_offset += returned_count
-                continue
-            total = int(meta.get("total") or 0)
-            current_offset += returned_count
-            if current_offset >= total or returned_count == 0:
+            elif remaining is not None or len(rows) < page_size:
                 break
 
     def _list_all(
@@ -1825,37 +1843,7 @@ class LabTracker:
         limit: int | None = MAX_PAGE_SIZE,
         offset: int = 0,
     ) -> list[LTRecord]:
-        if limit is None:
-            return list(self._iter_all(path, params=params, offset=offset))
-        page_size = _validate_limit(limit)
-        current_offset = _validate_offset(offset)
-        items: list[LTRecord] = []
-        while True:
-            remaining = page_size - len(items)
-            if remaining <= 0:
-                break
-            payload = self._request(
-                "GET",
-                path,
-                params={
-                    **(params or {}),
-                    "limit": min(page_size, remaining),
-                    "offset": current_offset,
-                },
-            )
-            page_items = payload.get("data")
-            if not isinstance(page_items, list):
-                raise LTAPIError(f"{path} response did not include a list data field.")
-            items.extend(_record(item) for item in page_items)
-            meta = payload.get("meta")
-            if not isinstance(meta, dict):
-                break
-            total = int(meta.get("total") or 0)
-            returned_count = len(page_items)
-            current_offset += returned_count
-            if len(items) >= page_size or current_offset >= total or returned_count == 0:
-                break
-        return items
+        return list(self._iter_all(path, params=params, limit=limit, offset=offset))
 
     def _request(
         self,
@@ -1924,6 +1912,7 @@ class LabTracker:
             raise _response_exception(LTPermissionDeniedError, response)
         if response.status_code >= 400:
             raise _response_exception(LTAPIError, response)
+        _require_completed_response(method, response)
         return _response_json(response), response.status_code
 
     def _has_login_credentials(self) -> bool:
@@ -2518,6 +2507,17 @@ def _normalize_entity_ref(ref: EntityRef | Mapping[str, Any] | tuple[str, str] |
             ) from exc
         return EntityRef(str(entity_type), str(entity_id)).to_payload()
     raise LTValidationError(f"Unsupported entity ref: {ref!r}")
+
+
+def _require_completed_response(method: str, response: httpx.Response) -> None:
+    # A pending job, partial body or redirect can contain a plausible record.
+    # A replayed create can return 200, and a new record returns 201.
+    if response.status_code == 200 or (method == "POST" and response.status_code == 201):
+        return
+    raise LTAPIError(
+        f"Could not confirm a complete response (HTTP {response.status_code}). "
+        "Check the saved result before retrying."
+    )
 
 
 def _response_json(response: httpx.Response) -> JsonObject:

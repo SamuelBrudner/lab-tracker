@@ -172,7 +172,7 @@ def _export_ara_artifacts(
 
     for kind, route in _ARA_SCOPES:
         if kind == "goal":
-            items = client._iter_all(f"/projects/{project_id}/goals")
+            items = client._iter_goals(project_id)
         else:
             items = client._iter_all("/questions", params={"project_id": project_id})
         result.counts[f"ara_{kind}"] = 0
