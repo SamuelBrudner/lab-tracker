@@ -341,7 +341,11 @@ def test_session_close_and_edits_compare_actual_instants(
         headers=headers,
     ).json()["data"]
     path = f"/sessions/{session['session_id']}"
-    for invalid_end in ("2020-01-01T11:00:00+02:00", "2020-01-01T11:00:00"):
+    for invalid_end in (
+        "2020-01-01T11:00:00+02:00",
+        "2020-01-01T11:00:00",
+        "9999-12-31T23:59:59-12:00",
+    ):
         rejected = client.patch(
             path, json={"status": "closed", "ended_at": invalid_end}, headers=headers
         )

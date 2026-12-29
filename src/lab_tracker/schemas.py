@@ -6,7 +6,7 @@ Envelope/ListEnvelope wrappers. Request payloads use purpose-built schemas below
 
 from __future__ import annotations
 
-from datetime import date, datetime
+from datetime import date, datetime, timezone
 from typing import Annotated, Any, ClassVar, Generic, Literal, TypeVar
 from uuid import UUID
 
@@ -113,6 +113,19 @@ from lab_tracker.models import (
 from lab_tracker.store_authority_registry import MAX_STORE_AUTHORITY_GRANT_ID_LENGTH
 
 T = TypeVar("T")
+
+
+def _check_utc_range(value: datetime) -> datetime:
+    """Keep the submitted offset and each endpoint's rules for naive times."""
+    if value.tzinfo is not None:
+        try:
+            value.astimezone(timezone.utc)
+        except OverflowError as exc:
+            raise ValueError("Timestamp is outside the supported UTC range.") from exc
+    return value
+
+
+RequestTimestamp = Annotated[datetime, AfterValidator(_check_utc_range)]
 
 
 def _non_blank_string(value: str) -> str:
@@ -670,8 +683,8 @@ ProjectMembershipRead = ProjectMembership
 class SupervisionEdgeCreate(RequestModel):
     supervisor_user_id: UUID
     supervisee_user_id: UUID
-    started_at: datetime | None = None
-    ended_at: datetime | None = None
+    started_at: RequestTimestamp | None = None
+    ended_at: RequestTimestamp | None = None
 
 
 class SupervisionEdgeUpdate(PatchRequestModel):
@@ -681,8 +694,8 @@ class SupervisionEdgeUpdate(PatchRequestModel):
 
     supervisor_user_id: UUID | SkipJsonSchema[None] = None
     supervisee_user_id: UUID | SkipJsonSchema[None] = None
-    started_at: datetime | SkipJsonSchema[None] = None
-    ended_at: datetime | None = None
+    started_at: RequestTimestamp | SkipJsonSchema[None] = None
+    ended_at: RequestTimestamp | None = None
 
 
 SupervisionEdgeRead = SupervisionEdge
@@ -854,7 +867,7 @@ class MemberOnboardingCheckpointRequest(RequestModel):
     strongest_recent_context: NonBlankStr
     next_move: NonBlankStr
     source_text: str | None = None
-    as_of: datetime | None = None
+    as_of: RequestTimestamp | None = None
 
     @field_validator("live_questions")
     @classmethod
@@ -1132,8 +1145,8 @@ class GraphDraftBatchSettingsUpdate(PatchRequestModel):
 
 class GraphDraftBatchRunRequest(RequestModel):
     project_id: UUID
-    since: datetime | None = None
-    until: datetime | None = None
+    since: RequestTimestamp | None = None
+    until: RequestTimestamp | None = None
     user_hint: str | None = None
 
 
@@ -1157,8 +1170,8 @@ class AssistantDecisionContextRequest(RequestModel):
     claim_id: UUID | None = None
     visualization_id: UUID | None = None
     created_by: UUID | None = None
-    since: datetime | None = None
-    until: datetime | None = None
+    since: RequestTimestamp | None = None
+    until: RequestTimestamp | None = None
     limit: int = Field(default=20, ge=1, le=100)
 
 
@@ -1167,7 +1180,7 @@ class SessionCreate(RequestModel):
     client_capture_id: str | None = None
     session_type: SessionType
     primary_question_id: UUID | None = None
-    started_at: datetime | None = Field(
+    started_at: RequestTimestamp | None = Field(
         default=None,
         description=(
             "When the session began, for a session recorded after the fact (for "
@@ -1188,7 +1201,7 @@ class SessionUpdate(PatchRequestModel):
     non_nullable_fields = frozenset({"status"})
 
     status: SessionStatus | SkipJsonSchema[None] = None
-    ended_at: datetime | None = None
+    ended_at: RequestTimestamp | None = None
 
 
 class SessionPromotionRequest(RequestModel):

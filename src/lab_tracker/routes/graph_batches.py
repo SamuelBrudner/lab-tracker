@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta
+from datetime import timedelta
 from typing import Any
 from uuid import UUID
 
@@ -31,6 +31,7 @@ from lab_tracker.schemas import (
     GraphDraftBatchRunRequest,
     GraphDraftBatchSettingsUpdate,
     ListEnvelope,
+    RequestTimestamp,
 )
 from lab_tracker.services.graph_draft_batch_policy import BatchReviewQuery, BatchRunQuery
 from lab_tracker.services.graph_draft_delegation import DELEGATED_CURATION_PROJECT_LEVEL_ONLY
@@ -73,7 +74,9 @@ def build_graph_batches_router(api: LabTrackerAPI) -> APIRouter:
     @router.get(
         "/projects/{project_id:uuid}/review-engagement", response_model=Envelope[dict[str, Any]]
     )
-    def get_review_engagement(project_id: UUID, request: Request, since: datetime | None = None):
+    def get_review_engagement(
+        project_id: UUID, request: Request, since: RequestTimestamp | None = None
+    ):
         ensure_project_owner(request, project_id)
         if since is not None and (since.tzinfo is None or since.utcoffset() is None):
             raise ValidationError("since must include a timezone offset.")

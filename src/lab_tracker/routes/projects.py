@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from datetime import datetime
 from uuid import UUID
 
 from fastapi import APIRouter
@@ -30,6 +29,7 @@ from lab_tracker.schemas import (
     ProjectMembershipCreate,
     ProjectMembershipUpdate,
     ProjectUpdate,
+    RequestTimestamp,
 )
 
 from .shared import (
@@ -148,7 +148,7 @@ def build_projects_router(api: LabTrackerAPI) -> APIRouter:
         "/projects/{project_id}/draft-quality",
         response_model=Envelope[DraftQualityLedger],
     )
-    def draft_quality(project_id: UUID, request: Request, since: datetime | None = None):
+    def draft_quality(project_id: UUID, request: Request, since: RequestTimestamp | None = None):
         """Report how AI draft proposals fared in human review for one project."""
         actor = actor_from_request(request)
         ledger = api_from_request(request, api).draft_quality_ledger(

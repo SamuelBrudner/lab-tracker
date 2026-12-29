@@ -211,8 +211,12 @@ def _clock(value: datetime, zone: tzinfo) -> str:
     return value.astimezone(zone).strftime("%H:%M")
 
 
-def _day_label(value: datetime, zone: tzinfo) -> str:
-    return value.astimezone(zone).date().isoformat()
+def _local_time(value: datetime, zone: tzinfo) -> datetime | None:
+    """Skip an impossible local date without dropping the project's other suggestions."""
+    try:
+        return value.astimezone(zone)
+    except OverflowError:
+        return None
 
 
 def _captures(notes: Iterable[Note]) -> list[_Capture]:
@@ -279,6 +283,9 @@ def close_quiet_session_suggestions(
         if now - last.at < threshold:
             continue
         end_at = max(last.at, session.started_at)
+        local_end = _local_time(end_at, zone)
+        if local_end is None:
+            continue
         quiet_hours = int((now - last.at).total_seconds() // 3600)
         suggestions.append(
             SessionSuggestion(
@@ -290,7 +297,7 @@ def close_quiet_session_suggestions(
                 kind=SessionSuggestionKind.CLOSE_QUIET_SESSION,
                 title=(
                     f"End the {session_label(session)} "
-                    f"at {_clock(end_at, zone)} on {_day_label(end_at, zone)}"
+                    f"at {local_end:%H:%M} on {local_end.date().isoformat()}"
                 ),
                 detail=(
                     f"Still open, but its last capture was {quiet_hours} h ago "
@@ -336,6 +343,10 @@ def booking_suggestions(
             continue
         if booking.start > now or booking.start < lookback_start:
             continue
+        local_start = _local_time(booking.start, zone)
+        local_end = _local_time(booking.end, zone)
+        if local_start is None or local_end is None:
+            continue
         if carries_session(booking.note):
             continue
         if timeline.overlaps(booking.start, booking.end):
@@ -357,8 +368,8 @@ def booking_suggestions(
                 kind=SessionSuggestionKind.START_SESSION_FROM_BOOKING,
                 title=(
                     f"Start a session for the {instrument} booking "
-                    f"{_clock(booking.start, zone)}-{_clock(booking.end, zone)} "
-                    f"on {_day_label(booking.start, zone)}"
+                    f"{local_start:%H:%M}-{local_end:%H:%M} "
+                    f"on {local_start.date().isoformat()}"
                 ),
                 detail=(
                     "No session covers this booking"
@@ -405,7 +416,9 @@ def capture_day_suggestions(
         if any(start <= capture.at <= end for start, end in covered):
             continue
         author = author_key(capture.note) or viewer or ""
-        by_day[(capture.at.astimezone(zone).date(), author)].append(capture)
+        local_time = _local_time(capture.at, zone)
+        if local_time is not None:
+            by_day[(local_time.date(), author)].append(capture)
     suggestions: list[SessionSuggestion] = []
     for day, author in sorted(by_day):
         captures = by_day[(day, author)]

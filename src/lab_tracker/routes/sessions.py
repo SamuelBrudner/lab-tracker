@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from datetime import datetime
 from uuid import UUID
 
 from fastapi import APIRouter, Response
@@ -27,6 +26,7 @@ from lab_tracker.schemas import (
     AcquisitionOutputCreate,
     Envelope,
     ListEnvelope,
+    RequestTimestamp,
     SessionCaptureLink,
     SessionCreate,
     SessionDatasetPromotionRequest,
@@ -88,8 +88,8 @@ def build_sessions_router(api: LabTrackerAPI) -> APIRouter:
         status: SessionStatus | None = None,
         session_type: SessionType | None = None,
         created_by: CreatedByFilter = None,
-        since: datetime | None = None,
-        until: datetime | None = None,
+        since: RequestTimestamp | None = None,
+        until: RequestTimestamp | None = None,
         limit: int = 50,
         offset: int = 0,
     ):

@@ -112,3 +112,30 @@ def test_export_does_not_write_sidecars_from_a_previous_selection(tmp_path, kind
     ):
         export_project_provenance(sdk, project_id=CURRENT, out_dir=str(tmp_path), include_ara=True)
     assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize("total", [1, True, -1, "unknown"])
+def test_broken_note_lookup_cannot_create_a_second_copy(client, admin_auth_headers, total):
+    with in_process_tracker(client, admin_auth_headers) as owner:
+        project = owner.get_or_create_project(name="Review").id
+        original = owner.upsert_note(project_id=project, content="Pulse")
+
+        def respond(request):
+            if request.method == "GET" and request.url.path == "/notes":
+                return _page([], total=total)
+            return client.send(request)
+
+        with (
+            in_process_tracker(
+                client, admin_auth_headers, transport=httpx.MockTransport(respond)
+            ) as sdk,
+            pytest.raises(LTAPIError, match="(?i)retry"),
+        ):
+            sdk.upsert_note(project_id=project, content="Pulse", metadata={"review": "checked"})
+        [saved] = owner.list_notes(project_id=project)
+        assert saved.id == original.id
+        assert "review" not in saved.metadata
+        owner.upsert_note(project_id=project, content="Pulse", metadata={"review": "checked"})
+        [recovered] = owner.list_notes(project_id=project)
+        assert recovered.id == original.id
+        assert recovered.metadata["review"] == "checked"

@@ -1,9 +1,10 @@
 import * as React from "react";
-import { noSuggestions, noCaptureSources, noDrafts, noDelegation, emptyQueues } from "../test/background.js";
+import { noSuggestions, noCaptureSources, noDrafts, noDelegation, emptyQueues, reviewQueues } from "../test/background.js";
 
-import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { vi } from "vitest";
 
+import { FlashMessages } from "../shared/ui.jsx";
 import { BatchCards, BatchReviewPage, PendingBatchBanner } from "./batches.jsx";
 import { apiResponse, errorResponse, installFetchMock } from "../test/utils.js";
 
@@ -112,7 +113,7 @@ describe("BatchReviewPage", () => {
         response: (request) => {
           const projectId = request.url.match(/project_id=(project-[ab])/)[1];
           const isReadyQueue =
-            request.url === `/batches?project_id=${projectId}&mine=true&limit=100`;
+            request.url === `/batches?project_id=${projectId}&mine=true&limit=100&offset=0`;
           return new Promise((resolve) => {
             resolvers[projectId].push(() =>
               resolve(
@@ -121,6 +122,7 @@ describe("BatchReviewPage", () => {
                     ? [
                         {
                           change_set_id: `ready-${projectId}`,
+                          project_id: projectId,
                           created_at: "2026-07-16T12:00:00Z",
                           operation_count: 0,
                           source_note_count: 1,
@@ -175,6 +177,130 @@ describe("BatchReviewPage", () => {
     await new Promise((resolve) => setTimeout(resolve, 0));
   };
 
+  it("opens older reviews in every queue and lists the owner's submissions only once", async () => {
+    const batch = (id, status = "ready") => ({
+      change_set_id: id.toLowerCase().replaceAll(" ", "-"), summary: id, project_id: "project-a", status,
+      created_at: "2026-07-16T12:00:00Z", source_note_count: 1, operation_count: 2,
+    });
+    const ownSubmission = batch("My submission", "submitted");
+    const queues = {
+      ready: [batch("Latest review"), batch("Earlier review")],
+      submitted: [ownSubmission, batch("Awaiting a colleague", "submitted")],
+      commit: [batch("Team submission", "submitted"), ownSubmission],
+      oversight: [batch("New unassigned"), batch("Old unassigned")],
+    };
+    installFetchMock([
+      {
+        match: /^\/batches\?/,
+        response: ({ url }) => {
+          const params = new URL(url, location.href).searchParams;
+          const offset = Number(params.get("offset"));
+          const queue = params.has("needs_commit") ? queues.commit
+            : params.has("unassigned_oversight") ? queues.oversight
+            : params.has("status") ? queues.submitted : queues.ready;
+          // A server may cap the page size below the requested limit.
+          return apiResponse(queue.slice(offset, offset + 1), 200, { limit: 1, offset, total: queue.length });
+        },
+      },
+      ...emptyQueues(),
+    ]);
+    const page = renderPage("");
+    await screen.findByText("Latest review");
+    expect(screen.getAllByText("My submission")).toHaveLength(1);
+    for (const review of [queues.ready[1], queues.submitted[1], ownSubmission, queues.oversight[1]]) {
+      const card = screen.getByText(review.summary).closest("article");
+      fireEvent.click(within(card).getByRole("button", { name: "Review batch" }));
+      expect(page.props.navigate).toHaveBeenLastCalledWith(`/app/batches/${review.change_set_id}`);
+    }
+  });
+
+  it.each([
+    ["a service failure", errorResponse("Review service busy", 503)],
+    ["a change in queue size", apiResponse([], 200, { limit: 1, offset: 1, total: 1 })],
+    ["a review from another project", { project_id: "project-b", change_set_id: "other" }],
+    ["a repeated review after the queue shifted", { project_id: "project-a", change_set_id: "first" }],
+  ])("keeps other queues open and retries after %s on a later page", async (_, failure) => {
+    const first = { project_id: "project-a", change_set_id: "first", summary: "New review" };
+    const last = { project_id: "project-a", change_set_id: "last", summary: "Recovered review" };
+    const approval = {
+      project_id: "project-a", change_set_id: "team", summary: "Needs my approval", status: "submitted",
+    };
+    const ready = "/batches?project_id=project-a&mine=true&limit=100";
+    const nextPage = (review) => apiResponse([review], 200, { limit: 1, offset: 1, total: 2 });
+    installFetchMock([
+      {
+        match: `${ready}&offset=0`,
+        response: apiResponse([first], 200, { limit: 1, offset: 0, total: 2 }),
+      },
+      {
+        match: `${ready}&offset=1`,
+        response: [
+          failure.change_set_id ? nextPage({ ...failure, summary: "Stale review" }) : failure,
+          nextPage(last),
+        ],
+      },
+      {
+        match: "/batches?project_id=project-a&needs_commit=true&limit=100&offset=0",
+        response: apiResponse([approval]),
+      },
+      ...emptyQueues("project-a"),
+      noCaptureSources("project-a"),
+    ]);
+    renderPage("project-a");
+    expect(await screen.findByText("Needs my approval")).toBeVisible();
+    expect(screen.getByRole("alert")).toHaveTextContent(/Review service busy|Could not verify|list changed/);
+    expect(screen.queryByText("Stale review")).toBeNull();
+    expect(screen.queryByText("No daily reviews need your response.")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Retry loading daily reviews" }));
+    expect(await screen.findByText("Recovered review")).toBeVisible();
+    expect(screen.getAllByText("New review")).toHaveLength(1);
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("keeps runs for another project out of Recent Runs and retries in place", async () => {
+    const run = { status: "ready", run_id: "last", project_id: "project-a", summary: "Lab review" };
+    installFetchMock([
+      {
+        match: "/batches/runs?project_id=project-a&mine=true&limit=20",
+        response: [
+          apiResponse([{ ...run, project_id: "project-b", summary: "Other lab review" }]),
+          apiResponse([run]),
+        ],
+      },
+      ...emptyQueues("project-a"),
+      noCaptureSources("project-a"),
+    ]);
+    renderPage("project-a");
+    expect(await screen.findByText("No daily reviews need your response.")).toBeVisible();
+    expect(screen.queryByText("Other lab review")).toBeNull();
+    expect(screen.queryByText("No batch runs recorded.")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Retry loading daily reviews" }));
+    expect(await screen.findByText("Lab review")).toBeVisible();
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("distinguishes a failed draft lookup from an empty inbox and recovers in place", async () => {
+    installFetchMock([
+      {
+        match: /^\/graph-drafts\?.*status=ready/,
+        response: [
+          errorResponse("Drafts offline", 503),
+          apiResponse([{ project_id: "project-a", change_set_id: "draft-1", draft_mode: "graph_context", summary: "From a photo" }]),
+        ],
+      },
+      ...emptyQueues("project-a"),
+      noCaptureSources("project-a"),
+    ]);
+    const page = renderPage("project-a");
+    expect(await screen.findByText(/Drafts offline/)).toBeVisible();
+    expect(screen.queryByText("No single-capture drafts are waiting for review.")).toBeNull();
+    expect(await screen.findByText("No daily reviews need your response.")).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "Retry loading drafts" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Review draft" }));
+    expect(page.props.navigate).toHaveBeenCalledWith("/app/graph-drafts/draft-1?return_to=%2Fapp%2Fbatches");
+    expect(screen.queryByText(/Drafts offline/)).toBeNull();
+  });
+
   it("ignores late queue responses for a previously selected project", async () => {
     const { settle } = installGatedProjectQueues();
     const page = renderPage("project-a");
@@ -193,14 +319,14 @@ describe("BatchReviewPage", () => {
   it("removes the previous project's review actions when the next queue fails to load", async () => {
     installFetchMock([
       {
-        match: "/batches?project_id=project-a&mine=true&limit=100",
+        match: "/batches?project_id=project-a&mine=true&limit=100&offset=0",
         response: apiResponse([{
-          change_set_id: "batch-a", summary: "Ready in A", status: "ready",
+          project_id: "project-a", change_set_id: "batch-a", summary: "Ready in A", status: "ready",
           created_at: "2026-07-16T12:00:00Z", source_note_count: 1, operation_count: 2,
         }]),
       },
       {
-        match: "/batches?project_id=project-b&mine=true&limit=100",
+        match: "/batches?project_id=project-b&mine=true&limit=100&offset=0",
         response: errorResponse("Queue unavailable", 503),
       },
       ...emptyQueues("project-a"),
@@ -235,6 +361,46 @@ describe("BatchReviewPage", () => {
     await waitFor(() => expect(screen.queryByText("Loading...")).not.toBeInTheDocument());
   });
 
+  it.each([
+    [{ status: "pending" }, "status", /queued/i],
+    [{ status: "running" }, "status", /in progress/i],
+    [{ status: "failed", summary: "Draft failed." }, "alert", /Draft failed/],
+    [{ status: "ready", project_id: "project-b", change_set_id: "other" }, "alert", /could not verify/i],
+  ])("reports the actual Run now outcome for %j and allows a fresh attempt", async (run, role, message) => {
+    installFetchMock([
+      ...emptyQueues("project-a"),
+      noCaptureSources("project-a"),
+      {
+        match: "/batches/run-now",
+        method: "POST",
+        response: [
+          apiResponse({ project_id: "project-a", summary: "", ...run }, 201),
+          apiResponse({ project_id: "project-a", status: "ready", change_set_id: "draft-a" }, 201),
+        ],
+      },
+    ]);
+    const navigate = vi.fn();
+    function Review() {
+      const [flash, update] = React.useState({});
+      const setFlash = React.useCallback((status, error) => update({ status, error }), []);
+      return (
+        <>
+          <FlashMessages message={flash.status} error={flash.error} />
+          <BatchReviewPage token="token-1" projects={[{ project_id: "project-a", name: "Project A" }]}
+            selectedProjectId="project-a" canManageGraph onSelectedProjectChange={() => {}}
+            setBusy={() => {}} setFlash={setFlash} navigate={navigate} />
+        </>
+      );
+    }
+    render(<Review />);
+    const button = await screen.findByRole("button", { name: "Run now" });
+    await waitFor(() => expect(button).toBeEnabled());
+    fireEvent.click(button);
+    expect(await screen.findByRole(role)).toHaveTextContent(message);
+    fireEvent.click(button);
+    await waitFor(() => expect(navigate).toHaveBeenCalledExactlyOnceWith("/app/batches/draft-a"));
+  });
+
   it("reloads the queues and opens the drafted batch after run now", async () => {
     const { resolvers, settle } = installGatedProjectQueues([
       {
@@ -242,7 +408,7 @@ describe("BatchReviewPage", () => {
         method: "POST",
         response: (request) => {
           expect(JSON.parse(request.init.body)).toEqual({ project_id: "project-a" });
-          return apiResponse({ change_set_id: "cs-from-a", summary: "Drafted A" });
+          return apiResponse({ project_id: "project-a", status: "ready", change_set_id: "cs-from-a", summary: "Drafted A" });
         },
       },
     ]);
@@ -284,7 +450,7 @@ describe("BatchReviewPage", () => {
     await settle("project-b");
     expect(await screen.findByText("Ready in project-b")).toBeInTheDocument();
 
-    releaseRun({ change_set_id: "cs-from-a", summary: "Drafted A" });
+    releaseRun({ project_id: "project-a", status: "ready", change_set_id: "cs-from-a", summary: "Drafted A" });
     await flushResponses();
     await flushResponses();
 
@@ -306,10 +472,10 @@ describe("BatchReviewPage", () => {
       noDelegation("project-1"),
       ...noDrafts("project-1"),
       {
-        match: "/batches?project_id=project-1&mine=true&limit=100",
+        match: "/batches?project_id=project-1&mine=true&limit=100&offset=0",
         response: apiResponse([
           {
-            change_set_id: "ready-1",
+            project_id: "project-1", change_set_id: "ready-1",
             created_at: "2026-07-16T12:00:00Z",
             operations: [],
             source_note_count: 1,
@@ -319,10 +485,10 @@ describe("BatchReviewPage", () => {
         ]),
       },
       {
-        match: "/batches?project_id=project-1&mine=true&status=submitted&limit=100",
+        match: "/batches?project_id=project-1&mine=true&status=submitted&limit=100&offset=0",
         response: apiResponse([
           {
-            change_set_id: "waiting-1",
+            project_id: "project-1", change_set_id: "waiting-1",
             created_at: "2026-07-16T12:00:00Z",
             operations: [],
             source_note_count: 1,
@@ -330,7 +496,7 @@ describe("BatchReviewPage", () => {
             summary: "Waiting for project review",
           },
           {
-            change_set_id: "commit-1",
+            project_id: "project-1", change_set_id: "commit-1",
             created_at: "2026-07-16T12:00:00Z",
             operations: [],
             source_note_count: 1,
@@ -340,10 +506,10 @@ describe("BatchReviewPage", () => {
         ]),
       },
       {
-        match: "/batches?project_id=project-1&needs_commit=true&limit=100",
+        match: "/batches?project_id=project-1&needs_commit=true&limit=100&offset=0",
         response: apiResponse([
           {
-            change_set_id: "commit-1",
+            project_id: "project-1", change_set_id: "commit-1",
             created_at: "2026-07-16T12:00:00Z",
             operations: [],
             source_note_count: 1,
@@ -354,10 +520,10 @@ describe("BatchReviewPage", () => {
       },
       {
         match:
-          "/batches?project_id=project-1&unassigned_oversight=true&limit=100",
+          "/batches?project_id=project-1&unassigned_oversight=true&limit=100&offset=0",
         response: apiResponse([
           {
-            change_set_id: "legacy-1",
+            project_id: "project-1", change_set_id: "legacy-1",
             created_at: "2026-07-16T12:00:00Z",
             operations: [],
             source_note_count: 1,
@@ -480,32 +646,12 @@ describe("BatchReviewPage", () => {
 
   it("saves cadence as the reviewer's personal run-due settings", async () => {
     let settingsBody = null;
-    const fetchMock = installFetchMock([
+    installFetchMock([
       noSuggestions("project-1"),
       noCaptureSources("project-1"),
       noDelegation("project-1"),
       ...noDrafts("project-1"),
-      {
-        match: "/batches?project_id=project-1&mine=true&limit=100",
-        response: apiResponse([], 200, { limit: 100, offset: 0, total: 0 }),
-      },
-      {
-        match: "/batches?project_id=project-1&mine=true&status=submitted&limit=100",
-        response: apiResponse([], 200, { limit: 100, offset: 0, total: 0 }),
-      },
-      {
-        match: "/batches?project_id=project-1&needs_commit=true&limit=100",
-        response: apiResponse([], 200, { limit: 100, offset: 0, total: 0 }),
-      },
-      {
-        match:
-          "/batches?project_id=project-1&unassigned_oversight=true&limit=100",
-        response: apiResponse([], 200, { limit: 100, offset: 0, total: 0 }),
-      },
-      {
-        match: "/batches/runs?project_id=project-1&mine=true&limit=20",
-        response: apiResponse([], 200, { limit: 20, offset: 0, total: 0 }),
-      },
+      ...reviewQueues("project-1", { oversight: true }),
       {
         match: "/projects/project-1/graph-draft-batch-settings",
         response: [
@@ -581,7 +727,7 @@ describe("BatchReviewPage", () => {
         timezone_name: "America/New_York",
       });
     });
-    expect(fetchMock).toHaveBeenCalled();
+    expect(await screen.findByText(/^Next run:/)).toBeVisible();
   });
 });
 
@@ -590,14 +736,14 @@ describe("BatchReviewPage drafts from captures", () => {
     const navigate = vi.fn();
     const ready = [
       ...Array.from({ length: 50 }, (_, index) => ({
-        change_set_id: `batch-${index}`,
+        project_id: "project-1", change_set_id: `batch-${index}`,
         created_at: "2026-07-16T13:00:00Z",
         draft_mode: "graph_batch",
         status: "ready",
         summary: "A batch that belongs in the queues above",
       })),
       {
-        change_set_id: "note-draft-1",
+        project_id: "project-1", change_set_id: "note-draft-1",
         created_at: "2026-07-16T12:00:00Z",
         draft_mode: "graph_context",
         status: "ready",
@@ -625,7 +771,7 @@ describe("BatchReviewPage drafts from captures", () => {
         match: /^\/graph-drafts\?.*status=changes_requested/,
         response: apiResponse([
           {
-            change_set_id: "onboarding-1",
+            project_id: "project-1", change_set_id: "onboarding-1",
             created_at: "2026-07-16T14:00:00Z",
             draft_mode: "graph_context",
             purpose: "member_checkpoint_alignment",

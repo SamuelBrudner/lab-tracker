@@ -20,7 +20,7 @@ from lab_tracker.api import LabTrackerAPI
 from lab_tracker.auth import Role
 from lab_tracker.errors import PermissionDeniedError
 from lab_tracker.models import UsageEvent
-from lab_tracker.schemas import Envelope, ListEnvelope
+from lab_tracker.schemas import Envelope, ListEnvelope, RequestTimestamp
 
 from .shared import actor_from_request, api_from_request, list_response, validate_pagination
 
@@ -50,8 +50,8 @@ def build_usage_events_router(api: LabTrackerAPI) -> APIRouter:
     @router.get("/usage-events/summary", response_model=Envelope[list[dict[str, object]]])
     def usage_event_summary(
         request: Request,
-        start: datetime | None = None,
-        end: datetime | None = None,
+        start: RequestTimestamp | None = None,
+        end: RequestTimestamp | None = None,
     ):
         _ensure_admin(request)
         summary = api_from_request(request, api).usage_event_summary(start=start, end=end)

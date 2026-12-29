@@ -49,7 +49,7 @@ import logging
 from collections import defaultdict
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
-from datetime import datetime, tzinfo
+from datetime import datetime, timezone, tzinfo
 from enum import Enum
 from typing import Any, Final, Protocol
 from uuid import UUID, uuid4
@@ -233,6 +233,15 @@ def plan_day_logs(
     return sorted(plans, key=lambda plan: (plan.session.started_at, str(plan.session.session_id)))
 
 
+def _log_times(plan: DayLogPlan, zone: tzinfo, zone_name: str) -> tuple[list[datetime], str]:
+    """Use one labelled clock for the whole log, including the source labels."""
+    try:
+        return [entry.at.astimezone(zone) for entry in plan.entries], zone_name
+    except OverflowError:
+        # A valid UTC instant can fall outside the local calendar.
+        return [entry.at.astimezone(timezone.utc) for entry in plan.entries], "UTC"
+
+
 def day_log_body(plan: DayLogPlan, *, zone: tzinfo, zone_name: str) -> str:
     """The log text: a header, then ``HH:MM — text`` per capture, day-headed.
 
@@ -241,21 +250,26 @@ def day_log_body(plan: DayLogPlan, *, zone: tzinfo, zone_name: str) -> str:
     :data:`DAY_LOG_MAX_ENTRIES` lines are written; the rest are counted.
     """
 
-    days = [entry.at.astimezone(zone).date() for entry in plan.entries]
-    first_day = days[0].isoformat()
-    last_day = days[-1].isoformat()
+    times, zone_name = _log_times(plan, zone, zone_name)
+    return _render_day_log(plan, times, zone_name)
+
+
+def _render_day_log(plan: DayLogPlan, times: Sequence[datetime], zone_name: str) -> str:
+    first_day = times[0].date().isoformat()
+    last_day = times[-1].date().isoformat()
     span = first_day if first_day == last_day else f"{first_day} to {last_day}"
     lines = [f"Day log — {session_label(plan.session)}, {span} ({zone_name})", ""]
     multi_day = first_day != last_day
     current_day = None
     shown = plan.entries[:DAY_LOG_MAX_ENTRIES]
-    for entry, day in zip(shown, days, strict=False):
+    for entry, stamp in zip(shown, times, strict=False):
+        day = stamp.date()
         if multi_day and day != current_day:
             if current_day is not None:
                 lines.append("")
             lines.append(day.isoformat())
             current_day = day
-        lines.append(f"{entry.at.astimezone(zone).strftime('%H:%M')} — {entry.text}")
+        lines.append(f"{stamp:%H:%M} — {entry.text}")
     hidden = len(plan.entries) - len(shown)
     if hidden > 0:
         lines.append(f"… and {hidden} more capture{'s' if hidden != 1 else ''}")
@@ -282,10 +296,11 @@ def day_log_operation(
     """The proposed ``create_note`` for one plan (status PROPOSED)."""
 
     session = plan.session
-    first_day = plan.entries[0].at.astimezone(zone).date().isoformat()
+    times, zone_name = _log_times(plan, zone, zone_name)
+    first_day = times[0].date().isoformat()
     payload: dict[str, Any] = {
         "project_id": str(session.project_id),
-        "raw_content": day_log_body(plan, zone=zone, zone_name=zone_name),
+        "raw_content": _render_day_log(plan, times, zone_name),
         "targets": [
             {"entity_type": EntityType.SESSION.value, "entity_id": str(session.session_id)}
         ],
@@ -314,13 +329,13 @@ def day_log_operation(
         confidence=None,
         source_refs=[
             {
-                "label": f"{entry.at.astimezone(zone).strftime('%H:%M')} {entry.kind.value}",
+                "label": f"{stamp:%H:%M} {entry.kind.value}",
                 "quote": entry.text,
                 "region": None,
                 "source_note_ids": [str(entry.note_id)],
                 "source_note_ids_resolution": "explicit",
             }
-            for entry in plan.entries
+            for entry, stamp in zip(plan.entries, times, strict=True)
         ],
     )
 

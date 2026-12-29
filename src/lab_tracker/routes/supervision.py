@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from datetime import datetime
 from uuid import UUID
 
 from fastapi import APIRouter
@@ -15,6 +14,7 @@ from lab_tracker.patching import provided_fields
 from lab_tracker.schemas import (
     Envelope,
     ListEnvelope,
+    RequestTimestamp,
     SupervisionEdgeCreate,
     SupervisionEdgeUpdate,
 )
@@ -37,7 +37,7 @@ def build_supervision_router(api: LabTrackerAPI) -> APIRouter:
         supervisor_user_id: UUID | None = None,
         supervisee_user_id: UUID | None = None,
         active_only: bool = False,
-        as_of: datetime | None = None,
+        as_of: RequestTimestamp | None = None,
         limit: int = 50,
         offset: int = 0,
     ):

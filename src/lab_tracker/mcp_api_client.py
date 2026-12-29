@@ -58,6 +58,7 @@ from lab_tracker_client.transport import (
     MAX_UPLOAD_BYTES,
     HttpTransport,
     UploadTooLargeError,
+    page_offset_matches,
     preflight_upload_size,
 )
 
@@ -1488,7 +1489,13 @@ class LabTrackerAPIClient:
                 f"Read did not complete (HTTP {response.status_code}). Retry the request.",
                 code="invalid_response",
             )
-        return _response_json(response)
+        payload = _response_json(response)
+        offset = params.get("offset") if params else None
+        if method == "GET" and offset is not None and not page_offset_matches(payload, offset):
+            raise LabTrackerAPIError(
+                "Received the wrong page. Retry the request.", code="invalid_response"
+            )
+        return payload
 
     def _has_credentials(self) -> bool:
         return bool((self._settings.username or "").strip() and self._settings.password)

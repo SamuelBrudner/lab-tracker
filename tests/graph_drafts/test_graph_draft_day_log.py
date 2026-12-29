@@ -247,6 +247,39 @@ def test_day_log_body_heads_each_day_and_bounds_its_length() -> None:
     assert big_body.endswith("… and 5 more captures")
 
 
+def test_day_log_uses_one_labelled_clock_when_a_capture_has_no_local_day() -> None:
+    project_id = uuid4()
+    session = _session(project_id, start=T0 - timedelta(hours=6))
+    notes = [
+        _note(
+            project_id,
+            T0,
+            "First reading",
+            metadata={
+                "captured_at": "0001-01-01T00:00:00Z",
+                "watch_session_id": str(session.session_id),
+            },
+        ),
+        _note(project_id, T0 - timedelta(hours=1), "Second reading"),
+        _note(project_id, T0, "Last reading"),
+    ]
+    (plan,) = plan_day_logs(notes, [session], now=T0)
+    operation = day_log_operation(
+        plan,
+        change_set_id=uuid4(),
+        sequence=1,
+        zone=ZoneInfo("America/New_York"),
+        zone_name="America/New_York",
+    )
+    assert operation.payload["metadata"]["day_log_timezone"] == "UTC"
+    body = operation.payload["raw_content"]
+    assert "(UTC)" in body
+    assert "00:00 — First reading" in body
+    assert "12:00 — Second reading" in body
+    assert "13:00 — Last reading" in body
+    assert [ref["label"].split()[0] for ref in operation.source_refs] == ["00:00", "12:00", "13:00"]
+
+
 def test_day_log_operation_is_a_proposed_note_citing_every_capture() -> None:
     project_id = uuid4()
     session = _session(project_id, start=T0 - timedelta(hours=6))

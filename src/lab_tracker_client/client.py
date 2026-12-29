@@ -58,6 +58,7 @@ from lab_tracker_client.transport import (
     MAX_UPLOAD_BYTES,
     HttpTransport,
     UploadTooLargeError,
+    page_offset_matches,
     preflight_upload_size,
 )
 
@@ -66,6 +67,17 @@ EvidenceNoteKey = tuple[str, str, str]
 
 DEFAULT_TIMEOUT_SECONDS = 15.0
 MAX_PAGE_SIZE = 200
+_LIST_IDS = {
+    "projects": "project_id",
+    "questions": "question_id",
+    "notes": "note_id",
+    "sessions": "session_id",
+    "datasets": "dataset_id",
+    "analyses": "analysis_id",
+    "claims": "claim_id",
+    "visualizations": "viz_id",
+    "goals": "goal_id",
+}
 
 PROJECT_STATUS_VALUES = tuple(status.value for status in ProjectStatus)
 QUESTION_TYPE_VALUES = tuple(question_type.value for question_type in QuestionType)
@@ -1809,6 +1821,9 @@ class LabTracker:
         project_id = filters.get("project_id", goal_project_id)
         remaining = _validate_limit(limit) if limit is not None else None
         current_offset = _validate_offset(offset)
+        id_field = _LIST_IDS[path.rsplit("/", 1)[-1]]
+        seen: set[str] = set()
+        total = None
         while remaining is None or remaining > 0:
             page_size = remaining if remaining is not None else MAX_PAGE_SIZE
             payload = self._request(
@@ -1822,15 +1837,25 @@ class LabTracker:
             rows = [_record(item) for item in data]
             if not project_rows_match(project_id, rows, shared_goals=goal_project_id is not None):
                 raise LTAPIError("The response belongs to a different project.")
+            if not page_offset_matches(payload, current_offset):
+                raise LTAPIError("Received the wrong page. Retry the request.")
+            total = _page_total(payload, current_offset, len(rows), total)
             if not rows:
                 break
+            # A concurrent insert can shift the same record onto two pages
+            # even when their offsets and totals appear consistent.
+            for row in rows:
+                identity = row.get(id_field)
+                if isinstance(identity, str):
+                    if identity.lower() in seen:
+                        raise LTAPIError("A record appeared twice. Retry the request.")
+                    seen.add(identity.lower())
             yield from rows if remaining is None else rows[:remaining]
             current_offset += len(rows)
             if remaining is not None:
                 remaining -= len(rows)
-            meta = payload.get("meta")
-            if isinstance(meta, dict):
-                if current_offset >= int(meta.get("total") or 0):
+            if total is not None:
+                if current_offset >= total:
                     break
             elif remaining is not None or len(rows) < page_size:
                 break
@@ -2411,6 +2436,25 @@ def _validate_limit(limit: int) -> int:
     if limit < 1 or limit > MAX_PAGE_SIZE:
         raise LTValidationError(f"limit must be between 1 and {MAX_PAGE_SIZE}.")
     return limit
+
+
+def _page_total(
+    payload: JsonObject, offset: int, count: int, previous: int | None
+) -> int | None:
+    """Do not let a partial lookup stand in for an absent record."""
+    if "meta" not in payload and previous is None:
+        return None  # Legacy lists use a short page to signal the end.
+    meta = payload.get("meta")
+    total = meta.get("total") if isinstance(meta, dict) else None
+    if type(total) is not int or total < 0:
+        raise LTAPIError("Invalid list total. Retry the request.")
+    if (
+        (previous is not None and total != previous)
+        or (not count and offset < total)
+        or (count and offset + count > total)
+    ):
+        raise LTAPIError("The list changed while loading. Retry the request.")
+    return total
 
 
 def _validate_offset(offset: int) -> int:

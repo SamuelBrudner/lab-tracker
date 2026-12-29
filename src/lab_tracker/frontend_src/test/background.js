@@ -90,16 +90,23 @@ export function noDelegation(projectId) {
   };
 }
 
-export function emptyQueues(projectId) {
+export function reviewQueues(projectId, { ready = [], runs = [], oversight = false } = {}) {
   const scope = projectId ? `project_id=${projectId}&` : "";
   return [
+    { match: `/batches?${scope}mine=true&limit=100&offset=0`, response: paged(ready) },
+    emptyList(`/batches?${scope}mine=true&status=submitted&limit=100&offset=0`),
+    emptyList(`/batches?${scope}needs_commit=true&limit=100&offset=0`),
+    { match: `/batches/runs?${scope}mine=true&limit=20`, response: paged(runs) },
+    ...(oversight || !projectId
+      ? [emptyList(`/batches?${scope}unassigned_oversight=true&limit=100&offset=0`)]
+      : []),
+  ];
+}
+
+export function emptyQueues(projectId) {
+  return [
     ...noDrafts(projectId),
-    emptyList(`/batches?${scope}mine=true&limit=100`),
-    emptyList(`/batches?${scope}mine=true&status=submitted&limit=100`),
-    emptyList(`/batches?${scope}needs_commit=true&limit=100`),
-    emptyList(`/batches/runs?${scope}mine=true&limit=20`),
-    ...(projectId
-      ? [noPersonalSchedule(projectId), noSuggestions(projectId)]
-      : [emptyList("/batches?unassigned_oversight=true&limit=100")]),
+    ...reviewQueues(projectId),
+    ...(projectId ? [noPersonalSchedule(projectId), noSuggestions(projectId)] : []),
   ];
 }

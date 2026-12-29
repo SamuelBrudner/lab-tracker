@@ -52,6 +52,7 @@ from lab_tracker.schemas import (
     NoteRawTextRead,
     NoteTranscriptRequest,
     NoteUpdate,
+    RequestTimestamp,
 )
 from lab_tracker.upload_security import (
     enforce_request_content_length_limit,
@@ -250,8 +251,8 @@ def build_notes_router(api: LabTrackerAPI) -> APIRouter:
         project_id: UUID | None = None,
         status: NoteStatus | None = None,
         created_by: CreatedByFilter = None,
-        since: datetime | None = None,
-        until: datetime | None = None,
+        since: RequestTimestamp | None = None,
+        until: RequestTimestamp | None = None,
         recent_first: bool = False,
         capture_source: str | None = None,
         evidence_content_hash: str | None = None,

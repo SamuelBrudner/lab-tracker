@@ -132,3 +132,25 @@ def test_follow_up_cannot_redirect_a_selected_project_to_another_workspace(call,
     assert result.get("error", {}).get("code") == "project_mismatch"
     assert OTHER_ID not in str(result)
     assert "other workspace" not in str(result)
+
+
+@pytest.mark.parametrize("offset", [0, True, "1"])
+def test_replayed_list_page_does_not_replace_the_next_page(call, offset):
+    tool = "lab_tracker_list_notes"
+    stale = {"project_id": PROJECT_ID, "note_id": OTHER_ID, "raw_content": "First note"}
+    result = call(
+        tool,
+        offset=1,
+        limit=1,
+        response={"data": [stale], "meta": {"total": 2, "offset": offset}},
+    )
+    assert result.get("error", {}).get("code") == "invalid_response"
+    assert "First note" not in str(result)
+    current = {"project_id": PROJECT_ID, "note_id": PROJECT_ID, "raw_content": "Second note"}
+    retried = call(
+        tool,
+        offset=1,
+        limit=1,
+        response={"data": [current], "meta": {"total": 2, "offset": 1}},
+    )
+    assert retried["data"] == [current]

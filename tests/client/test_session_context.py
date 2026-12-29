@@ -30,6 +30,7 @@ from lab_tracker_client.session_context import (
 )
 
 SESSION_ID = "3d4f6a1e-9c2b-4a8e-8f01-2b3c4d5e6f70"
+NEXT_SESSION = "9a8b7c6d-5e4f-4a3b-8c2d-1e0f9a8b7c6d"
 PROJECT_A = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
 PROJECT_B = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
 
@@ -65,7 +66,13 @@ def _session_handler(sessions: dict[str, str]) -> Callable[[httpx.Request], http
         if request.method == "GET" and session_id in sessions:
             return httpx.Response(
                 200,
-                json={"data": {"session_id": session_id, "project_id": sessions[session_id]}},
+                json={
+                    "data": {
+                        "session_id": session_id,
+                        "project_id": sessions[session_id],
+                        "link_code": encode_session_link_code(session_id),
+                    }
+                },
             )
         return httpx.Response(
             404, json={"error": {"code": "not_found", "message": "Session does not exist."}}
@@ -184,11 +191,10 @@ def test_env_session_overrides_the_checkout_and_bad_values_yield_nothing(
     checkout: Path, monkeypatch
 ) -> None:
     set_active_session(SESSION_ID, client=SessionServer({SESSION_ID: PROJECT_A}))
-    other = "9a8b7c6d-5e4f-4a3b-8c2d-1e0f9a8b7c6d"
-    monkeypatch.setenv("LAB_TRACKER_SESSION_ID", encode_session_link_code(other))
+    monkeypatch.setenv("LAB_TRACKER_SESSION_ID", encode_session_link_code(NEXT_SESSION))
     active = read_active_session()
     assert active is not None
-    assert active["session_id"] == other
+    assert active["session_id"] == NEXT_SESSION
     assert active["source"] == "env"
     monkeypatch.setenv("LAB_TRACKER_SESSION_ID", "not-a-session")
     assert read_active_session() is None
@@ -319,3 +325,54 @@ def test_cli_session_use_dry_run_writes_nothing(
     payload = json.loads(capsys.readouterr().out)
     assert payload["action"] == "would-set"
     assert not active_session_path().exists()
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        pytest.param({"session_id": SESSION_ID, "project_id": PROJECT_B}, id="stale-session"),
+        pytest.param({"project_id": PROJECT_B}, id="missing-session"),
+        pytest.param({"session_id": NEXT_SESSION, "project_id": [PROJECT_B]}, id="invalid-project"),
+        pytest.param(
+            {
+                "session_id": NEXT_SESSION,
+                "project_id": PROJECT_B,
+                "link_code": encode_session_link_code(SESSION_ID),
+            },
+            id="stale-link-code",
+        ),
+    ],
+)
+def test_cli_session_switch_keeps_previous_target_until_verified(
+    checkout, capsys, monkeypatch, reply
+):
+    set_active_session(SESSION_ID, client=SessionServer({SESSION_ID: PROJECT_A}))
+    _cli_client(monkeypatch, lambda _: httpx.Response(200, json={"data": reply}))
+
+    with pytest.raises(SystemExit) as failure:
+        lt_cli.main(["session", "use", NEXT_SESSION])
+    assert failure.value.code == 1
+    assert "error:" in capsys.readouterr().err
+    lt_cli.main(["session", "status"])
+    status = json.loads(capsys.readouterr().out)
+    assert status["active"]
+    assert (status["session_id"], status["project_id"]) == (SESSION_ID, PROJECT_A)
+
+    _cli_client(monkeypatch, _session_handler({NEXT_SESSION: PROJECT_B}))
+    lt_cli.main(["session", "use", NEXT_SESSION])
+    assert json.loads(capsys.readouterr().out)["action"] == "set"
+    assert session_target(read_active_session(), PROJECT_A) is None
+    assert session_target(read_active_session(), PROJECT_B) == NEXT_SESSION
+
+
+@pytest.mark.parametrize("hours", ["nan", "inf", "1e10", "1e-16"])
+def test_cli_session_use_rejects_unusable_duration_without_losing_previous_session(
+    checkout, capsys, monkeypatch, hours
+):
+    set_active_session(SESSION_ID, client=SessionServer({SESSION_ID: PROJECT_A}))
+    _cli_client(monkeypatch, _session_handler({NEXT_SESSION: PROJECT_B}))
+    with pytest.raises(SystemExit) as failure:
+        lt_cli.main(["session", "use", NEXT_SESSION, "--hours", hours])
+    assert failure.value.code == 1
+    assert "--hours" in capsys.readouterr().err
+    assert session_target(read_active_session(), PROJECT_A) == SESSION_ID

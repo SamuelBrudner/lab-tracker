@@ -193,22 +193,26 @@ def set_active_session(
     """
 
     session_id = strict_session_id(session_ref)
-    if hours <= 0:
-        raise LTValidationError("--hours must be greater than zero.")
+    now = datetime.now(timezone.utc)
+    try:
+        expires_at = now + timedelta(hours=hours)
+    except (ValueError, OverflowError) as exc:
+        raise LTValidationError("--hours must give a valid session expiry.") from exc
+    if expires_at <= now:
+        raise LTValidationError("--hours must give a positive duration.")
     session_project_id = _server_session_project(client, session_id)
     if project_id and str(project_id) != session_project_id:
         raise LTValidationError(
             f"Session {session_id} belongs to project {session_project_id}, "
             f"not {project_id}."
         )
-    now = datetime.now(timezone.utc)
     payload: JsonObject = {
         "version": 1,
         "session_id": session_id,
         "link_code": encode_session_link_code(session_id),
         "project_id": session_project_id,
         "set_at": now.isoformat(),
-        "expires_at": (now + timedelta(hours=hours)).isoformat(),
+        "expires_at": expires_at.isoformat(),
     }
     path = active_session_path(start)
     result: JsonObject = {
@@ -237,10 +241,17 @@ def _server_session_project(client: SessionLookup, session_id: str) -> str:
             f"Session {session_id} could not be verified: {exc} "
             "The active session was not changed."
         ) from exc
-    project_id = str(record.get("project_id") or "").strip()
-    if not project_id:
-        raise LTAPIError(f"Lab Tracker returned session {session_id} without a project.")
-    return project_id
+    if str(record.get("session_id")).lower() != session_id or (
+        "link_code" in record and record["link_code"] != encode_session_link_code(session_id)
+    ):
+        raise LTAPIError(
+            f"Lab Tracker did not confirm session {session_id}. "
+            "The active session was not changed."
+        )
+    project_id = record.get("project_id")
+    if not isinstance(project_id, str) or not project_id.strip():
+        raise LTAPIError(f"Lab Tracker returned session {session_id} without a valid project.")
+    return project_id.strip()
 
 
 def session_target(active: Mapping[str, Any] | None, project_id: str | None) -> str | None:

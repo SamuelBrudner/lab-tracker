@@ -225,14 +225,14 @@ async function apiListRequest(path, options = {}) {
 async function fetchAllPages(path, options = {}) {
   const { limit = 200, ...requestOptions } = options;
   const items = [];
-  let offset = 0;
+  let total;
 
   while (true) {
+    const offset = items.length;
     const { data, meta } = await apiListRequest(
       buildApiPath(path, { limit, offset }),
       requestOptions
     );
-    items.push(...data);
 
     if (meta.offset !== offset) {
       throw new ContractError(
@@ -244,22 +244,22 @@ async function fetchAllPages(path, options = {}) {
         }
       );
     }
-    const resolvedLimit = meta.limit;
-    const resolvedOffset = meta.offset;
-    if (data.length === 0) {
-      break;
+    // A changing total can shift rows across pages even when each page
+    // has a valid offset and size. Let the caller retry the whole list.
+    if (total !== undefined && total !== meta.total) {
+      throw new ContractError("The list changed while loading. Please retry.", {
+        expected: String(total),
+        path: "meta.total",
+        received: meta.total,
+      });
     }
-    if (items.length >= meta.total) {
-      break;
+    total = meta.total;
+    items.push(...data);
+    // apiListRequest rejects short pages before the advertised end.
+    if (items.length === total) {
+      return items;
     }
-    if (data.length < resolvedLimit) {
-      break;
-    }
-
-    offset = resolvedOffset + data.length;
   }
-
-  return items;
 }
 
 /** @param {unknown} headerValue */

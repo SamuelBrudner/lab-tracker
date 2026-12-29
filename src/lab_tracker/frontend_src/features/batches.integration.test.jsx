@@ -1,6 +1,6 @@
 import * as React from "react";
 import {
-  noSuggestions, noCaptureSources, draftReviewPanels, noDrafts, noDelegation,
+  noSuggestions, noCaptureSources, draftReviewPanels, noDrafts, noDelegation, reviewQueues,
 } from "../test/background.js";
 
 import {
@@ -127,73 +127,11 @@ describe("App", () => {
         match: buildApiPath("/batches", { limit: 5, mine: true }),
         response: paged([pendingBatchSummary], { limit: 5, offset: 0, total: 1 }),
       },
-      {
-        match: buildApiPath("/batches", { mine: true, limit: 100 }),
-        response: paged([pendingBatchSummary], { limit: 100, offset: 0, total: 1 }),
-      },
-      {
-        match: buildApiPath("/batches", {
-          mine: true,
-          status: "submitted",
-          limit: 100,
-        }),
-        response: paged([], { limit: 100, offset: 0, total: 0 }),
-      },
-      {
-        match: buildApiPath("/batches", { needs_commit: true, limit: 100 }),
-        response: paged([], { limit: 100, offset: 0, total: 0 }),
-      },
-      {
-        match: buildApiPath("/batches", {
-          unassigned_oversight: true,
-          limit: 100,
-        }),
-        response: paged([], { limit: 100, offset: 0, total: 0 }),
-      },
-      {
-        match: buildApiPath("/batches/runs", { mine: true, limit: 20 }),
-        response: paged([], { limit: 20, offset: 0, total: 0 }),
-      },
-      {
-        match: buildApiPath("/batches", {
-          project_id: "project-1",
-          mine: true,
-          limit: 100,
-        }),
-        response: paged([pendingBatchSummary], { limit: 100, offset: 0, total: 1 }),
-      },
-      {
-        match: buildApiPath("/batches", {
-          project_id: "project-1",
-          mine: true,
-          status: "submitted",
-          limit: 100,
-        }),
-        response: paged([], { limit: 100, offset: 0, total: 0 }),
-      },
-      {
-        match: buildApiPath("/batches", {
-          project_id: "project-1",
-          needs_commit: true,
-          limit: 100,
-        }),
-        response: paged([], { limit: 100, offset: 0, total: 0 }),
-      },
-      {
-        match: buildApiPath("/batches", {
-          project_id: "project-1",
-          unassigned_oversight: true,
-          limit: 100,
-        }),
-        response: paged([], { limit: 100, offset: 0, total: 0 }),
-      },
-      {
-        match: buildApiPath("/batches/runs", {
-          project_id: "project-1",
-          mine: true,
-          limit: 20,
-        }),
-        response: paged([
+      ...reviewQueues(null, { ready: [pendingBatchSummary] }),
+      ...reviewQueues("project-1", {
+        ready: [pendingBatchSummary],
+        oversight: true,
+        runs: [
           {
             batch_key: "batch:test",
             note_count: 2,
@@ -205,8 +143,8 @@ describe("App", () => {
             window_end: "2026-06-10T12:00:00Z",
             window_start: "2026-06-10T00:00:00Z",
           },
-        ]),
-      },
+        ],
+      }),
       {
         match: `/projects/project-1/graph-draft-batch-settings`,
         response: apiResponse({
