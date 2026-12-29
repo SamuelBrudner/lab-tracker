@@ -1268,15 +1268,7 @@ def _recapture_annotation(
     try:
         result = _sync_event(sync, recaptured_path, recaptured)
     except Exception as exc:  # noqa: BLE001 - fail the recapture, never the settled event.
-        run_outbox.record_failure(recaptured_path, recaptured, str(exc))
-        return RepoSyncResult(
-            action="failed",
-            path=str(recaptured_path),
-            run_id=str(recaptured["run_id"]),
-            event_type=str(recaptured["event_type"]),
-            reason=RECAPTURED_REASON,
-            error=str(exc),
-        )
+        return sync.failure(recaptured_path, recaptured, exc, reason=RECAPTURED_REASON)
     return replace(result, reason=result.reason or RECAPTURED_REASON)
 
 

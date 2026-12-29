@@ -557,3 +557,83 @@ for name in ["alpha", "beta"]:
     for name in ("alpha", "beta"):
         (detail,) = [line for line in lines if "results/" + name in line]
         assert hashlib.sha256(name.encode()).hexdigest() in detail
+
+
+@pytest.mark.parametrize(
+    ("adapter", "step", "reply"),
+    [
+        pytest.param(hpc, "upload", None, id="hpc-upload-error"),
+        pytest.param(repo, "upload", {"note_id": None}, id="repo-missing-note"),
+        pytest.param(hpc, "upload", {"project_id": "other"}, id="hpc-other-project"),
+        pytest.param(
+            repo,
+            "upload",
+            {"metadata": {"evidence_source_external_id": "other"}},
+            id="repo-other-run",
+        ),
+        pytest.param(
+            hpc,
+            "upload",
+            {"metadata": {"evidence_content_hash": "a" * 64}},
+            id="hpc-other-content",
+        ),
+        pytest.param(repo, "draft", None, id="repo-draft-error"),
+        pytest.param(repo, "draft", {"change_set_id": None}, id="repo-missing-draft"),
+        pytest.param(hpc, "draft", {"project_id": "other"}, id="hpc-other-project-draft"),
+        pytest.param(repo, "draft", {"source_note_id": "other"}, id="repo-other-note"),
+    ],
+)
+def test_run_retry_recovers_the_saved_note_and_its_own_draft(
+    server, client, admin_auth_headers, adapter, step, reply
+):
+    lt, project, download = server
+    if adapter is hpc:
+        config = hpc.init_config(project_id=project, cluster="cluster")
+        hpc.finish_event(config, run_id="run-1", exit_code=0, summary="Saved result")
+    else:
+        config = repo.init_config(project_id=project)
+        event = repo.make_event(config, event_type="report", run_id="run-1", summary="Saved result")
+        repo.write_event(event, config.outbox_path())
+
+    def damaged_response(data):
+        if reply is None:
+            message = "maintenance at https://example.invalid?token=temporary-secret"
+            return httpx.Response(503, json={"error": {"message": message}})
+        return httpx.Response(201, json={"data": {**data, **reply}})
+
+    def serve(request):
+        if request.url.path.endswith("/analysis-graph-drafts"):
+            note_id = request.url.path.split("/")[-2]
+            data = {"project_id": project, "change_set_id": "draft", "source_note_id": note_id}
+            if step == "draft":
+                return damaged_response({**data, "change_set_id": "unconfirmed"})
+            return httpx.Response(201, json={"data": data})
+        response = client._transport.handle_request(request)
+        if step == "upload" and request.url.path == "/notes/upload-file":
+            response.read()
+            return damaged_response(response.json()["data"])
+        return response
+
+    with in_process_tracker(
+        client, admin_auth_headers, transport=httpx.MockTransport(serve)
+    ) as tracker:
+        first = adapter.sync_outbox(tracker, config, request_draft=True)
+
+    assert first["errors"]
+    [note] = lt.list_notes(project_id=project)
+    [pending] = adapter.outbox_status(config.outbox_path())["events"]
+    assert pending["note_id"] == (note.id if step == "draft" else None)
+    assert pending["change_set_id"] is None
+    if reply is None:
+        assert "maintenance" in pending["last_error"]
+        assert "temporary-secret" not in json.dumps([first, pending])
+
+    assert not adapter.sync_outbox(lt, config, request_draft=True)["errors"]
+    [confirmed] = adapter.outbox_status(config.outbox_path())["events"]
+    assert confirmed["sync_status"] == "synced"
+    assert confirmed["last_error"] is None
+    assert confirmed["note_id"] == note.id
+    assert confirmed["change_set_id"] == "draft"
+    [saved] = lt.list_notes(project_id=project)
+    assert saved.id == note.id
+    assert b"Saved result" in download(saved)

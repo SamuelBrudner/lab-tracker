@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from datetime import datetime
 from uuid import UUID
 
 from fastapi import APIRouter, Response
@@ -12,7 +11,13 @@ from starlette.requests import Request
 from lab_tracker.api import LabTrackerAPI
 from lab_tracker.models import Dataset, DatasetStatus, EntityType, UsageEventResourceType
 from lab_tracker.patching import provided_fields
-from lab_tracker.schemas import DatasetCreate, DatasetUpdate, Envelope, ListEnvelope
+from lab_tracker.schemas import (
+    DatasetCreate,
+    DatasetUpdate,
+    Envelope,
+    ListEnvelope,
+    RequestTimestamp,
+)
 
 from .provenance import dataset_provenance_payload, jsonld_response
 from .shared import (
@@ -76,8 +81,8 @@ def build_datasets_router(api: LabTrackerAPI) -> APIRouter:
         project_id: UUID | None = None,
         status: DatasetStatus | None = None,
         created_by: CreatedByFilter = None,
-        since: datetime | None = None,
-        until: datetime | None = None,
+        since: RequestTimestamp | None = None,
+        until: RequestTimestamp | None = None,
         limit: int = 50,
         offset: int = 0,
     ):

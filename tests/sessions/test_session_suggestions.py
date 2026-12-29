@@ -7,6 +7,7 @@ from typing import Any
 from uuid import UUID, uuid4
 from zoneinfo import ZoneInfo
 
+import pytest
 from fastapi.testclient import TestClient
 
 from lab_tracker.models import (
@@ -544,3 +545,89 @@ def test_a_viewer_can_read_suggestions_but_not_apply_them(
         headers=scoped_project_member.member_headers,
     )
     assert applied.status_code == 403
+
+
+@pytest.mark.parametrize("broken_clock", ["instrument", "phone"])
+def test_session_day_falls_back_to_the_next_capture_time(
+    client: TestClient, admin_auth_headers: dict[str, str], broken_clock: str
+) -> None:
+    project_id = _project(client, admin_auth_headers)
+    morning = _yesterday_at(9)
+    if broken_clock == "instrument":
+        metadata = {"format_acquired_at": "0001-01-01T00:00:00+14:00"}
+    else:
+        metadata = {
+            "captured_at": "9999-12-31T23:59:59-12:00",
+            "evidence_source_observed_at": _iso(morning),
+        }
+    later = [
+        _note_id(client, admin_auth_headers, project_id, captured_at=morning + timedelta(hours=i))
+        for i in (1, 2)
+    ]
+    first = _note_id(client, admin_auth_headers, project_id, captured_at=morning, metadata=metadata)
+
+    (day,) = _suggestions(client, admin_auth_headers, project_id)["suggestions"]
+    assert day["kind"] == "start_session_from_captures"
+    assert day["capture_note_ids"] == [first, *later]
+    assert datetime.fromisoformat(day["start_at"].replace("Z", "+00:00")) == morning
+
+
+def test_invalid_adapter_clock_falls_back_to_the_recorded_time() -> None:
+    project_id = uuid4()
+    notes = [
+        _note(
+            project_id,
+            T0 - timedelta(hours=hours),
+            metadata={"evidence_source_observed_at": "9999-12-31T23:59:59-12:00"},
+        )
+        for hours in (1, 3, 2)
+    ]
+    (day,) = _suggest(project_id, candidates=notes)
+    assert day.start_at == T0 - timedelta(hours=3)
+    assert day.end_at == T0 - timedelta(hours=1)
+
+
+def test_an_invalid_booking_window_does_not_hide_a_valid_slot() -> None:
+    project_id = uuid4()
+    start = T0 - timedelta(hours=3)
+    good = _booking(project_id, start, T0)
+    bad = _booking(project_id, start, T0, booking_end="9999-12-31T23:59:59-12:00", uid="bad")
+    (booking,) = _suggest(project_id, bookings=[bad, good])
+    assert booking.booking_note_id == good.note_id
+
+
+def test_capture_without_a_local_day_does_not_hide_other_suggestions() -> None:
+    project_id = uuid4()
+    notes = [_note(project_id, T0 - timedelta(hours=i)) for i in range(3)]
+    ancient = _note(project_id, T0, metadata={"captured_at": "0001-01-01T00:00:00Z"})
+    (day,) = _suggest(project_id, candidates=[ancient, *notes], zone=ZoneInfo("America/New_York"))
+    assert day.capture_note_ids == [note.note_id for note in reversed(notes)]
+
+
+def test_booking_without_a_local_end_does_not_hide_a_capture_day() -> None:
+    project_id = uuid4()
+    notes = [_note(project_id, T0 - timedelta(hours=i)) for i in range(3)]
+    end = datetime.max.replace(tzinfo=UTC)
+    booking = _booking(project_id, T0 - timedelta(hours=4), end)
+    (day,) = _suggest(
+        project_id, bookings=[booking], candidates=notes, zone=ZoneInfo("Europe/Paris")
+    )
+    assert day.capture_note_ids == [note.note_id for note in reversed(notes)]
+
+
+def test_quiet_session_without_a_local_end_does_not_hide_a_valid_close() -> None:
+    project_id = uuid4()
+    ancient = _session(project_id, start=datetime.min.replace(tzinfo=UTC))
+    current = _session(project_id, start=T0 - timedelta(hours=8))
+    (closing,) = _suggest(
+        project_id,
+        sessions=[ancient, current],
+        captures_by_session={
+            ancient.session_id: [
+                _note(project_id, T0, metadata={"captured_at": "0001-01-01T00:00:00Z"})
+            ],
+            current.session_id: [_note(project_id, T0 - timedelta(hours=6))],
+        },
+        zone=ZoneInfo("America/New_York"),
+    )
+    assert closing.session_id == current.session_id

@@ -178,6 +178,20 @@ function isCaptureDraft(draft) {
   return draft?.draft_mode !== "graph_batch" && draft?.purpose !== "member_checkpoint_alignment";
 }
 
+// If a list shifts between pages, a repeated row can hide another decision.
+// Offer a fresh read instead of opening a stale or out-of-project review.
+function checkedReviews(rows, projectId, idField = "change_set_id") {
+  const seen = new Set();
+  for (const row of rows) {
+    const id = row?.[idField];
+    if (!id || seen.has(id) || !row.project_id || (projectId && row.project_id !== projectId)) {
+      throw new Error("Could not verify the review list. Please retry.");
+    }
+    seen.add(id);
+  }
+  return rows;
+}
+
 function CaptureDraftCards({ drafts, emptyMessage, navigate }) {
   if (drafts.length === 0) {
     return <p className="subtle">{emptyMessage}</p>;
@@ -206,6 +220,7 @@ function CaptureDraftCards({ drafts, emptyMessage, navigate }) {
 }
 
 function BatchCards({ batches, emptyMessage, navigate }) {
+  if (!batches) return null;
   if (batches.length === 0) {
     return <p className="subtle">{emptyMessage}</p>;
   }
@@ -258,12 +273,10 @@ function ProjectReviews({
   setBusy,
   setFlash,
 }) {
-  const [batches, setBatches] = useState([]);
-  const [waitingBatches, setWaitingBatches] = useState([]);
-  const [needsCommitBatches, setNeedsCommitBatches] = useState([]);
-  const [unassignedOversightBatches, setUnassignedOversightBatches] = useState([]);
-  const [runs, setRuns] = useState([]);
-  const [captureDrafts, setCaptureDrafts] = useState([]);
+  const [queues, setQueues] = useState({});
+  const { batches, waitingBatches, needsCommitBatches, unassignedOversightBatches, runs } = queues;
+  const [queueError, setQueueError] = useState("");
+  const [captureDrafts, setCaptureDrafts] = useState(null);
   const [captureDraftsError, setCaptureDraftsError] = useState("");
   const [loading, setLoading] = useState(false);
   const [catchUp, setCatchUp] = useState(false);
@@ -287,6 +300,9 @@ function ProjectReviews({
     [projects, selectedProjectId]
   );
   const waitingOnOthers = useMemo(() => {
+    // An owner can have the same submission in both lists. Classifying
+    // it as someone else's job requires a complete owner queue.
+    if (!waitingBatches || !needsCommitBatches) return null;
     const needsCommitIds = new Set(
       needsCommitBatches.map((batch) => batch.change_set_id)
     );
@@ -299,66 +315,39 @@ function ProjectReviews({
     const generation = ++loadGenerationRef.current;
     const isCurrent = () => generation === loadGenerationRef.current;
     setLoading(true);
-    try {
-      const batchPath = buildApiPath("/batches", {
-        project_id: selectedProjectId,
-        mine: true,
-        limit: 100,
-      });
-      const waitingPath = buildApiPath("/batches", {
-        project_id: selectedProjectId,
-        mine: true,
-        status: "submitted",
-        limit: 100,
-      });
-      const needsCommitPath = buildApiPath("/batches", {
-        project_id: selectedProjectId,
-        needs_commit: true,
-        limit: 100,
-      });
-      const unassignedOversightPath = buildApiPath("/batches", {
-        project_id: selectedProjectId,
-        unassigned_oversight: true,
-        limit: 100,
-      });
-      const runPath = buildApiPath("/batches/runs", {
-        project_id: selectedProjectId,
-        mine: true,
-        limit: 20,
-      });
-      const [
-        { data: batchData },
-        { data: waitingData },
-        { data: needsCommitData },
-        { data: unassignedOversightData },
-        { data: runData },
-      ] = await Promise.all([
-        apiListRequest(batchPath, { token }),
-        apiListRequest(waitingPath, { token }),
-        apiListRequest(needsCommitPath, { token }),
-        canManageProject || !selectedProjectId
-          ? apiListRequest(unassignedOversightPath, { token })
-          : Promise.resolve({ data: [] }),
-        apiListRequest(runPath, { token }),
-      ]);
-      if (!isCurrent()) {
-        return;
-      }
-      setBatches(batchData || []);
-      setWaitingBatches(waitingData || []);
-      setNeedsCommitBatches(needsCommitData || []);
-      setUnassignedOversightBatches(unassignedOversightData || []);
-      setRuns(runData || []);
-    } catch (err) {
-      if (isCurrent()) {
-        setFlash("", err.message || "Failed to load daily reviews.");
-      }
-    } finally {
-      if (isCurrent()) {
-        setLoading(false);
-      }
+    setQueueError("");
+    const queue = (filters) => fetchAllPages(
+      buildApiPath("/batches", { project_id: selectedProjectId, ...filters }),
+      { token, limit: 100 }
+    ).then((rows) => checkedReviews(rows, selectedProjectId));
+    // A failed page must not turn an unfinished queue into an empty one,
+    // or prevent opening reviews from the queues that did load.
+    const [ready, waiting, commit, oversight, recent] = await Promise.allSettled([
+      queue({ mine: true }),
+      queue({ mine: true, status: "submitted" }),
+      queue({ needs_commit: true }),
+      canManageProject || !selectedProjectId ? queue({ unassigned_oversight: true }) : [],
+      apiListRequest(buildApiPath("/batches/runs", {
+        project_id: selectedProjectId, mine: true, limit: 20,
+      }), { token }).then(({ data }) => checkedReviews(data, selectedProjectId, "run_id")),
+    ]);
+    if (!isCurrent()) return;
+    const errors = [];
+    function result(label, response) {
+      if (response.status === "fulfilled") return response.value;
+      errors.push(`${label}: ${response.reason?.message || "request failed."}`);
+      return null;
     }
-  }, [canManageProject, selectedProjectId, setFlash, token]);
+    setQueues({
+      batches: result("Ready for you", ready),
+      waitingBatches: result("Waiting on others", waiting),
+      needsCommitBatches: result("Needs commit", commit),
+      unassignedOversightBatches: result("Unassigned project oversight", oversight),
+      runs: result("Recent runs", recent),
+    });
+    setQueueError(errors.join(" "));
+    setLoading(false);
+  }, [canManageProject, selectedProjectId, token]);
 
   useEffect(() => {
     loadBatches();
@@ -368,9 +357,10 @@ function ProjectReviews({
     };
   }, [loadBatches]);
 
-  useEffect(() => {
+  const loadCaptureDrafts = useCallback(() => {
     // Loaded apart from the batch queues so a failure here cannot hide them.
     const generation = ++captureDraftGenerationRef.current;
+    setCaptureDrafts(null);
     setCaptureDraftsError("");
     Promise.all(
       ["ready", "changes_requested"].map((status) =>
@@ -384,24 +374,26 @@ function ProjectReviews({
         if (generation !== captureDraftGenerationRef.current) {
           return;
         }
-        const drafts = pages
-          .flat()
+        const drafts = checkedReviews(pages.flat(), selectedProjectId)
           .filter(isCaptureDraft)
           .sort((a, b) => (Date.parse(b.created_at || "") || 0) - (Date.parse(a.created_at || "") || 0));
         setCaptureDrafts(drafts);
       })
       .catch((err) => {
         if (generation === captureDraftGenerationRef.current) {
-          setCaptureDrafts([]);
           setCaptureDraftsError(
             `Could not load drafts from captures: ${err?.message || "request failed."}`
           );
         }
       });
+  }, [selectedProjectId, token]);
+
+  useEffect(() => {
+    loadCaptureDrafts();
     return () => {
       captureDraftGenerationRef.current += 1;
     };
-  }, [selectedProjectId, token]);
+  }, [loadCaptureDrafts]);
 
   async function runNow() {
     if (!selectedProjectId || !canManageGraph) {
@@ -417,6 +409,9 @@ function ProjectReviews({
         method: "POST",
         token,
       });
+      if (run?.project_id !== runProjectId) {
+        throw new Error("Could not verify this daily review. Check Recent Runs before trying again.");
+      }
       // If the user moved to another project while the run (or the reload) was
       // in flight, this closure's loadBatches would replace that project's
       // queues with the old project's, and navigating would pull them away.
@@ -424,7 +419,11 @@ function ProjectReviews({
         if (shownProjectIdRef.current === runProjectId) {
           return false;
         }
-        setFlash(`Daily review run for ${runProjectName} finished. Select it to see the results.`);
+        setFlash(
+          run.status === "ready"
+            ? `Daily review run for ${runProjectName} finished. Select it to see the results.`
+            : `Select ${runProjectName} to see the daily review status.`
+        );
         return true;
       };
       if (projectChanged()) {
@@ -434,10 +433,17 @@ function ProjectReviews({
       if (projectChanged()) {
         return;
       }
-      if (run.change_set_id) {
+      if (run.status === "pending" || run.status === "running") {
+        const state = run.status === "pending" ? "queued" : "in progress";
+        setFlash(`Daily review is ${state}. Check Recent Runs for updates.`);
+      } else if (run.change_set_id && (run.status === "ready" || run.status === "failed")) {
         navigate(`/app/batches/${run.change_set_id}`);
-      } else {
+      } else if (run.status === "failed") {
+        setFlash("", run.summary || "Daily review failed. Check Recent Runs for details.");
+      } else if (run.status === "skipped") {
         setFlash(run.summary || "No staged notes found for this batch window.");
+      } else {
+        setFlash("", "Could not verify this daily review. Check Recent Runs before trying again.");
       }
     } catch (err) {
       setFlash("", err.message || "Failed to run the daily review.");
@@ -474,8 +480,16 @@ function ProjectReviews({
               token={token}
               canWrite={canManageGraph}
             />
+            {queueError ? (
+              <div role="alert">
+                <p className="flash error">{queueError}</p>
+                <button type="button" className="btn-secondary" onClick={loadBatches}>
+                  Retry loading daily reviews
+                </button>
+              </div>
+            ) : null}
             <h3>Ready for you</h3>
-            {batches.length > 1 ? <button type="button" className="btn-primary" onClick={() => setCatchUp(true)}>Triage across pending reviews</button> : null}
+            {batches?.length > 1 ? <button type="button" className="btn-primary" onClick={() => setCatchUp(true)}>Triage across pending reviews</button> : null}
             {catchUp ? <CatchUpReview token={token} projectId={selectedProjectId} user={user} canWrite={canWrite} canManageGraph={canManageGraph} navigate={navigate} setBusy={setBusy} setFlash={setFlash} onClose={() => { setCatchUp(false); loadBatches(); }} /> : null}
             <BatchCards
               batches={batches}
@@ -483,12 +497,20 @@ function ProjectReviews({
               navigate={navigate}
             />
             <h3 className="review-drafts-from-captures">Drafts from your captures</h3>
-            {captureDraftsError ? <p className="subtle">{captureDraftsError}</p> : null}
-            <CaptureDraftCards
-              drafts={captureDrafts}
-              emptyMessage="No single-capture drafts are waiting for review."
-              navigate={navigate}
-            />
+            {captureDraftsError ? (
+              <div role="alert">
+                <p className="flash error">{captureDraftsError}</p>
+                <button type="button" className="btn-secondary" onClick={loadCaptureDrafts}>
+                  Retry loading drafts
+                </button>
+              </div>
+            ) : captureDrafts ? (
+              <CaptureDraftCards
+                drafts={captureDrafts}
+                emptyMessage="No single-capture drafts are waiting for review."
+                navigate={navigate}
+              />
+            ) : null}
             <h3>Waiting on others</h3>
             <BatchCards
               batches={waitingOnOthers}
@@ -543,10 +565,10 @@ function ProjectReviews({
 
           <div className="stack">
             <h3>Recent Runs</h3>
-            {runs.length === 0 ? (
+            {runs?.length === 0 ? (
               <p className="subtle">No batch runs recorded.</p>
             ) : (
-              runs.map((run) => (
+              runs?.map((run) => (
                 <article className="item" key={run.run_id}>
                   <div className="item-head">
                     <strong>{run.status}</strong>

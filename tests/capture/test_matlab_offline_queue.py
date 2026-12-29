@@ -84,7 +84,9 @@ def test_matlab_and_python_queue_the_same_figure_for_the_same_session(
 
     def server(request: httpx.Request) -> httpx.Response:
         if request.method == "GET" and request.url.path == f"/sessions/{SESSION_ID}":
-            return httpx.Response(200, json={"data": {"project_id": PROJECT_ID}})
+            return httpx.Response(
+                200, json={"data": {"session_id": SESSION_ID, "project_id": PROJECT_ID}}
+            )
         raise httpx.ConnectError("offline", request=request)
 
     with LabTracker(base_url="http://testserver", transport=httpx.MockTransport(server)) as client:

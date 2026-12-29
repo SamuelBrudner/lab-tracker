@@ -198,6 +198,15 @@ class UploadTooLargeError(Exception):
         self.size = size
 
 
+def page_offset_matches(payload: JsonObject, requested: int) -> bool:
+    """Older servers may omit the offset, but an explicit one must match."""
+    meta = payload.get("meta")
+    if not isinstance(meta, dict) or "offset" not in meta:
+        return True
+    offset = meta["offset"]
+    return type(offset) is int and offset == requested
+
+
 def drop_empty(payload: JsonObject | None) -> JsonObject | None:
     """Drop ``None``-valued keys so an omitted field inherits the server default."""
 

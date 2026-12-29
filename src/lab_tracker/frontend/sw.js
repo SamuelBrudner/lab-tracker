@@ -12,13 +12,13 @@
  * one place.
  */
 
-const CACHE_VERSION = "v-12b92a1652c8";
+const CACHE_VERSION = "v-2017246e041a";
 const CACHE_NAME = `lab-tracker-shell-${CACHE_VERSION}`;
 const SHELL_ASSETS = [
   "/app/",
-  "/app/static/app.js?v=12b92a1652c8",
-  "/app/static/styles.css?v=12b92a1652c8",
-  "/app/static/app.css?v=12b92a1652c8",
+  "/app/static/app.js?v=2017246e041a",
+  "/app/static/styles.css?v=2017246e041a",
+  "/app/static/app.css?v=2017246e041a",
   "/app/static/manifest.json",
   "/app/static/icon-180.png",
   "/app/static/icon-192.png",

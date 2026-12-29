@@ -196,6 +196,20 @@ def _link_question_patch(checkpoint_id: str, question_id: str) -> dict[str, Any]
     }
 
 
+def test_rejected_checkpoint_time_allows_a_corrected_submission(
+    client: TestClient, admin_auth_headers: dict[str, str]
+) -> None:
+    project_id = _project(client, admin_auth_headers)
+    rejected = client.put(
+        f"/projects/{project_id}/member-onboarding/checkpoint",
+        headers=admin_auth_headers,
+        json=_checkpoint_payload(as_of="0001-01-01T00:00:00+14:00"),
+    )
+    assert rejected.status_code == 422, rejected.text
+    saved = _checkpoint(client, admin_auth_headers, project_id, as_of="2020-01-01T12:00:00Z")
+    assert saved["checkpoint"]["note_id"]
+
+
 def test_checkpoint_exact_replay_changed_conflict_and_reserved_note_guards(
     client: TestClient,
     admin_auth_headers: dict[str, str],

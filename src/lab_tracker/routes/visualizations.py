@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from datetime import datetime
 from typing import Annotated
 from uuid import UUID
 
@@ -14,7 +13,13 @@ from starlette.responses import StreamingResponse
 from lab_tracker.api import LabTrackerAPI
 from lab_tracker.models import UsageEventResourceType, Visualization
 from lab_tracker.patching import provided_fields
-from lab_tracker.schemas import Envelope, ListEnvelope, VisualizationCreate, VisualizationUpdate
+from lab_tracker.schemas import (
+    Envelope,
+    ListEnvelope,
+    RequestTimestamp,
+    VisualizationCreate,
+    VisualizationUpdate,
+)
 
 from .shared import (
     CreatedByFilter,
@@ -60,8 +65,8 @@ def build_visualizations_router(api: LabTrackerAPI) -> APIRouter:
         analysis_id: UUID | None = None,
         claim_id: UUID | None = None,
         created_by: CreatedByFilter = None,
-        since: datetime | None = None,
-        until: datetime | None = None,
+        since: RequestTimestamp | None = None,
+        until: RequestTimestamp | None = None,
         recent_first: bool = False,
         limit: int = 50,
         offset: int = 0,

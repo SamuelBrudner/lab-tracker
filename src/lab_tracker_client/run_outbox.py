@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any, Protocol
 
 from lab_tracker.models import NoteMetadataScalar
+from lab_tracker_client import capture_receipts
 from lab_tracker_client import outbox as _outbox
 from lab_tracker_client.client import (
     EvidenceNoteIndex,
@@ -25,7 +26,7 @@ from lab_tracker_client.client import (
 )
 from lab_tracker_client.evidence_index import outbox_note_index
 from lab_tracker_client.outbox import JsonObject
-from lab_tracker_client.redaction import redact_artifact
+from lab_tracker_client.redaction import redact_artifact, redact_capture_text
 
 TERMINAL_SYNC_STATES = frozenset({"synced"})
 
@@ -121,15 +122,7 @@ class RunSync:
             ).to_dict()
 
         def _failed(path: Path, event: JsonObject, exc: Exception) -> JsonObject:
-            if not self.dry_run:
-                record_failure(path, event, str(exc))
-            return RunSyncResult(
-                action="failed",
-                path=str(path),
-                run_id=str(event["run_id"]),
-                event_type=str(event["event_type"]),
-                error=str(exc),
-            ).to_dict()
+            return self.failure(path, event, exc).to_dict()
 
         return _outbox.drain_outbox(
             outbox=directory,
@@ -142,6 +135,21 @@ class RunSync:
             process=lambda path, event: process(path, event).to_dict(),
             on_skipped=_skipped,
             on_failure=_failed,
+        )
+
+    def failure(
+        self, path: Path, event: JsonObject, exc: Exception, *, reason: str = ""
+    ) -> RunSyncResult:
+        message = redact_capture_text(str(exc)) or type(exc).__name__
+        if not self.dry_run:
+            record_failure(path, event, message)
+        return RunSyncResult(
+            action="failed",
+            path=str(path),
+            run_id=str(event["run_id"]),
+            event_type=str(event["event_type"]),
+            error=message,
+            reason=reason,
         )
 
     def sync_note(
@@ -208,20 +216,21 @@ class RunSync:
                     if on_conflict is None:
                         raise
                     return on_conflict(exc)
-                index[evidence_key] = note
                 action = "imported"
             else:
                 action = "skipped"
                 reason = "duplicate"
-            note_id = str(note.id)
+            note_id = capture_receipts.note_id(note, project_id, metadata)
+            if action == "imported":
+                index[evidence_key] = note
         change_set_id = optional_str(event.get("sync", {}).get("change_set_id"))
         draft_error = ""
         if self.request_draft and note_id and not change_set_id and not self.dry_run:
             try:
                 draft = self.client.create_analysis_graph_draft(note_id)
-                change_set_id = str(draft.id)
+                change_set_id = capture_receipts.draft_id(draft, project_id, note_id)
             except Exception as exc:  # noqa: BLE001 - evidence synced; draft can retry later.
-                draft_error = str(exc)
+                draft_error = redact_capture_text(str(exc)) or type(exc).__name__
         if not self.dry_run:
             record_success(
                 path,

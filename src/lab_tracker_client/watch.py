@@ -44,6 +44,7 @@ from lab_tracker.file_watch import (
     stable_file_fingerprint as _stable_file_fingerprint,
 )
 from lab_tracker.models import NoteMetadataScalar
+from lab_tracker_client import capture_receipts
 from lab_tracker_client import outbox as _outbox
 from lab_tracker_client.client import (
     CAPTURE_HOST_METADATA_KEYS,
@@ -1518,34 +1519,6 @@ def _sync_event(
     raise LTValidationError(f"Unsupported watch sink: {event['sink']}")
 
 
-def _receipt_id(record: LTRecord | None, key: str, project_id: str | None = None) -> str:
-    # A different ID on the same receipt cannot stand in for the saved record.
-    value = record.get(key) if record is not None else None
-    if record is None or not isinstance(value, str) or not value.strip():
-        raise LTAPIError(f"Delivery could not be confirmed. The reply lacked {key}.")
-    if project_id and str(record.get("project_id", project_id)).lower() != project_id.lower():
-        raise LTAPIError("Delivery could not be confirmed. The reply belongs to another project.")
-    return value
-
-
-def _note_receipt_id(
-    note: LTRecord | None, project_id: str, expected: Mapping[str, NoteMetadataScalar]
-) -> str:
-    note_id = _receipt_id(note, "note_id", project_id)
-    # Older servers can return just an ID. When evidence fields are present,
-    # a receipt for another file or run must never trigger a draft.
-    metadata = note.get("metadata") if note else None
-    if isinstance(metadata, Mapping):
-        for key in (
-            "evidence_source_provider",
-            "evidence_source_external_id",
-            "evidence_content_hash",
-        ):
-            if key in metadata and metadata[key] != expected[key]:
-                raise LTAPIError("Delivery could not be confirmed. The reply names other evidence.")
-    return note_id
-
-
 def _sync_staged_note(
     client: LabTracker,
     *,
@@ -1593,7 +1566,7 @@ def _sync_staged_note(
                 targets=targets,
             )
             # A figure revision may legitimately use a different evidence key.
-            note_id = _receipt_id(capture.note, "note_id", project_id)
+            note_id = capture_receipts.record_id(capture.note, "note_id", project_id)
             action = "skipped" if capture.action == "coalesced" else capture.action
             reason = "duplicate" if capture.action == "coalesced" else capture.reason
         else:
@@ -1629,7 +1602,7 @@ def _sync_staged_note(
                     sink=event["sink"],
                     reason="dry_run",
                 )
-            note_id = _note_receipt_id(result.note, project_id, result.metadata)
+            note_id = capture_receipts.note_id(result.note, project_id, result.metadata)
             action = result.action
             reason = result.reason
     elif not note_id:
@@ -1693,7 +1666,7 @@ def _sync_staged_note(
         else:
             action = "skipped"
             reason = "duplicate"
-        note_id = _note_receipt_id(note, project_id, metadata)
+        note_id = capture_receipts.note_id(note, project_id, metadata)
         if action == "imported":
             index[evidence_key] = note
     else:
@@ -1708,9 +1681,7 @@ def _sync_staged_note(
     ):
         try:
             draft = client.create_analysis_graph_draft(note_id)
-            if draft.get("source_note_id", note_id) != note_id:
-                raise LTAPIError("The draft reply belongs to a different note.")
-            change_set_id = _receipt_id(draft, "change_set_id", project_id)
+            change_set_id = capture_receipts.draft_id(draft, project_id, note_id)
         except Exception as exc:  # noqa: BLE001 - evidence sync succeeded; draft can retry later.
             draft_error = redact_capture_text(str(exc)) or type(exc).__name__
     if not dry_run and note_id:
@@ -1765,7 +1736,7 @@ def _sync_acquisition_output(
         checksum=checksum,
         size_bytes=int(size_bytes) if size_bytes is not None else None,
     )
-    output_id = _receipt_id(output, "output_id")
+    output_id = capture_receipts.record_id(output, "output_id")
     if (
         str(output.get("session_id", session_id)).lower() != session_id.lower()
         or output.get("file_path", file_path) != file_path

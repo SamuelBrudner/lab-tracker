@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from datetime import datetime
 from uuid import UUID
 
 from fastapi import APIRouter
@@ -26,6 +25,7 @@ from lab_tracker.schemas import (
     ClaimUpdate,
     Envelope,
     ListEnvelope,
+    RequestTimestamp,
 )
 
 from .provenance import claim_provenance_payload, jsonld_response
@@ -83,8 +83,8 @@ def build_claims_router(api: LabTrackerAPI) -> APIRouter:
         dataset_id: UUID | None = None,
         analysis_id: UUID | None = None,
         created_by: CreatedByFilter = None,
-        since: datetime | None = None,
-        until: datetime | None = None,
+        since: RequestTimestamp | None = None,
+        until: RequestTimestamp | None = None,
         limit: int = 50,
         offset: int = 0,
     ):

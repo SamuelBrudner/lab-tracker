@@ -716,7 +716,8 @@ def test_a_failed_recapture_retries_without_reopening_the_settled_capture(
 
     def respond(request: httpx.Request) -> httpx.Response:
         if outage[0] and ":" in _form_field(request, "client_capture_id").rsplit("@", 1)[1]:
-            return _json_response(503, {"error": {"message": "maintenance"}})
+            message = "maintenance at https://example.invalid?token=temporary-secret"
+            return _json_response(503, {"error": {"message": message}})
         return _identity_taken(request)
 
     handler, uploads = _upload_handler(respond)
@@ -729,6 +730,7 @@ def test_a_failed_recapture_retries_without_reopening_the_settled_capture(
     [error] = failed["errors"]
     assert (error["action"], error["reason"]) == ("failed", RECAPTURED_REASON)
     assert "maintenance" in error["error"]
+    assert "temporary-secret" not in json.dumps(failed)
     assert Path(error["path"]) != path
     assert read_event(path)["sync"]["status"] == "synced"
     assert retried["errors"] == []

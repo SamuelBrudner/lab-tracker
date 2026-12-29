@@ -100,9 +100,9 @@ def parse_format_acquired_at(value: object) -> datetime | None:
         return None
     try:
         parsed = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
-    except ValueError:
+        return _as_utc(parsed)
+    except (ValueError, OverflowError):
         return None
-    return _as_utc(parsed)
 
 
 @dataclass(frozen=True)
