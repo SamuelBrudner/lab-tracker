@@ -575,6 +575,48 @@ def test_an_unreachable_server_leaves_the_run_queued_with_one_notice(
     assert event["sync"]["status"] != "synced"
 
 
+@pytest.mark.parametrize("failure", ["health", "draft", "other"])
+def test_run_notice_describes_only_its_own_retry(
+    bound_repo: Path, capfd: pytest.CaptureFixture[str], failure: str
+) -> None:
+    from lab_tracker_client import watch
+
+    server = _Server()
+    outbox = bound_repo / ".lab-tracker" / "outbox" / "watch"
+    if failure == "other":
+        assert run_command(_python("pass"), RunOptions(project_id="other", drain=False)) == 0
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        if (
+            (failure == "health" and request.url.path == "/health")
+            or request.url.path.endswith("/analysis-graph-drafts")
+            or request.url.params.get("project_id") == "other"
+        ):
+            message = "maintenance at https://example.invalid?token=temporary-secret"
+            return httpx.Response(503, json={"error": {"message": message}})
+        return server.handler(request)
+
+    def factory() -> LabTracker:
+        return LabTracker(base_url="http://testserver", transport=httpx.MockTransport(respond))
+
+    options = RunOptions(request_draft=failure == "draft")
+    assert run_command(_python("raise SystemExit(7)"), options, client_factory=factory) == 7
+    err = capfd.readouterr().err
+    status = watch.outbox_status(outbox)
+    assert "temporary-secret" not in err
+    if failure == "other":
+        assert status["synced"] == 1 and status["failed"] == 1
+        assert not err
+    else:
+        assert "maintenance" in err and "lt outbox sync" in err
+        assert len(err.splitlines()) == 1
+        if failure == "draft":
+            assert status["synced"] == 1
+            assert "saved" in err and "draft" in err
+        else:
+            assert status["pending"] == 1
+
+
 def test_a_black_holed_server_costs_one_short_health_probe(
     bound_repo: Path, capfd: pytest.CaptureFixture[str]
 ) -> None:

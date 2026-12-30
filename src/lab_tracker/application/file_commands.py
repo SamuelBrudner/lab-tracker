@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import re
 from collections.abc import Callable, Iterable
@@ -69,8 +70,6 @@ class FileStorage(FileDeleteStorage, Protocol):
         *,
         chunk_size: int = 1024 * 1024,
     ) -> Iterable[bytes]: ...
-
-    def exists(self, storage_id: UUID) -> bool: ...
 
 
 class FileCommandAccess(Protocol):
@@ -482,6 +481,10 @@ class VisualizationFileCommands:
                 size_bytes=declared_size,
                 checksum=declared_checksum,
             ):
+                # A retry can carry the old form fields but different bytes.
+                # Verify the body without writing another copy to storage.
+                checksum, size = _asset_integrity(chunks, declared_size)
+                _validate_asset_integrity(checksum, size, declared_asset)
                 return AssetMutationResult(
                     entity=self.api.get_visualization(viz_id),
                     outcome="reused",
@@ -503,16 +506,21 @@ class VisualizationFileCommands:
                 self.storage.delete(storage_id)
             raise ValidationError("file must not be empty.")
         try:
-            _validate_stored_metadata(metadata, declared_asset)
+            _validate_asset_integrity(metadata.sha256, metadata.size_bytes, declared_asset)
+            # With no declaration the first chance to compare is after storage.
+            reuse = declared_asset is None and _stored_row_asset_matches(
+                row,
+                self.storage,
+                filename=metadata.filename,
+                content_type=metadata.content_type,
+                size_bytes=metadata.size_bytes,
+                checksum=metadata.sha256,
+            )
         except Exception:
             delete_stored_visualization_file(self.storage, storage_id)
             raise
 
-        if old_storage_id is not None and _metadata_matches_row(
-            metadata,
-            row,
-            self.storage,
-        ):
+        if reuse:
             delete_stored_visualization_file(self.storage, storage_id)
             return AssetMutationResult(
                 entity=self.api.get_visualization(viz_id),
@@ -605,21 +613,16 @@ def _normalize_asset_precondition(value: str | None) -> UUID | str | None:
         ) from exc
 
 
-def _row_asset_matches(
-    row: VisualizationModel,
-    *,
-    filename: str,
-    content_type: str,
-    size_bytes: int,
-    checksum: str,
-) -> bool:
-    return (
-        row.asset_storage_id is not None
-        and row.asset_filename == filename
-        and (row.asset_content_type or "").casefold() == content_type.casefold()
-        and row.asset_size_bytes == size_bytes
-        and (row.asset_checksum or "").casefold() == checksum.casefold()
-    )
+def _asset_integrity(chunks: Iterable[bytes], expected_size: int) -> tuple[str, int]:
+    """Check a stream in bounded memory, stopping once a match is impossible."""
+    digest = hashlib.sha256()
+    size = 0
+    for chunk in chunks:
+        size += len(chunk)
+        if size > expected_size:
+            break
+        digest.update(chunk)
+    return digest.hexdigest(), size
 
 
 def _stored_row_asset_matches(
@@ -631,33 +634,20 @@ def _stored_row_asset_matches(
     size_bytes: int,
     checksum: str,
 ) -> bool:
-    if not _row_asset_matches(
-        row,
-        filename=filename,
-        content_type=content_type,
-        size_bytes=size_bytes,
-        checksum=checksum,
+    if (
+        row.asset_storage_id is None
+        or row.asset_filename != filename
+        or (row.asset_content_type or "").casefold() != content_type.casefold()
+        or row.asset_size_bytes != size_bytes
+        or (row.asset_checksum or "").casefold() != checksum.casefold()
     ):
         return False
-    storage_id = row.asset_storage_id
-    if storage_id is None:
+    # Metadata can outlive a missing, truncated or damaged file.
+    try:
+        chunks = storage_backend.iter_chunks(row.asset_storage_id)
+        return _asset_integrity(chunks, size_bytes) == (checksum.casefold(), size_bytes)
+    except (NotFoundError, FileNotFoundError):
         return False
-    return bool(storage_backend.exists(storage_id))
-
-
-def _metadata_matches_row(
-    metadata: StoredFileMetadata,
-    row: VisualizationModel,
-    storage_backend: FileStorage,
-) -> bool:
-    return _stored_row_asset_matches(
-        row,
-        storage_backend,
-        filename=metadata.filename,
-        content_type=metadata.content_type,
-        size_bytes=metadata.size_bytes,
-        checksum=metadata.sha256,
-    )
 
 
 def _enforce_asset_precondition(
@@ -679,17 +669,18 @@ def _enforce_asset_precondition(
         )
 
 
-def _validate_stored_metadata(
-    metadata: StoredFileMetadata,
+def _validate_asset_integrity(
+    checksum: str,
+    size: int,
     declared_asset: tuple[str, int] | None,
 ) -> None:
     if declared_asset is None:
         return
     declared_checksum, declared_size = declared_asset
     mismatches: list[str] = []
-    if metadata.size_bytes != declared_size:
+    if size != declared_size:
         mismatches.append("size_bytes")
-    if metadata.sha256.casefold() != declared_checksum.casefold():
+    if checksum.casefold() != declared_checksum.casefold():
         mismatches.append("checksum_sha256")
     if mismatches:
         raise ValidationError(
