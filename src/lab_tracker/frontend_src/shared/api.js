@@ -7,6 +7,7 @@ import { ContractError, parseCollection, parseResource, unknown } from "./contra
  *   accept?: string,
  *   body?: unknown,
  *   method?: string,
+ *   expectedStatus?: number,
  *   notifyAuthRejected?: boolean,
  *   token?: string,
  * }} ApiOptions
@@ -172,6 +173,9 @@ async function apiFetch(path, options = {}) {
     });
   }
 
+  if (options.expectedStatus !== undefined && response.status !== options.expectedStatus) {
+    throw new ContractError(`Unexpected response status ${response.status}.`);
+  }
   if (!isJsonResponse(response)) {
     return null;
   }

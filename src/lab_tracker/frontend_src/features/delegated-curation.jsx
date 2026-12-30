@@ -38,114 +38,105 @@ function optionFor(value) {
   return DELEGATED_CURATION_OPTIONS.find((option) => option.value === value) || null;
 }
 
-function rank(value) {
-  return DELEGATED_CURATION_OPTIONS.findIndex((option) => option.value === value);
+async function projectGrant(projectId, token, body) {
+  const settings = await apiRequest(
+    `/projects/${projectId}/graph-draft-batch-settings/project-default`,
+    { token, expectedStatus: 200, ...(body ? { method: "PATCH", body } : {}) }
+  );
+  // A personal schedule always says "off", even when the project grants access.
+  if (
+    settings?.project_id !== projectId ||
+    settings.user_id !== null ||
+    !optionFor(settings.delegated_curation) ||
+    (body && settings.delegated_curation !== body.delegated_curation)
+  ) {
+    throw new Error("Could not verify the project grant.");
+  }
+  return settings;
 }
 
 function DelegatedCurationForm({ token, projectId, setBusy, setFlash }) {
   const [settings, setSettings] = useState(null);
-  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState("");
+  const [saving, setSaving] = useState(false);
   const [policy, setPolicy] = useState("off");
   const [consent, setConsent] = useState(false);
-  // Each load bumps the generation; a response from an older load (for a
-  // previously selected project) must never populate this form.
-  const loadGenerationRef = useRef(0);
-  const currentProjectIdRef = useRef(projectId);
-
-  useEffect(() => {
-    currentProjectIdRef.current = projectId;
-    return () => {
-      currentProjectIdRef.current = null;
-    };
-  }, [projectId]);
+  // Ignore both read and write replies once the account or project changes.
+  const generationRef = useRef(0);
 
   const loadSettings = useCallback(async () => {
-    const generation = ++loadGenerationRef.current;
-    const isCurrent = () => generation === loadGenerationRef.current;
+    const request = ++generationRef.current;
     setSettings(null);
-    setPolicy("off");
+    setError("");
+    setSaving(false);
     setConsent(false);
-    if (!projectId) {
-      setLoading(false);
-      return;
-    }
-    setLoading(true);
+    if (!projectId) return;
     try {
-      const next = await apiRequest(
-        `/projects/${projectId}/graph-draft-batch-settings/project-default`,
-        { token }
-      );
-      if (!isCurrent()) {
-        return;
-      }
+      const next = await projectGrant(projectId, token);
+      if (request !== generationRef.current) return;
       setSettings(next);
-      setPolicy(next.delegated_curation || "off");
-    } catch (err) {
-      if (isCurrent()) {
-        setFlash("", err.message || "Failed to load delegated curation.");
-      }
-    } finally {
-      if (isCurrent()) {
-        setLoading(false);
+      setPolicy(next.delegated_curation);
+    } catch {
+      if (request === generationRef.current) {
+        setError("Could not load delegated curation. The current grant is unknown.");
       }
     }
-  }, [projectId, setFlash, token]);
+  }, [projectId, token]);
 
   useEffect(() => {
     loadSettings();
     return () => {
-      loadGenerationRef.current += 1;
+      generationRef.current += 1;
     };
   }, [loadSettings]);
 
-  const stored = settings?.delegated_curation || "off";
-  // Widening the grant (off -> organize -> full, or organize <-> full) is a
-  // fresh act of consent every time; narrowing it never needs one.
-  const widening = Boolean(settings) && policy !== stored && policy !== "off";
-  const disabled = loading || !projectId || !settings;
+  const stored = settings?.delegated_curation;
+  const needsConsent = policy !== stored && policy !== "off";
+  const canSave = settings && !saving && policy !== stored && (!needsConsent || consent);
 
   async function save(event) {
     event.preventDefault();
-    if (disabled || policy === stored) {
-      return;
-    }
-    if (widening && !consent) {
-      setFlash("", "Tick the acknowledgement to widen delegated curation.");
-      return;
-    }
-    const savedProjectId = projectId;
+    if (!canSave) return;
+    const request = generationRef.current;
+    setSaving(true);
     setBusy(true);
     setFlash("", "");
     try {
-      const next = await apiRequest(
-        `/projects/${projectId}/graph-draft-batch-settings/project-default`,
-        {
-          body: {
-            delegated_curation: policy,
-            ...(widening ? { delegated_curation_acknowledged: true } : {}),
-          },
-          method: "PATCH",
-          token,
-        }
-      );
-      if (currentProjectIdRef.current !== savedProjectId) {
-        setFlash("Delegated curation saved for the project you were editing.");
-        return;
-      }
+      const next = await projectGrant(projectId, token, {
+        delegated_curation: policy,
+        ...(needsConsent ? { delegated_curation_acknowledged: true } : {}),
+      });
+      if (request !== generationRef.current) return;
       setSettings(next);
-      setPolicy(next.delegated_curation || "off");
       setConsent(false);
       setFlash(
         next.delegated_curation === "off"
           ? "Delegated curation is off; every proposal waits for a person again."
           : `Delegated curation set to "${next.delegated_curation}".`
       );
-    } catch (err) {
-      setFlash("", err.message || "Failed to update delegated curation.");
+    } catch {
+      if (request === generationRef.current) {
+        setSettings(null);
+        setError("Could not confirm the delegated curation change. Reload to check the current grant.");
+      }
     } finally {
+      if (request === generationRef.current) setSaving(false);
       setBusy(false);
     }
   }
+
+  if (!projectId) return null;
+  if (error) {
+    return (
+      <div role="alert">
+        <p className="flash error">{error}</p>
+        <button type="button" className="btn-secondary" onClick={loadSettings}>
+          Reload delegated curation
+        </button>
+      </div>
+    );
+  }
+  if (!settings) return <p className="subtle">Loading delegated curation…</p>;
 
   const selected = optionFor(policy);
 
@@ -155,7 +146,7 @@ function DelegatedCurationForm({ token, projectId, setBusy, setFlash }) {
         Delegated curation
         <select
           value={policy}
-          disabled={disabled}
+          disabled={saving}
           onChange={(event) => {
             setPolicy(event.target.value);
             setConsent(false);
@@ -174,29 +165,25 @@ function DelegatedCurationForm({ token, projectId, setBusy, setFlash }) {
         connected with a Curate graph (delegated) token. Editing, rejecting, and deferring
         proposals stay yours.
       </p>
-      {widening ? (
+      {needsConsent ? (
         <label className="inline toggle-row">
           <input
             type="checkbox"
             checked={consent}
-            disabled={disabled}
+            disabled={saving}
             onChange={(event) => setConsent(event.target.checked)}
           />
           {GRANT_CONSENT_TEXT}
         </label>
       ) : null}
-      {settings?.delegated_curation_granted_at ? (
+      {settings.delegated_curation_granted_at ? (
         <p className="subtle">
-          Granted {formatDate(settings.delegated_curation_granted_at)}
-          {rank(stored) > 0 ? ` (${stored})` : ""}
+          Granted {formatDate(settings.delegated_curation_granted_at)} ({stored})
         </p>
       ) : null}
       <div className="inline">
-        <button
-          className="btn-primary"
-          disabled={disabled || policy === stored || (widening && !consent)}
-        >
-          {loading ? "Loading…" : "Save delegated curation"}
+        <button className="btn-primary" disabled={!canSave}>
+          {saving ? "Saving…" : "Save delegated curation"}
         </button>
       </div>
     </form>

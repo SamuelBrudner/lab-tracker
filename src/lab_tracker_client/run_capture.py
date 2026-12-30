@@ -74,7 +74,12 @@ from lab_tracker_client.gitinfo import (
     sanitize_remote_url,
     worktree_state,
 )
-from lab_tracker_client.redaction import REDACTED, looks_secret_name, redact_argv
+from lab_tracker_client.redaction import (
+    REDACTED,
+    looks_secret_name,
+    redact_argv,
+    redact_capture_text,
+)
 from lab_tracker_client.repo import environment_fingerprint, normalize_remote
 from lab_tracker_client.session_context import read_active_session, strict_session_id
 
@@ -661,9 +666,9 @@ def _finish(
         artifacts=artifacts,
         payload=payload,
     )
-    watch_capture.write_event(event, plan.outbox)
+    event_path = watch_capture.write_event(event, plan.outbox)
     if plan.drain:
-        notice = _drain(plan.outbox, client_factory)
+        notice = _drain(event_path, client_factory)
         if notice:
             notices.append(notice)
 
@@ -828,7 +833,7 @@ def _output_lines(
 # --- drain ----------------------------------------------------------------------
 
 
-def _drain(outbox: Path, client_factory: Callable[[], LabTracker] | None) -> str | None:
+def _drain(event_path: Path, client_factory: Callable[[], LabTracker] | None) -> str | None:
     """Best-effort, bounded sync of the checkout's watch outbox; a notice when it fails.
 
     One ``/health`` probe with a short timeout first, so an unreachable or
@@ -839,6 +844,7 @@ def _drain(outbox: Path, client_factory: Callable[[], LabTracker] | None) -> str
 
     if client_factory is None and not server_configured():
         return None
+    outbox = event_path.parent
     factory = client_factory or _client_from_env
     try:
         client = factory()
@@ -857,11 +863,17 @@ def _drain(outbox: Path, client_factory: Callable[[], LabTracker] | None) -> str
             client.close()
     except Exception as exc:  # noqa: BLE001 - the event is durable; a later sync retries.
         return RUN_SYNC_FAILED_NOTICE.format(outbox=outbox, cause=_one_line(str(exc)))
-    errors = summary.get("errors") if isinstance(summary, Mapping) else None
-    if errors:
-        first = errors[0].get("error") if isinstance(errors[0], Mapping) else None
-        cause = f"{len(errors)} queued capture(s) failed: {first or 'see the event files'}"
-        return RUN_SYNC_FAILED_NOTICE.format(outbox=outbox, cause=_one_line(cause))
+    # A drain can also retry older captures from other projects.
+    for failure in summary["errors"]:
+        if failure.get("path") != str(event_path):
+            continue
+        cause = _one_line(failure.get("error") or "see the event file")
+        if failure.get("note_id"):
+            return (
+                f"lab-tracker: `lt run` saved this run but its draft failed ({cause}). "
+                "`lt outbox sync` retries."
+            )
+        return RUN_SYNC_FAILED_NOTICE.format(outbox=outbox, cause=cause)
     return None
 
 
@@ -965,7 +977,7 @@ def _clip(text: str, limit: int) -> str:
 
 
 def _one_line(text: str) -> str:
-    return _clip(" ".join(str(text).split()), MAX_NOTICE_CAUSE_CHARS)
+    return _clip(" ".join(redact_capture_text(str(text)).split()), MAX_NOTICE_CAUSE_CHARS)
 
 
 def _optional(value: str | None) -> str | None:

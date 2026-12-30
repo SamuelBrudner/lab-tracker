@@ -864,6 +864,8 @@ def _rearm_stale_event(
             "attempts": int(sync.get("attempts") or 0),
             "rearmed_at": utc_now(),
         }
+        if sync.get("delivery_project_id"):
+            refreshed["sync"]["delivery_project_id"] = sync["delivery_project_id"]
     elif (
         sync.get("status") in {"pending", "failed"}
         and not sync.get("note_id")
@@ -986,6 +988,12 @@ def pipeline_needs_review(event: JsonObject) -> bool:
     return False
 
 
+def _delivery_project_id(event: JsonObject) -> str | None:
+    return _optional_str(event["context"].get("project_id")) or _optional_str(
+        event["sync"].get("delivery_project_id")
+    )
+
+
 def outbox_status(outbox: str | Path) -> JsonObject:
     events: list[JsonObject] = []
     counts: dict[str, int] = {}
@@ -1009,7 +1017,7 @@ def outbox_status(outbox: str | Path) -> JsonObject:
                 "capture_id": REDACTED if held else event["capture_id"],
                 "capture_kind": event["capture_kind"],
                 "sink": event["sink"],
-                "project_id": event["context"].get("project_id"),
+                "project_id": _delivery_project_id(event),
                 "session_id": event["context"].get("session_id"),
                 "sync_status": status,
                 "note_id": event.get("sync", {}).get("note_id"),
@@ -1534,7 +1542,15 @@ def _sync_staged_note(
     note_id = _optional_str(event.get("sync", {}).get("note_id"))
     note: LTRecord | None = None
     change_set_id = _optional_str(event.get("sync", {}).get("change_set_id"))
-    project_id = _optional_str(event["context"].get("project_id")) or default_project_id
+    project_id = _delivery_project_id(event)
+    if not project_id and default_project_id:
+        project_id = default_project_id
+        if not dry_run:
+            # The server may save the note before the reply or this process
+            # is lost. Keep its destination for later uploads and draft retries.
+            # Changing the capture context would change rendered evidence bytes.
+            event["sync"]["delivery_project_id"] = project_id
+            _write_json_atomic(path, event)
     if not project_id:
         raise LTValidationError(
             "project_id must not be empty: bind the project with 'lt project bind' "

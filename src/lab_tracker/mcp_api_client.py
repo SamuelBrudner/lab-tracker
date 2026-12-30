@@ -86,6 +86,7 @@ NOTE_GRAPH_DRAFT_MODE_VALUES = (
 )
 NOTE_GRAPH_DRAFT_MODE_TEXT = ", ".join(NOTE_GRAPH_DRAFT_MODE_VALUES)
 GRAPH_CHANGE_SET_STATUS_VALUES = tuple(status.value for status in GraphChangeSetStatus)
+_OPERATION_STATUSES = tuple(status.value for status in GraphChangeOperationStatus)
 GRAPH_CHANGE_SET_STATUS_TEXT = ", ".join(GRAPH_CHANGE_SET_STATUS_VALUES)
 NOTE_STATUS_VALUES = tuple(status.value for status in NoteStatus)
 NOTE_STATUS_TEXT = ", ".join(NOTE_STATUS_VALUES)
@@ -1233,12 +1234,39 @@ class LabTrackerAPIClient:
             },
         )
 
+    def _draft_request(
+        self,
+        method: str,
+        change_set_id: str,
+        *suffix: str,
+        body: JsonObject | None = None,
+    ) -> JsonObject:
+        """These routes all return the complete draft, including every decision."""
+        expected = _uuid_path_id(change_set_id, "change_set_id").lower()
+        payload = self._request(
+            method,
+            _api_path("graph-drafts", expected, *suffix),
+            json_payload=body,
+            require_complete=True,
+        )
+        draft = payload.get("data")
+        target = next_action_arguments(payload).get("change_set_id", expected)
+        if (
+            payload.get("error") is not None
+            or not isinstance(draft, dict)
+            or not _matches_draft(draft, expected)
+            or str(target).lower() != expected
+            or (suffix == ("commit",) and draft["status"] != "committed")
+        ):
+            raise LabTrackerAPIError(
+                "Could not confirm the draft. Read it again before making another decision.",
+                code="invalid_response",
+            )
+        return payload
+
     def get_graph_draft(self, change_set_id: str) -> JsonObject:
         """Read one graph draft with its proposed operations."""
-        return self._request(
-            "GET",
-            _api_path("graph-drafts", _uuid_path_id(change_set_id, "change_set_id")),
-        )
+        return self._draft_request("GET", change_set_id)
 
     def accept_graph_draft_operation(
         self,
@@ -1247,25 +1275,17 @@ class LabTrackerAPIClient:
         operation_id: str,
     ) -> JsonObject:
         """Accept one proposed operation (PATCH status=accepted; nothing else)."""
-        return self._request(
+        return self._draft_request(
             "PATCH",
-            _api_path(
-                "graph-drafts",
-                _uuid_path_id(change_set_id, "change_set_id"),
-                "operations",
-                _uuid_path_id(operation_id, "operation_id"),
-            ),
-            json_payload={"status": GraphChangeOperationStatus.ACCEPTED.value},
+            change_set_id,
+            "operations",
+            _uuid_path_id(operation_id, "operation_id"),
+            body={"status": GraphChangeOperationStatus.ACCEPTED.value},
         )
 
     def accept_all_graph_draft_operations(self, change_set_id: str) -> JsonObject:
         """Accept every still-proposed, valid operation the server admits."""
-        return self._request(
-            "POST",
-            _api_path(
-                "graph-drafts", _uuid_path_id(change_set_id, "change_set_id"), "accept-all"
-            ),
-        )
+        return self._draft_request("POST", change_set_id, "accept-all")
 
     def commit_graph_draft(self, *, change_set_id: str, message: str) -> JsonObject:
         """Commit a draft's accepted operations into the graph."""
@@ -1275,11 +1295,7 @@ class LabTrackerAPIClient:
                 "message must be a non-empty commit message.",
                 code="validation_error",
             )
-        return self._request(
-            "POST",
-            _api_path("graph-drafts", _uuid_path_id(change_set_id, "change_set_id"), "commit"),
-            json_payload={"message": cleaned},
-        )
+        return self._draft_request("POST", change_set_id, "commit", body={"message": cleaned})
 
     def run_graph_draft_batch(
         self,
@@ -1470,6 +1486,7 @@ class LabTrackerAPIClient:
         retry_on_unauthorized: bool = True,
         preserve_json_nulls: bool = False,
         deadline_seconds: float | None = None,
+        require_complete: bool = False,
     ) -> JsonObject:
         response = self._transport.request(
             method,
@@ -1484,11 +1501,13 @@ class LabTrackerAPIClient:
         )
         if response.status_code >= 400:
             raise _api_error_from_response(response)
-        if method == "GET" and response.status_code != 200:
-            raise LabTrackerAPIError(
-                f"Read did not complete (HTTP {response.status_code}). Retry the request.",
-                code="invalid_response",
+        if (require_complete or method == "GET") and response.status_code != 200:
+            message = (
+                f"Draft response was incomplete (HTTP {response.status_code})."
+                if require_complete
+                else f"Read did not complete (HTTP {response.status_code}). Retry the request."
             )
+            raise LabTrackerAPIError(message, code="invalid_response")
         payload = _response_json(response)
         offset = params.get("offset") if params else None
         if method == "GET" and offset is not None and not page_offset_matches(payload, offset):
@@ -1542,6 +1561,33 @@ class LabTrackerAPIClient:
             raise LabTrackerAPIError("Login response did not include an access token.") from exc
         self._access_token = token
         return token
+
+
+def _matches_draft(draft: JsonObject, expected: str) -> bool:
+    """Only return decisions that belong to the requested draft."""
+    operations = draft.get("operations")
+    if (
+        str(draft.get("change_set_id")).lower() != expected
+        or draft.get("status") not in GRAPH_CHANGE_SET_STATUS_VALUES
+        or not isinstance(operations, list)
+        or draft.get("operation_count", len(operations)) != len(operations)
+    ):
+        return False
+    seen: set[str] = set()
+    for operation in operations:
+        if not isinstance(operation, dict):
+            return False
+        key = str(operation.get("operation_id")).lower()
+        if (
+            not _UUID_PATH_ID_RE.fullmatch(key)
+            or key in seen
+            or str(operation.get("change_set_id")).lower() != expected
+            or operation.get("status") not in _OPERATION_STATUSES
+            or not isinstance(operation.get("error_metadata", {}), dict)
+        ):
+            return False
+        seen.add(key)
+    return True
 
 
 def _uuid_path_id(value: object, field: str) -> str:
@@ -1922,9 +1968,13 @@ def _response_json(response: httpx.Response) -> JsonObject:
     try:
         payload = response.json()
     except ValueError as exc:
-        raise LabTrackerAPIError("Lab Tracker API returned non-JSON content.") from exc
+        raise LabTrackerAPIError(
+            "Lab Tracker API returned non-JSON content.", code="invalid_response"
+        ) from exc
     if not isinstance(payload, dict):
-        raise LabTrackerAPIError("Lab Tracker API returned a non-object JSON payload.")
+        raise LabTrackerAPIError(
+            "Lab Tracker API returned a non-object JSON payload.", code="invalid_response"
+        )
     return payload
 
 

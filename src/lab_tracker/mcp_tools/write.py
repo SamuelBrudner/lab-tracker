@@ -10,6 +10,7 @@ from mcp.types import ToolAnnotations
 from lab_tracker.mcp_api_client import (
     QUESTION_STATUS_TEXT,
     QUESTION_STATUS_VALUES,
+    UNAVAILABLE_CODE,
     JsonObject,
     LabTrackerAPIError,
     LabTrackerAPIUnavailableError,
@@ -583,7 +584,7 @@ def lab_tracker_accept_graph_draft_operations(
             )
         return _accept_each(client, change_set_id, operation_ids)
 
-    return _write_tool(
+    result = _write_tool(
         "lab_tracker_accept_graph_draft_operations",
         call,
         hint=next_action(
@@ -594,6 +595,22 @@ def lab_tracker_accept_graph_draft_operations(
         ),
     )
 
+    return _review_after_uncertain_write(result, change_set_id)
+
+
+def _review_after_uncertain_write(result: JsonObject, change_set_id: str) -> JsonObject:
+    error = result.get("error") or {}
+    refused = (result.get("data") or {}).get("refused", [])
+    if error.get("code") in {"invalid_response", UNAVAILABLE_CODE} or any(
+        item.get("code") == "acceptance_unconfirmed" for item in refused
+    ):
+        result["next_action"] = next_action(
+            "lab_tracker_get_graph_draft",
+            "The decision may have been saved. Read the draft before repeating any write.",
+            arguments={"change_set_id": change_set_id},
+        )
+    return result
+
 
 def _accept_each(client: Any, change_set_id: str, operation_ids: list[str]) -> JsonObject:
     """Accept ids one by one; what persisted and what was refused both come back."""
@@ -601,17 +618,27 @@ def _accept_each(client: Any, change_set_id: str, operation_ids: list[str]) -> J
     accepted: list[str] = []
     refused: list[JsonObject] = []
     change_set: JsonObject | None = None
+    # The server refuses a second decision on an already accepted operation.
+    seen: set[str] = set()
     for operation_id in operation_ids:
+        if operation_id.lower() in seen:
+            continue
+        seen.add(operation_id.lower())
         try:
             payload = client.accept_graph_draft_operation(
                 change_set_id=change_set_id, operation_id=operation_id
             )
         except LabTrackerAPIError as exc:
+            uncertain = (
+                isinstance(exc, LabTrackerAPIUnavailableError) or exc.code == "invalid_response"
+            )
             refused.append(
                 {
                     "operation_id": operation_id,
-                    "code": exc.code or "lab_tracker_api_error",
-                    "message": str(exc),
+                    "code": "acceptance_unconfirmed"
+                    if uncertain
+                    else exc.code or "lab_tracker_api_error",
+                    "message": "Read the draft to confirm the decision." if uncertain else str(exc),
                     "status_code": exc.status_code,
                 }
             )
@@ -622,7 +649,7 @@ def _accept_each(client: Any, change_set_id: str, operation_ids: list[str]) -> J
             (
                 item
                 for item in (change_set or {}).get("operations", [])
-                if item["operation_id"] == operation_id.lower()
+                if item["operation_id"].lower() == operation_id.lower()
             ),
             None,
         )
@@ -651,7 +678,7 @@ def lab_tracker_commit_graph_draft(change_set_id: str, message: str) -> JsonObje
     committed records carry origin=ai_suggested and acceptance_mode=auto_accepted.
     Only when the user asks.
     """
-    return _write_tool(
+    result = _write_tool(
         "lab_tracker_commit_graph_draft",
         lambda client: client.commit_graph_draft(change_set_id=change_set_id, message=message),
         hint=next_action(
@@ -660,6 +687,8 @@ def lab_tracker_commit_graph_draft(change_set_id: str, message: str) -> JsonObje
             arguments={"change_set_id": change_set_id},
         ),
     )
+
+    return _review_after_uncertain_write(result, change_set_id)
 
 
 def lab_tracker_record_evidence_bundle(

@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 from pathlib import Path
 
+import pytest
 from fastapi.testclient import TestClient
 
 
@@ -202,6 +203,79 @@ def test_visualization_file_conditional_retry_reuses_identical_asset(
     assert first.json()["data"]["asset"] == second.json()["data"]["asset"]
     assert _count_suffix(storage_root, ".bin") == 1
     assert _count_suffix(storage_root, ".json") == 1
+
+
+@pytest.mark.parametrize("damage", ["empty", "truncated", "changed", "appended"])
+def test_visualization_retry_checks_the_bytes_even_when_the_form_is_unchanged(
+    client: TestClient, admin_auth_headers: dict[str, str], damage: str
+):
+    viz_id = _create_visualization(client, admin_auth_headers)
+    path = f"/visualizations/{viz_id}/file"
+    original = b"figure" * 200_000
+    retry = {
+        "empty": b"",
+        "truncated": original[:-1],
+        "changed": original[:-1] + b"X",
+        "appended": original + b"X",
+    }[damage]
+    form = _conditional_asset_form(original, expected_current_storage_id="absent")
+
+    def upload(content: bytes):
+        return client.post(
+            path,
+            files={"file": ("figure.png", content, "image/png")},
+            data=form,
+            headers=admin_auth_headers,
+        )
+
+    first = upload(original)
+    assert first.status_code == 201
+    failed = upload(retry)
+    assert failed.status_code == 422, failed.text
+    assert client.get(f"{path}/download", headers=admin_auth_headers).content == original
+
+    recovered = upload(original)
+    assert recovered.status_code == 200
+    assert recovered.json()["data"]["asset"] == first.json()["data"]["asset"]
+
+
+@pytest.mark.parametrize("conditional", [False, True], ids=["plain", "conditional"])
+@pytest.mark.parametrize("lost", [False, True], ids=["damaged", "missing"])
+def test_reupload_repairs_unavailable_visualization_bytes(
+    client: TestClient, admin_auth_headers: dict[str, str], conditional: bool, lost: bool
+):
+    viz_id = _create_visualization(client, admin_auth_headers)
+    path = f"/visualizations/{viz_id}/file"
+    content = b"complete"
+    files = {"file": ("figure.png", content, "image/png")}
+    first = client.post(path, files=files, headers=admin_auth_headers)
+    assert first.status_code == 201
+    previous = first.json()["data"]["asset"]
+    (blob,) = Path(client.app.state.file_storage_backend.base_path).rglob("*.bin")
+    if lost:
+        blob.unlink()
+    else:
+        blob.write_bytes(b"damaged!")  # Same length as the original.
+
+    form = None
+    if conditional:
+        stale = client.post(
+            path,
+            files=files,
+            data=_conditional_asset_form(content, expected_current_storage_id="absent"),
+            headers=admin_auth_headers,
+        )
+        assert stale.status_code == 409, stale.text
+        current = client.get(f"/visualizations/{viz_id}", headers=admin_auth_headers)
+        assert current.json()["data"]["asset"] == previous
+        form = _conditional_asset_form(content, expected_current_storage_id=previous["storage_id"])
+
+    restored = client.post(path, files=files, data=form, headers=admin_auth_headers)
+    assert restored.status_code == 201, restored.text
+    assert restored.json()["meta"]["asset_outcome"] == "replaced"
+    saved = client.get(f"{path}/download", headers=admin_auth_headers)
+    assert saved.status_code == 200
+    assert saved.content == content
 
 
 def test_visualization_file_stale_precondition_preserves_intervening_asset(

@@ -111,3 +111,80 @@ def test_output_retry_recovers_the_same_registration_for_the_scanned_session(
     assert output["file_path"] == "run.csv"
     assert output["checksum"] == hashlib.sha256(payload).hexdigest()
     assert output["size_bytes"] == len(payload)
+
+
+@pytest.mark.parametrize("mode", ["files", "manifest"])
+@pytest.mark.parametrize("outcome", ["interrupted", "lost-reply", "draft"])
+def test_retry_after_late_binding_stays_in_the_original_project(
+    tmp_path, monkeypatch, client, admin_auth_headers, mode, outcome
+):
+    monkeypatch.chdir(tmp_path)
+    for name in ("PROJECT_ID", "WATCH_CONFIG", "WATCH_OUTBOX", "SESSION_ID"):
+        monkeypatch.delenv(f"LAB_TRACKER_{name}", raising=False)
+    folder = tmp_path / "inbox"
+    folder.mkdir()
+    if mode == "files":
+        (folder / "scores.csv").write_bytes(b"score,72\n")
+    else:
+        (folder / "scores.json").write_text('{"summary": "score,72"}')
+    config = watch.init_config()
+    scan = watch.scan_watch(config, mode=mode, root=folder, pattern="*.json")
+    assert not scan["errors"]
+    assert scan["processed"] == 1
+    outbox = config.outbox_path()
+    with in_process_tracker(client, admin_auth_headers) as tracker:
+        first, second = [tracker.get_or_create_project(name=name).id for name in ("A", "B")]
+        # A preview can use a different default from the actual upload.
+        preview = watch.sync_outbox_path(tracker, outbox, default_project_id=second, dry_run=True)
+        assert not preview["errors"]
+        assert tracker.list_notes(project_id=second) == []
+
+    def lose_receipt(request):
+        response = client.send(request)
+        if request.url.path == "/notes/upload-file":
+            response.raise_for_status()
+            if outcome == "interrupted":
+                raise KeyboardInterrupt
+            if outcome == "lost-reply":
+                raise httpx.ReadError("Lost response", request=request)
+        return response
+
+    with in_process_tracker(
+        client, admin_auth_headers, project_id=first, transport=httpx.MockTransport(lose_receipt)
+    ) as tracker:
+        if outcome == "interrupted":
+            with pytest.raises(KeyboardInterrupt):
+                watch.sync_outbox(tracker, config)
+        else:
+            attempt = watch.sync_outbox(tracker, config)
+            assert bool(attempt["errors"]) == (outcome == "lost-reply")
+        [original] = tracker.list_notes(project_id=first)
+
+    if mode == "files" and outcome == "lost-reply":
+        path = folder / "scores.csv"
+        body = path.read_bytes()
+        path.unlink()
+        with in_process_tracker(client, admin_auth_headers, project_id=second) as tracker:
+            assert watch.sync_outbox(tracker, config)["errors"]
+        path.write_bytes(body)
+        assert not watch.scan_watch(config, mode=mode, root=folder)["errors"]
+
+    def recover(request):
+        if request.url.path.endswith("/analysis-graph-drafts"):
+            draft = {"change_set_id": "review", "project_id": first, "source_note_id": original.id}
+            return httpx.Response(201, json={"data": draft})
+        return client.send(request)
+
+    with in_process_tracker(
+        client, admin_auth_headers, project_id=second, transport=httpx.MockTransport(recover)
+    ) as tracker:
+        retry = watch.sync_outbox(tracker, config, request_draft=outcome == "draft")
+        assert tracker.list_notes(project_id=second) == []
+        assert not retry["errors"]
+        [saved] = tracker.list_notes(project_id=first)
+        assert saved.id == original.id
+        assert b"score,72" in download_note(client, admin_auth_headers, saved)
+        [receipt] = watch.outbox_status(outbox)["events"]
+        assert receipt["project_id"] == first and receipt["note_id"] == saved.id
+        if outcome == "draft":
+            assert receipt["change_set_id"] == "review"
