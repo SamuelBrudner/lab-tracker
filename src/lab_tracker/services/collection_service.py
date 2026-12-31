@@ -6,7 +6,6 @@ import hashlib
 import json
 from collections.abc import Iterable
 from datetime import datetime, timezone
-from typing import Protocol
 from uuid import UUID, uuid4
 
 from lab_tracker.auth import AuthContext, PrincipalType
@@ -34,15 +33,6 @@ from lab_tracker.services.base import BaseService, ServiceContext
 from lab_tracker.services.project_authorization import ProjectAuthorizationPolicy
 from lab_tracker.services.session_service import SessionService
 from lab_tracker.services.shared import actor_user_fk
-
-
-class _CollectionPointerStore(Protocol):
-    def get_snapshot(
-        self,
-        snapshot_id: UUID | None,
-    ) -> AcquisitionCollectionSnapshot | None: ...
-
-    def save(self, collection: AcquisitionCollection) -> None: ...
 
 
 class AcquisitionCollectionService(BaseService):
@@ -151,6 +141,22 @@ class AcquisitionCollectionService(BaseService):
                 collection_id=collection.collection_id,
                 manifest_hash=canonical.manifest_hash,
             )
+            # A rescan has its own observation time even when it reuses a manifest.
+            # Check every prior receipt at that instant before sealing any snapshot.
+            current_time = collection.current_observed_at
+            if (
+                current_time is not None
+                and resolved_observed_at <= current_time
+                and store.has_other_snapshot_at(
+                    collection_id=collection.collection_id,
+                    observed_at=resolved_observed_at,
+                    snapshot_id=snapshot.snapshot_id if snapshot is not None else None,
+                )
+            ):
+                raise ConflictError(
+                    "A different collection snapshot already has the same observed_at."
+                )
+
             snapshot_reused = snapshot is not None
             capture_actor_user_id = actor_user_fk(actor, repository)
             if snapshot is None:
@@ -205,13 +211,13 @@ class AcquisitionCollectionService(BaseService):
                 created_at=now,
             )
             store.save_capture(capture)
-            current_changed = _advance_current_pointer(
-                collection=collection,
-                snapshot=snapshot,
-                capture=capture,
-                store=store,
-                now=now,
-            )
+            current_changed = current_time is None or resolved_observed_at >= current_time
+            if current_changed:
+                collection.current_snapshot_id = snapshot.snapshot_id
+                collection.current_capture_id = capture.capture_id
+                collection.current_observed_at = resolved_observed_at
+                collection.updated_at = now
+                store.save(collection)
         return AcquisitionCollectionCaptureResult(
             collection=collection,
             snapshot=snapshot_with_capture_observation(snapshot, capture),
@@ -361,41 +367,6 @@ class AcquisitionCollectionService(BaseService):
         if capture is None:
             capture = store.get_latest_capture_for_snapshot(snapshot.snapshot_id)
         return snapshot_with_capture_observation(snapshot, capture)
-
-
-def _advance_current_pointer(
-    *,
-    collection: AcquisitionCollection,
-    snapshot: AcquisitionCollectionSnapshot,
-    capture: AcquisitionCollectionCapture,
-    store: _CollectionPointerStore,
-    now: datetime,
-) -> bool:
-    observed_at = capture.observed_at
-    current_observed_at = collection.current_observed_at
-    if current_observed_at is not None and observed_at < current_observed_at:
-        return False
-    if current_observed_at is not None and observed_at == current_observed_at:
-        if collection.current_snapshot_id == snapshot.snapshot_id:
-            if collection.current_capture_id == capture.capture_id:
-                return False
-            collection.current_capture_id = capture.capture_id
-            collection.updated_at = now
-            store.save(collection)
-            return True
-        current_snapshot = store.get_snapshot(collection.current_snapshot_id)
-        if (
-            current_snapshot is not None
-            and current_snapshot.manifest_hash == snapshot.manifest_hash
-        ):
-            return False
-        raise ConflictError("A different collection snapshot already has the same observed_at.")
-    collection.current_snapshot_id = snapshot.snapshot_id
-    collection.current_capture_id = capture.capture_id
-    collection.current_observed_at = observed_at
-    collection.updated_at = now
-    store.save(collection)
-    return True
 
 
 def _capture_request_hash(

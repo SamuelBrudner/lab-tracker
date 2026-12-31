@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import mimetypes
 import os
 import re
@@ -135,6 +136,52 @@ def suppress_unverified_artifact_content(payload: JsonObject) -> JsonObject:
     safe_payload = dict(payload)
     safe_payload["data"] = safe_data
     return safe_payload
+
+
+def _matches_artifact_view(
+    data: JsonObject, request: JsonObject, bounds: ArtifactContentBounds
+) -> bool:
+    """Check identity and the requested slice before forwarding verified bytes."""
+    from lab_tracker.artifact_resolution import (
+        content_matches_expected_hash,
+        is_verifiable_hash,
+        parse_content_hash,
+        selected_view_size,
+    )
+
+    encoded = data.get("content_base64")
+    expected = data.get("expected_hash")
+    observed = data.get("observed_hash")
+    size = data.get("size_bytes")
+    count = data.get("returned_bytes")
+    if (
+        data.get("entity_type") != request["entity_type"]
+        or str(data.get("entity_id")).lower() != request["entity_id"].lower()
+        or type(data.get("artifact_index")) is not int
+        or data["artifact_index"] != request["artifact_index"]
+        or not isinstance(expected, str)
+        or not isinstance(observed, str)
+        or expected != request.get("content_hash", expected)
+        or not is_verifiable_hash(expected)
+        or parse_content_hash(expected) != parse_content_hash(observed)
+        or type(size) is not int
+        or size < 0
+        or type(count) is not int
+        or count != selected_view_size(size, bounds)
+        or data.get("truncated") is not (count < size)
+        or not isinstance(encoded, str)
+        or len(encoded) != 4 * ((count + 2) // 3)
+    ):
+        return False
+    try:
+        content = base64.b64decode(encoded, validate=True)
+    except ValueError:
+        return False
+    # Only the resolver has the full stream for a partial view.
+    return len(content) == count and (
+        count < size or content_matches_expected_hash(content, expected)
+    )
+
 
 # Remediation guidance appended to auth failures so a rejected credential is
 # self-describing at the tool boundary rather than an opaque "Invalid
@@ -725,7 +772,7 @@ class LabTrackerAPIClient:
         byte_end: int | None = None,
     ) -> JsonObject:
         try:
-            ArtifactContentBounds.for_request(max_bytes, byte_start, byte_end)
+            bounds = ArtifactContentBounds.for_request(max_bytes, byte_start, byte_end)
         except ArtifactContentBoundsError as exc:
             raise LabTrackerAPIValidationError(
                 str(exc),
@@ -745,12 +792,21 @@ class LabTrackerAPIClient:
             payload["byte_start"] = byte_start
         if byte_end is not None:
             payload["byte_end"] = byte_end
-        response = self._request(
-            "POST",
-            "/external-artifacts/resolve",
-            json_payload=payload,
-        )
-        return suppress_unverified_artifact_content(response)
+        # This POST is a read. Even a ranged view needs one complete JSON envelope.
+        response = self._transport.request("POST", "/external-artifacts/resolve", json=payload)
+        if response.status_code >= 400:
+            raise _api_error_from_response(response)
+        if response.status_code != 200:
+            raise LabTrackerAPIError("Artifact read did not complete.", code="invalid_response")
+        result = suppress_unverified_artifact_content(_response_json(response))
+        data = result.get("data")
+        if data and data.get("status") == "verified" and (
+            result.get("error") is not None or not _matches_artifact_view(data, payload, bounds)
+        ):
+            raise LabTrackerAPIError(
+                "Could not verify the requested artifact. Retry the read.", code="invalid_response"
+            )
+        return result
 
     def export_goal_artifact(
         self,
