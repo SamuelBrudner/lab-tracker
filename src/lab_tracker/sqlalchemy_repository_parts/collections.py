@@ -6,6 +6,7 @@ separate methods so bounded read models never materialize member lists.
 
 from __future__ import annotations
 
+from datetime import datetime
 from typing import Any
 from uuid import UUID
 
@@ -430,6 +431,22 @@ class SQLAlchemyAcquisitionCollectionRepository:
             )
         )
         return None if row is None else _capture_from_row(row)
+
+    def has_other_snapshot_at(
+        self,
+        *,
+        collection_id: UUID,
+        observed_at: datetime,
+        snapshot_id: UUID | None,
+    ) -> bool:
+        capture = AcquisitionCollectionCaptureModel
+        stmt = select(capture.snapshot_id).where(
+            capture.collection_id == collection_id,
+            capture.observed_at == observed_at,
+        )
+        if snapshot_id is not None:
+            stmt = stmt.where(capture.snapshot_id != snapshot_id)
+        return self._session.scalar(stmt.limit(1)) is not None
 
     def get_capture_by_id(
         self,

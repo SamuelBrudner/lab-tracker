@@ -1538,6 +1538,35 @@ def _hooks_status(root: Path) -> JsonObject:
     return summary
 
 
+def _binding_text(path: Path) -> str | None:
+    try:
+        return path.read_bytes().decode("utf-8")
+    except FileNotFoundError:
+        return None
+    except (OSError, UnicodeDecodeError) as exc:
+        raise LTValidationError(f"Could not read {path}: {exc}") from exc
+
+
+def _binding_ids(path: Path, text: str | None) -> dict[str, str]:
+    """Keep the same string IDs that lt ids reads. Never discard a duplicate key."""
+    if not text or not text.strip():
+        return {}
+
+    def unique_ids(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        fields = dict(pairs)
+        if len(fields) != len(pairs):
+            raise LTValidationError(f"{path} contains duplicate keys.")
+        return fields
+
+    try:
+        parsed = json.loads(text, object_pairs_hook=unique_ids)
+    except json.JSONDecodeError as exc:
+        raise LTValidationError(f"{path} is not valid JSON.") from exc
+    if not isinstance(parsed, dict) or not all(isinstance(v, str) for v in parsed.values()):
+        raise LTValidationError(f"{path} must contain a JSON object of string ids.")
+    return parsed
+
+
 def bind_project(
     client: LabTracker,
     *,
@@ -1555,16 +1584,14 @@ def bind_project(
     path = Path(ids_path)
     if not path.parent.is_dir():
         raise LTValidationError(f"Binding directory does not exist: {path.parent}")
-    try:
-        existing_text = path.read_text(encoding="utf-8") if path.exists() else ""
-        parsed = json.loads(existing_text) if existing_text.strip() else {}
-    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
-        raise LTValidationError(f"{path} is not valid JSON.") from exc
-    except OSError as exc:
-        raise LTValidationError(f"Could not read {path}: {exc}") from exc
-    if not isinstance(parsed, dict):
-        raise LTValidationError(f"{path} must contain a JSON object of string ids.")
-    ids_payload = {str(key): str(value) for key, value in parsed.items()}
+    existing_text = _binding_text(path)
+    ids_payload = _binding_ids(path, existing_text)
+
+    def confirm_unchanged() -> None:
+        if _binding_text(path) != existing_text:
+            raise LTValidationError(
+                f"{path} changed while resolving the project. Review it and retry binding."
+            )
 
     created_project = False
     verification_warning: str | None = None
@@ -1599,15 +1626,31 @@ def bind_project(
         elif create:
             # Dry run must not touch the server: preview with a placeholder
             # id instead of creating the project.
-            record = None if dry_run else client.upsert_project(name=str(name))
-            created_project = True
+            confirm_unchanged()
+            if dry_run:
+                record = None
+                created_project = True
+            else:
+                result = client.get_or_create_project(name=str(name))
+                record = result.record
+                created_project = result.action == "created"
         else:
             raise LTValidationError(
                 f"No project named {name!r}. Pass --create to create it."
             )
     if record is not None:
-        resolved_id = str(record.get("project_id") or record.id)
-        resolved_name = str(record.get("name") or "")
+        resolved_id = record.get("project_id")
+        resolved_name = record.get("name") or ""
+        if (
+            not isinstance(resolved_id, str)
+            or not resolved_id.strip()
+            or resolved_id != resolved_id.strip()
+            or not isinstance(resolved_name, str)
+            or (name and resolved_name != name.strip())
+        ):
+            raise LTValidationError(
+                "Could not confirm the requested project. Check the project and retry binding."
+            )
     elif project_id:
         resolved_id = project_id
         resolved_name = ""
@@ -1629,11 +1672,13 @@ def bind_project(
         "project_name": resolved_name,
         "created_project": created_project,
         "ids_path": str(path),
-        "diff": _text_diff(path, existing_text, proposed_text),
+        "diff": _text_diff(path, existing_text or "", proposed_text),
     }
     if verification_warning:
         payload["warnings"] = [verification_warning]
     if not dry_run:
+        # A project lookup or creation can finish after another binding was saved.
+        confirm_unchanged()
         try:
             write_json_atomic(path, ids_payload)
         except OSError as exc:
@@ -1647,7 +1692,7 @@ def _project_id_verification_warning(exc: Exception, *, dry_run: bool) -> str:
     action = "would be recorded" if dry_run else "was recorded"
     return (
         "Could not verify the project id through the Lab Tracker API "
-        f"({exc}). The explicit id {action} anyway. To verify names and "
+        f"({redact_capture_text(str(exc))}). The explicit id {action} anyway. To verify names and "
         "permissions, set LAB_TRACKER_ACCESS_TOKEN or run "
         "`lt setup connect --save-token --yes` with a token from the web app."
     )

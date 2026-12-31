@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import json
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
+from threading import Barrier
 from uuid import UUID
 
 import pytest
@@ -17,6 +19,7 @@ from lab_tracker.collection_db_models import (
     AcquisitionCollectionSnapshotModel,
 )
 from lab_tracker.services.collection_service import _capture_principal_instance_id
+from tests.support.accounts import register_test_user
 
 _A_HASH = "a" * 64
 _B_HASH = "b" * 64
@@ -365,6 +368,96 @@ def _collection_row_counts(client: TestClient) -> list[int | None]:
                 AcquisitionCollectionCaptureModel,
             )
         ]
+
+
+@pytest.mark.parametrize("conflict", [_B_HASH, _C_HASH], ids=["existing", "new"])
+def test_offline_conflict_cannot_seal_another_snapshot_or_change_history(
+    client: TestClient, admin_auth_headers: dict[str, str], conflict: str
+) -> None:
+    session_id = _create_operational_session(client, admin_auth_headers)
+
+    def submit(receipt: str, when: str, checksum: str, *, complete: bool = False):
+        return _capture(
+            client,
+            admin_auth_headers,
+            session_id=session_id,
+            client_capture_id=receipt,
+            observed_at=when,
+            complete=complete,
+            members=[{"path": "run.bin", "checksum": checksum, "size_bytes": 5}],
+        )
+
+    first = submit("first", "2026-07-24T12:00:00Z", _A_HASH)
+    rescan = submit("rescan", "2026-07-24T13:00:00Z", _A_HASH)
+    latest = submit("latest", "2026-07-24T14:00:00Z", _B_HASH)
+    for response in (first, rescan, latest):
+        assert response.status_code == 201, response.text
+    old_id = first.json()["data"]["snapshot_id"]
+    assert rescan.json()["data"]["snapshot_id"] == old_id
+    current = latest.json()["data"]
+
+    # An offline receipt disagrees with the rescan, at the same instant in another zone.
+    late_time = "2026-07-24T09:00:00-04:00"
+    rejected = submit("offline", late_time, conflict, complete=True)
+    assert rejected.status_code == 409, rejected.text
+    history = f"/collections/{current['collection_id']}/snapshots"
+    rows = client.get(history, headers=admin_auth_headers).json()["data"]
+    assert [row["client_capture_id"] for row in rows] == ["latest", "rescan"]
+    assert all(not row["complete"] for row in rows)
+
+    # The rejected request leaves its receipt available for a correction.
+    corrected = submit("offline", late_time, _A_HASH, complete=True)
+    assert corrected.status_code == 201, corrected.text
+    assert corrected.json()["data"]["snapshot_id"] == old_id
+    assert submit("offline", late_time, _A_HASH, complete=True).status_code == 200
+    rows = client.get(history, headers=admin_auth_headers).json()["data"]
+    assert len(rows) == 2
+    assert rows[0] == current
+    assert rows[1]["complete"] and rows[1]["snapshot_id"] == old_id
+    summary = client.get(f"/sessions/{session_id}/collections", headers=admin_auth_headers)
+    assert summary.json()["data"][0]["current_snapshot"] == current
+
+
+@pytest.mark.parametrize(
+    "client_fixture", ["client", pytest.param("postgres_client", marks=pytest.mark.postgres)]
+)
+def test_concurrent_offline_captures_keep_only_one_manifest_per_instant(request, client_fixture):
+    client = request.getfixturevalue(client_fixture)
+    headers = register_test_user(client, role=Role.ADMIN).headers
+    session_id = _create_operational_session(client, headers)
+    latest = _capture(
+        client,
+        headers,
+        session_id=session_id,
+        client_capture_id="latest",
+        observed_at="2026-07-24T14:00:00Z",
+        complete=False,
+        members=[],
+    )
+    assert latest.status_code == 201, latest.text
+    current = latest.json()["data"]
+    ready = Barrier(2, timeout=10)
+
+    def upload(name):
+        ready.wait()
+        return _capture(
+            client,
+            headers,
+            session_id=session_id,
+            client_capture_id=name,
+            observed_at="2026-07-24T12:00:00Z",
+            complete=True,
+            members=[{"path": name, "checksum": _A_HASH, "size_bytes": 5}],
+        )
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(upload, ["one.bin", "two.bin"]))
+    assert sorted(r.status_code for r in results) == [201, 409]
+    saved = next(r.json()["data"] for r in results if r.status_code == 201)
+    history = client.get(f"/collections/{current['collection_id']}/snapshots", headers=headers)
+    assert history.json()["data"] == [current, saved]
+    download = client.get(f"/collection-snapshots/{saved['snapshot_id']}/manifest", headers=headers)
+    assert download.json()["members"][0]["path"] == saved["client_capture_id"]
 
 
 def test_equal_observation_ties_use_the_newest_capture_receipt(

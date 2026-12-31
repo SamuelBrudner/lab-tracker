@@ -34,6 +34,7 @@ function WorkspaceHome({
   return (
     <>
       <PortfolioHome
+        key={workspaceData.projects.map((project) => project.project_id).join(",")}
         authEnabled={auth.authEnabled}
         enabled={showPortfolioHome}
         token={auth.token}

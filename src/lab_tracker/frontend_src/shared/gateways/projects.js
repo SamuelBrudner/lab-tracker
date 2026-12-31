@@ -5,7 +5,9 @@
 // layer and validate at the network boundary so a malformed 2xx payload fails
 // loudly instead of degrading to null/empty data downstream.
 import { apiFetch, fetchAllPages } from "../api.js";
-import { arrayOf, object, oneOf, parseResource, string } from "../contract.js";
+import {
+  arrayOf, ContractError, nonNegativeInteger, nullish, object, oneOf, optional, parseResource, string,
+} from "../contract.js";
 
 /** @typedef {import("../../generated/openapi.js").operations["list_projects_projects_get"]["responses"][200]["content"]["application/json"]["data"][number]} Project */
 /** @typedef {import("../../generated/openapi.js").operations["list_project_members_projects__project_id__members_get"]["responses"][200]["content"]["application/json"]["data"][number]} ProjectMembership */
@@ -64,4 +66,44 @@ async function listMembers(projectId, options = {}) {
   return { data: arrayOf(memberShape)(items, "members") };
 }
 
-export { addMember, getAccess, listMembers, listProjects, memberShape, projectShape };
+const portfolioShape = arrayOf(object({
+  project_group: nullish(object({ group_id: string, name: string })),
+  project_count: nonNegativeInteger,
+  projects: arrayOf(object({
+    project_id: string,
+    name: string,
+    status: optional(string),
+    open_question_count: optional(nonNegativeInteger),
+    draft_dataset_count: optional(nonNegativeInteger),
+    committed_dataset_count: optional(nonNegativeInteger),
+    staged_analysis_count: optional(nonNegativeInteger),
+    unreviewed_claim_count: optional(nonNegativeInteger),
+    owners: optional(arrayOf(object({ user_id: string, username: nullish(string) }))),
+    triage_flags: arrayOf(object({ key: string, label: string, count: nonNegativeInteger })),
+  })),
+}));
+
+// Moving a project between groups while paging can duplicate it without
+// changing the page totals. Never count or present those rows as current.
+async function listPortfolio(options = {}) {
+  const data = await fetchAllPages("/portfolio/summary", { limit: 100, ...options });
+  const groups = portfolioShape(data, "portfolio");
+  const groupIds = new Set();
+  const projectIds = new Set();
+  for (const group of groups) {
+    const id = group.project_group?.group_id;
+    if (groupIds.has(id) || group.projects.length !== group.project_count) {
+      throw new ContractError("Inconsistent portfolio group.");
+    }
+    groupIds.add(id);
+    for (const project of group.projects) {
+      if (projectIds.has(project.project_id)) {
+        throw new ContractError("Repeated portfolio project.");
+      }
+      projectIds.add(project.project_id);
+    }
+  }
+  return groups;
+}
+
+export { addMember, getAccess, listMembers, listPortfolio, listProjects, memberShape, projectShape };

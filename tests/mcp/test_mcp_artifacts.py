@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 
@@ -15,6 +16,112 @@ from lab_tracker.mcp_tools import READ_TOOLS, WRITE_TOOLS
 from tests.support.mcp import (
     _json_response,
 )
+from tests.support.mcp_project_reads import OTHER_ID, PROJECT_ID
+from tests.support.mcp_project_reads import call as call
+
+TOOL = "lab_tracker_resolve_artifact"
+CONTENT = b"verified"
+HASH = "sha256:" + hashlib.sha256(CONTENT).hexdigest()
+
+
+def verified_view(content=CONTENT):
+    return {
+        "status": "verified",
+        "entity_type": "dataset",
+        "entity_id": PROJECT_ID,
+        "artifact_index": 2,
+        "expected_hash": HASH,
+        "observed_hash": HASH,
+        "size_bytes": len(CONTENT),
+        "truncated": content != CONTENT,
+        "content_base64": base64.b64encode(content).decode(),
+        "returned_bytes": len(content),
+    }
+
+
+OTHER_CONTENT = base64.b64encode(b"conflict").decode()
+OTHER_HASH = "sha256:" + hashlib.sha256(b"conflict").hexdigest()
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        pytest.param({"entity_id": OTHER_ID}, id="record"),
+        pytest.param({"entity_type": "analysis"}, id="kind"),
+        pytest.param({"artifact_index": 1}, id="index"),
+        pytest.param({"artifact_index": None}, id="missing-index"),
+        pytest.param(
+            {
+                "expected_hash": OTHER_HASH,
+                "observed_hash": OTHER_HASH,
+                "content_base64": OTHER_CONTENT,
+            },
+            id="wrong-reference",
+        ),
+        pytest.param({"observed_hash": OTHER_HASH}, id="hash"),
+        pytest.param({"content_base64": OTHER_CONTENT}, id="changed-bytes"),
+        pytest.param({"content_base64": "!mVyaWZpZWQ="}, id="bad-encoding"),
+        pytest.param({"returned_bytes": 7}, id="count"),
+        pytest.param({"content_base64": None}, id="missing-content"),
+        pytest.param(verified_view(CONTENT[:-1]), id="short"),
+        pytest.param({"size_bytes": -1}, id="size"),
+        pytest.param({"truncated": True}, id="truncation"),
+        pytest.param({"error": {"code": "not_found"}}, id="error"),
+        pytest.param(206, id="partial"),
+        pytest.param(202, id="pending"),
+        pytest.param(307, id="redirect"),
+    ],
+)
+def test_agent_can_retry_a_misdirected_or_damaged_artifact_read(call, reply):
+    options = dict(
+        project_id=None,
+        entity_type="dataset",
+        entity_id=PROJECT_ID.upper(),
+        artifact_index=2,
+        content_hash=HASH,
+    )
+
+    def respond(request):
+        data = verified_view()
+        if isinstance(reply, int):
+            return httpx.Response(reply, json={"data": data})
+        if "error" in reply:
+            return httpx.Response(200, json={"data": data, **reply})
+        return httpx.Response(200, json={"data": {**data, **reply}})
+
+    failed = call(TOOL, response=respond, **options)
+    assert failed.get("error", {}).get("code") == "invalid_response"
+    assert failed["data"] is None
+    assert "content_base64" not in str(failed)
+    assert OTHER_ID not in str(failed)
+    recovered = call(TOOL, response={"data": verified_view()}, **options)
+    assert base64.b64decode(recovered["data"]["content_base64"]) == CONTENT
+    assert recovered["next_action"]["tool"] == "lab_tracker_get_claim_provenance"
+
+
+@pytest.mark.parametrize(
+    ("selection", "expected"),
+    [
+        ({"max_bytes": 2}, b"ve"),
+        ({"byte_start": 1, "byte_end": 4}, b"eri"),
+        ({"byte_start": 3, "byte_end": 7, "max_bytes": 1}, b"i"),
+        ({"byte_start": 5, "byte_end": 5}, b""),
+        ({"byte_start": 9, "byte_end": 10}, b""),
+    ],
+    ids=["cap", "range", "capped-range", "empty-range", "past-end"],
+)
+def test_only_the_requested_artifact_view_reaches_the_agent(call, selection, expected):
+    options = dict(
+        project_id=None, entity_type="dataset", entity_id=PROJECT_ID, artifact_index=2, **selection
+    )
+    failed = call(TOOL, response={"data": verified_view()}, **options)
+    assert failed.get("error", {}).get("code") == "invalid_response"
+    assert "content_base64" not in str(failed)
+    recovered = call(TOOL, response={"data": verified_view(expected)}, **options)["data"]
+    assert recovered["status"] == "verified"
+    assert base64.b64decode(recovered["content_base64"]) == expected
+    assert recovered["returned_bytes"] == len(expected)
+    assert recovered["truncated"] is True
 
 
 def test_client_resolve_artifact_posts_to_resolve_route() -> None:
@@ -25,18 +132,12 @@ def test_client_resolve_artifact_posts_to_resolve_route() -> None:
         if request.url.path == "/external-artifacts/resolve":
             body = json.loads(request.content)
             assert body["entity_type"] == "dataset"
-            assert body["entity_id"] == "dataset-1"
+            assert body["entity_id"] == PROJECT_ID
             assert body["artifact_index"] == 2
             assert body["max_bytes"] == 1024
             return _json_response(
                 200,
-                {
-                    "data": {
-                        "status": "verified",
-                        "content_base64": "dmVyaWZpZWQ=",
-                        "returned_bytes": 8,
-                    }
-                },
+                {"data": verified_view()},
             )
         return _json_response(404, {"error": {"message": "not found"}})
 
@@ -47,7 +148,7 @@ def test_client_resolve_artifact_posts_to_resolve_route() -> None:
     try:
         result = client.resolve_external_artifact(
             entity_type="dataset",
-            entity_id="dataset-1",
+            entity_id=PROJECT_ID,
             artifact_index=2,
             max_bytes=1024,
         )
@@ -436,39 +537,6 @@ def test_resolve_artifact_tool_suppresses_unverified_content(monkeypatch, status
     assert payload["data"]["size_bytes"] == 8
     assert payload["data"]["content_base64"] is None
     assert payload["data"]["returned_bytes"] == 0
-    assert payload["next_action"]["tool"] == "lab_tracker_get_claim_provenance"
-
-
-def test_resolve_artifact_tool_preserves_verified_content(monkeypatch) -> None:
-    from lab_tracker.mcp_tools import read as read_tools
-
-    class FakeClient:
-        def resolve_external_artifact(self, **_kwargs):
-            return {
-                "data": {
-                    "status": "verified",
-                    "content_base64": "dmVyaWZpZWQ=",
-                    "returned_bytes": 8,
-                }
-            }
-
-        def close(self) -> None:
-            pass
-
-    read_tools.close_cached_read_client()
-    monkeypatch.setattr(read_tools, "client_from_env", lambda: FakeClient())
-
-    try:
-        payload = read_tools.lab_tracker_resolve_artifact(
-            entity_type="dataset",
-            entity_id="dataset-1",
-        )
-    finally:
-        read_tools.close_cached_read_client()
-
-    assert payload["data"]["status"] == "verified"
-    assert payload["data"]["content_base64"] == "dmVyaWZpZWQ="
-    assert payload["data"]["returned_bytes"] == 8
     assert payload["next_action"]["tool"] == "lab_tracker_get_claim_provenance"
 
 

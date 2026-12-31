@@ -348,6 +348,14 @@ class AcquisitionCollectionRepository(Protocol):
         client_capture_id: str,
     ) -> AcquisitionCollectionCapture | None: ...
 
+    def has_other_snapshot_at(
+        self,
+        *,
+        collection_id: UUID,
+        observed_at: datetime,
+        snapshot_id: UUID | None,
+    ) -> bool: ...
+
     def get_capture_by_id(
         self,
         capture_id: UUID,

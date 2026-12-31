@@ -1029,7 +1029,7 @@ def sanitize_artifact_resolution_result(
     observed_matches = parse_content_hash(snapshot.observed_hash) == parse_content_hash(
         identity.expected_hash
     )
-    expected_returned_bytes = _selected_view_size(snapshot.size_bytes, bounds)
+    expected_returned_bytes = selected_view_size(snapshot.size_bytes, bounds)
     expected_truncated = expected_returned_bytes < snapshot.size_bytes
     if snapshot.truncated is not expected_truncated:
         return invalid
@@ -1042,7 +1042,7 @@ def sanitize_artifact_resolution_result(
             or len(snapshot.content) > bounds.returned_allowance
             or (
                 not snapshot.truncated
-                and not _content_matches_expected_hash(
+                and not content_matches_expected_hash(
                     snapshot.content,
                     identity.expected_hash,
                 )
@@ -1221,7 +1221,7 @@ def _is_safe_precomputed_result(
     )
 
 
-def _selected_view_size(
+def selected_view_size(
     total_size: int,
     bounds: ArtifactContentBounds,
 ) -> int:
@@ -1234,7 +1234,7 @@ def _selected_view_size(
     return max(0, min(total_size, retained_end) - start)
 
 
-def _content_matches_expected_hash(content: bytes, expected_hash: str) -> bool:
+def content_matches_expected_hash(content: bytes, expected_hash: str) -> bool:
     """Recheck integrity when the bounded response contains the full artifact."""
 
     algorithm, expected_digest = parse_content_hash(expected_hash)

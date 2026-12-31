@@ -82,3 +82,30 @@ test("a promoted member can stage a file and retry a rejected dataset commit", a
   await expect(page.getByText(filename, { exact: true })).toBeVisible();
   await expect(page.getByText(question.question_id, { exact: true })).toBeVisible();
 });
+
+test("creating another project adds it to an open portfolio without a page reload", async ({
+  page, request,
+}, testInfo) => {
+  const api = await ownerApi(request);
+  const suffix = `${testInfo.repeatEachIndex}-${testInfo.retry}`;
+  const first = await api.create("/projects", { name: `First portfolio project ${suffix}` });
+  await api.create("/projects", { name: `Second portfolio project ${suffix}` });
+  await page.goto(authEnabledBaseURL + "/app/");
+  await signIn(page, OWNER);
+  const portfolio = page.getByRole("article").filter({
+    has: page.getByRole("heading", { name: "Portfolio Home" }),
+  });
+  await expect(portfolio.getByText(first.name, { exact: true })).toBeVisible();
+
+  const name = `New portfolio project ${suffix}`;
+  await page.getByLabel("Name", { exact: true }).fill(name);
+  const created = waitForPost(page, "/projects");
+  await page.getByRole("button", { name: "Create project", exact: true }).click();
+  const project = await responseData(await created);
+  const active = page.getByLabel("Active project");
+  await expect(active).toHaveValue(project.project_id);
+  await active.selectOption(first.project_id);
+  const added = portfolio.getByRole("article").filter({ hasText: name });
+  await added.getByRole("button", { name: "Open project" }).click();
+  await expect(active).toHaveValue(project.project_id);
+});
