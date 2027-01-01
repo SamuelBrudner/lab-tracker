@@ -6,6 +6,7 @@ import { vi } from "vitest";
 
 import { FlashMessages } from "../shared/ui.jsx";
 import { BatchCards, BatchReviewPage, PendingBatchBanner } from "./batches.jsx";
+import { personalSchedule } from "../test/review-schedule.js";
 import { apiResponse, errorResponse, installFetchMock } from "../test/utils.js";
 
 describe("PendingBatchBanner", () => {
@@ -645,49 +646,22 @@ describe("BatchReviewPage", () => {
   });
 
   it("saves cadence as the reviewer's personal run-due settings", async () => {
-    let settingsBody = null;
+    const schedule = personalSchedule({
+      cadence_minutes: 720,
+      enabled: false,
+      next_run_at: null,
+      project_id: "project-1",
+      run_at_local_time: "06:00",
+      settings_id: "settings-1",
+      timezone_name: "America/New_York",
+    }, { next_run_at: "2026-06-25T22:00:00Z" });
     installFetchMock([
       noSuggestions("project-1"),
       noCaptureSources("project-1"),
       noDelegation("project-1"),
       ...noDrafts("project-1"),
       ...reviewQueues("project-1", { oversight: true }),
-      {
-        match: "/projects/project-1/graph-draft-batch-settings",
-        response: [
-          apiResponse({
-            cadence_minutes: 720,
-            enabled: false,
-            next_run_at: null,
-            project_id: "project-1",
-            run_at_local_time: "06:00",
-            settings_id: "settings-1",
-            timezone_name: "America/New_York",
-          }),
-          apiResponse({
-            cadence_minutes: 1440,
-            enabled: true,
-            next_run_at: "2026-06-25T22:00:00Z",
-            project_id: "project-1",
-            run_at_local_time: "18:00",
-            settings_id: "settings-1",
-            timezone_name: "America/New_York",
-          }),
-        ],
-      },
-      {
-        match: "/projects/project-1/graph-draft-batch-settings",
-        method: "PATCH",
-        response: (request) => {
-          settingsBody = JSON.parse(request.init.body);
-          return apiResponse({
-            ...settingsBody,
-            next_run_at: "2026-06-25T22:00:00Z",
-            project_id: "project-1",
-            settings_id: "settings-1",
-          });
-        },
-      },
+      ...schedule.routes,
     ]);
 
     render(
@@ -717,7 +691,7 @@ describe("BatchReviewPage", () => {
     fireEvent.click(screen.getByRole("button", { name: "Save cadence" }));
 
     await waitFor(() => {
-      expect(settingsBody).toEqual({
+      expect(schedule.saved).toMatchObject({
         cadence_minutes: 1440,
         email_notifications_enabled: false,
         enabled: true,

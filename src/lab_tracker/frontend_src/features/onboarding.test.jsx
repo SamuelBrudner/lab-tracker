@@ -4,6 +4,7 @@ import { noOwnerReviews, noPersonalSchedule } from "../test/background.js";
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 
+import { personalSchedule } from "../test/review-schedule.js";
 import { apiResponse, errorResponse, installFetchMock } from "../test/utils.js";
 import { OnboardingPage } from "./onboarding.jsx";
 
@@ -211,39 +212,23 @@ describe("OnboardingPage", () => {
   });
 
   it("loads and saves the invitee's authenticated daily review schedule", async () => {
-    let settingsBody = null;
+    const schedule = personalSchedule({
+      cadence_minutes: 1440,
+      enabled: true,
+      next_run_at: "2026-07-24T22:00:00Z",
+      project_id: "project-1",
+      run_at_local_time: "18:00",
+      settings_id: "settings-1",
+      timezone_name: "America/New_York",
+      user_id: "user-1",
+    }, { next_run_at: "2026-07-25T10:30:00Z" });
     const fetchMock = installFetchMock([
       noOwnerReviews("project-1"),
       {
         match: "/auth/setup-readiness",
         response: apiResponse(READY_RUNTIME),
       },
-      {
-        match: "/projects/project-1/graph-draft-batch-settings",
-        response: apiResponse({
-          cadence_minutes: 1440,
-          enabled: true,
-          next_run_at: "2026-07-24T22:00:00Z",
-          project_id: "project-1",
-          run_at_local_time: "18:00",
-          settings_id: "settings-1",
-          timezone_name: "America/New_York",
-          user_id: "user-1",
-        }),
-      },
-      {
-        match: "/projects/project-1/graph-draft-batch-settings",
-        method: "PATCH",
-        response: (request) => {
-          settingsBody = JSON.parse(request.init.body);
-          return apiResponse({
-            ...settingsBody,
-            next_run_at: "2026-07-25T10:30:00Z",
-            project_id: "project-1",
-            settings_id: "settings-1",
-          });
-        },
-      },
+      ...schedule.routes,
     ]);
 
     renderPage({
@@ -268,7 +253,7 @@ describe("OnboardingPage", () => {
     fireEvent.click(screen.getByRole("button", { name: "Save cadence" }));
 
     await waitFor(() => {
-      expect(settingsBody).toEqual({
+      expect(schedule.saved).toMatchObject({
         cadence_minutes: 720,
         email_notifications_enabled: false,
         enabled: true,

@@ -95,6 +95,19 @@ class QuestionService(BaseService):
         )
         return {question.question_id: question for question in questions}
 
+    def _validate_parents(self, question: Question, parent_ids: list[UUID]) -> None:
+        if not parent_ids:
+            return
+        for parent_id in parent_ids:
+            parent = self.get_question(parent_id)
+            if parent.project_id != question.project_id:
+                raise ValidationError("Parent question must belong to the same project.")
+        _ensure_question_parents_dag(
+            question.question_id,
+            parent_ids,
+            self._question_graph(question.project_id),
+        )
+
     def create_question(
         self,
         project_id: UUID,
@@ -168,15 +181,6 @@ class QuestionService(BaseService):
         _ensure_question_status_transition(QUESTION_CREATION_START_STATUS, status)
         question_id = uuid4()
         parent_ids = unique_ids(parent_question_ids)
-        for parent_id in parent_ids:
-            parent = self.get_question(parent_id)
-            if parent.project_id != project_id:
-                raise ValidationError("Parent question must belong to the same project.")
-        _ensure_question_parents_dag(
-            question_id,
-            parent_ids,
-            self._question_graph(project_id),
-        )
         resolved_terminal_reason = terminal_reason_for_status(
             None,
             status,
@@ -231,6 +235,11 @@ class QuestionService(BaseService):
                 else self.unit_of_work
             )
             with unit_of_work() as repository:
+                if parent_ids:
+                    # A parent may have been deleted while this request waited.
+                    repository.lock_project_references(project_id)
+                    self.authorization.require_contributor(project_id, actor=actor)
+                    self._validate_parents(question, parent_ids)
                 repository.questions.save(question)
                 self.versions.record_entity_version(
                     repository,
@@ -427,7 +436,7 @@ class QuestionService(BaseService):
             located_question = self.get_question(question_id)
             project_id = located_question.project_id
             self.authorization.require_contributor(project_id, actor=actor)
-            self.repository.lock_project_question_dag(project_id)
+            self.repository.lock_project_references(project_id)
 
             # Question persistence writes a complete snapshot, including
             # parent and supersession fields, even when a command only changes
@@ -436,6 +445,7 @@ class QuestionService(BaseService):
             # has refreshed its identity map so this read observes the winning
             # transaction before validation or mutation.
             question = self.get_question(question_id)
+            self.authorization.require_contributor(question.project_id, actor=actor)
             return self._update_question_in_transaction(
                 question,
                 text=text,
@@ -504,15 +514,7 @@ class QuestionService(BaseService):
             if parent_question_ids is None:
                 raise ValidationError("parent_question_ids must not be null.")
             parent_ids = unique_ids(parent_question_ids)
-            for parent_id in parent_ids:
-                parent = self.get_question(parent_id)
-                if parent.project_id != question.project_id:
-                    raise ValidationError("Parent question must belong to the same project.")
-            _ensure_question_parents_dag(
-                question.question_id,
-                parent_ids,
-                self._question_graph(question.project_id),
-            )
+            self._validate_parents(question, parent_ids)
             question.parent_question_ids = parent_ids
         if origin is not None:
             question.origin = origin
@@ -578,11 +580,12 @@ class QuestionService(BaseService):
             located_source = self.get_question(question_id)
             project_id = located_source.project_id
             self.authorization.require_contributor(project_id, actor=actor)
-            self.repository.lock_project_question_dag(project_id)
+            self.repository.lock_project_references(project_id)
 
             # Re-read after waiting for the project lock: another command may
             # have superseded the source or changed the parent graph.
             source = self.get_question(question_id)
+            self.authorization.require_contributor(source.project_id, actor=actor)
             return self._refactor_question_under_dag_lock(
                 source,
                 replacement_text=replacement_text,

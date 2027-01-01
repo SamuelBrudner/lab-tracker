@@ -10,6 +10,7 @@ from mcp.types import ToolAnnotations
 from lab_tracker.mcp_api_client import (
     QUESTION_STATUS_TEXT,
     QUESTION_STATUS_VALUES,
+    UNAVAILABLE_CODE,
     JsonObject,
     LabTrackerAPIError,
     LabTrackerAPIUnavailableError,
@@ -21,6 +22,7 @@ from lab_tracker.mcp_api_client import (
 )
 from lab_tracker.mcp_evidence_bundle import record_evidence_bundle
 from lab_tracker.mcp_tools.hints import next_action, with_next_action
+from lab_tracker.mcp_tools.question_refactors import checked_replacement
 from lab_tracker_client.connection_diagnostics import connection_error_metadata
 
 
@@ -133,7 +135,7 @@ def lab_tracker_refactor_question(
     Destructive: this supersedes a canonical question and re-points its children/notes.
     Only call it when the user explicitly asks; confirm before superseding.
     """
-    return _write_tool(
+    result = _write_tool(
         "lab_tracker_refactor_question",
         lambda client: _refactor_question(
             client,
@@ -152,6 +154,17 @@ def lab_tracker_refactor_question(
             "Reload context for the replacement question before follow-up writes.",
         ),
     )
+
+    error = result.get("error") or {}
+    if error.get("code") in {UNAVAILABLE_CODE, "invalid_response"} or (
+        error.get("status_code", 0) >= 500
+    ):
+        result["next_action"] = next_action(
+            "lab_tracker_list_question_refactors",
+            "The replacement may already be saved. Check its history before retrying.",
+            arguments={"question_id": question_id},
+        )
+    return result
 
 
 def _refactor_question(
@@ -172,7 +185,7 @@ def _refactor_question(
             f"Invalid replacement status {replacement_status!r}. "
             f"Allowed statuses: {QUESTION_STATUS_TEXT}.",
         )
-    return client.refactor_question(
+    payload = client.refactor_question(
         question_id=question_id,
         replacement_text=replacement_text,
         replacement_question_type=replacement_question_type,
@@ -182,6 +195,18 @@ def _refactor_question(
         reason=reason,
         child_question_ids_to_reparent=child_question_ids_to_reparent,
         note_ids_to_retarget=note_ids_to_retarget,
+    )
+    return checked_replacement(
+        payload,
+        question_id=question_id,
+        text=replacement_text,
+        reason=reason,
+        status=replacement_status,
+        question_type=replacement_question_type,
+        hypothesis=replacement_hypothesis,
+        parents=replacement_parent_question_ids,
+        children=child_question_ids_to_reparent,
+        notes=note_ids_to_retarget,
     )
 
 
