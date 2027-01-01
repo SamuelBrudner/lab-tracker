@@ -33,6 +33,7 @@ from lab_tracker.mcp_tools.hints import (
     with_next_action,
     with_orientation_hint,
 )
+from lab_tracker.mcp_tools.question_refactors import checked_history
 from lab_tracker_client.connection_diagnostics import connection_error_metadata
 from lab_tracker_client.record_documents import record_document_matches
 
@@ -291,10 +292,10 @@ def lab_tracker_list_question_refactors(
     """List refactor history where a question is the source or replacement."""
     return _read_tool(
         "lab_tracker_list_question_refactors",
-        lambda client: client.list_question_refactors(
-            question_id=question_id,
-            limit=limit,
-            offset=offset,
+        lambda client: checked_history(
+            client.list_question_refactors(question_id=question_id, limit=limit, offset=offset),
+            question_id,
+            offset,
         ),
         hint=next_action(
             "lab_tracker_list_questions",

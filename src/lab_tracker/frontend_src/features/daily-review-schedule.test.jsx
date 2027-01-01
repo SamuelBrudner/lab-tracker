@@ -1,49 +1,31 @@
 import * as React from "react";
 
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 
+import { personalSchedule } from "../test/review-schedule.js";
 import { apiResponse, errorResponse, installFetchMock } from "../test/utils.js";
 import { DailyReviewScheduleForm } from "./daily-review-schedule.jsx";
 
 describe("DailyReviewScheduleForm", () => {
   it("loads and saves the authenticated user's personal settings", async () => {
-    let settingsBody = null;
+    const schedule = personalSchedule({
+      cadence_minutes: 720,
+      email_notifications_enabled: true,
+      enabled: true,
+      next_run_at: "2026-07-24T01:15:00Z",
+      notification_email: "reviewer@example.edu",
+      project_id: "project-1",
+      review_email_available: true,
+      run_at_local_time: "21:15",
+      settings_id: "settings-1",
+      timezone_name: "America/New_York",
+      user_id: "user-1",
+    }, { next_run_at: "2026-07-24T10:00:00Z" });
     const onSaved = vi.fn();
     const setBusy = vi.fn();
     const setFlash = vi.fn();
-    const fetchMock = installFetchMock([
-      {
-        match: "/projects/project-1/graph-draft-batch-settings",
-        response: apiResponse({
-          cadence_minutes: 720,
-          email_notifications_enabled: true,
-          enabled: true,
-          next_run_at: "2026-07-24T01:15:00Z",
-          notification_email: "reviewer@example.edu",
-          project_id: "project-1",
-          review_email_available: true,
-          run_at_local_time: "21:15",
-          settings_id: "settings-1",
-          timezone_name: "America/New_York",
-          user_id: "user-1",
-        }),
-      },
-      {
-        match: "/projects/project-1/graph-draft-batch-settings",
-        method: "PATCH",
-        response: (request) => {
-          settingsBody = JSON.parse(request.init.body);
-          return apiResponse({
-            ...settingsBody,
-            next_run_at: "2026-07-24T10:00:00Z",
-            project_id: "project-1",
-            settings_id: "settings-1",
-            user_id: "user-1",
-          });
-        },
-      },
-    ]);
+    const fetchMock = installFetchMock(schedule.routes);
 
     render(
       <DailyReviewScheduleForm
@@ -95,7 +77,7 @@ describe("DailyReviewScheduleForm", () => {
     fireEvent.click(screen.getByRole("button", { name: "Save cadence" }));
 
     await waitFor(() => {
-      expect(settingsBody).toEqual({
+      expect(schedule.saved).toMatchObject({
         cadence_minutes: 720,
         email_notifications_enabled: true,
         enabled: true,
@@ -123,37 +105,19 @@ describe("DailyReviewScheduleForm", () => {
       resolvedOptions: () => ({ timeZone: "America/Chicago" }),
     }));
 
-    let settingsBody = null;
-    const fetchMock = installFetchMock([
-      {
-        match: "/projects/project-2/graph-draft-batch-settings",
-        response: apiResponse({
-          cadence_minutes: null,
-          email_notifications_enabled: false,
-          enabled: false,
-          next_run_at: null,
-          notification_email: null,
-          project_id: "project-2",
-          review_email_available: true,
-          run_at_local_time: null,
-          settings_id: "settings-2",
-          timezone_name: null,
-        }),
-      },
-      {
-        match: "/projects/project-2/graph-draft-batch-settings",
-        method: "PATCH",
-        response: (request) => {
-          settingsBody = JSON.parse(request.init.body);
-          return apiResponse({
-            ...settingsBody,
-            next_run_at: null,
-            project_id: "project-2",
-            settings_id: "settings-2",
-          });
-        },
-      },
-    ]);
+    const schedule = personalSchedule({
+      cadence_minutes: null,
+      email_notifications_enabled: false,
+      enabled: false,
+      next_run_at: null,
+      notification_email: null,
+      project_id: "project-2",
+      review_email_available: true,
+      run_at_local_time: null,
+      settings_id: "settings-2",
+      timezone_name: null,
+    }, { next_run_at: null });
+    const fetchMock = installFetchMock(schedule.routes);
 
     render(
       <DailyReviewScheduleForm
@@ -193,7 +157,7 @@ describe("DailyReviewScheduleForm", () => {
     fireEvent.click(screen.getByRole("button", { name: "Save cadence" }));
 
     await waitFor(() => {
-      expect(settingsBody).toEqual({
+      expect(schedule.saved).toMatchObject({
         cadence_minutes: 1440,
         email_notifications_enabled: true,
         enabled: true,
@@ -203,42 +167,23 @@ describe("DailyReviewScheduleForm", () => {
         timezone_name: "America/Chicago",
       });
     });
-    expect(settingsBody).not.toHaveProperty("user_id");
+    expect(screen.getByLabelText("Notification email")).toHaveValue("chicago-reviewer@example.edu");
   });
 
   it("cannot save an email opt-in when host delivery is unavailable", async () => {
-    let settingsBody = null;
-    installFetchMock([
-      {
-        match: "/projects/project-3/graph-draft-batch-settings",
-        response: apiResponse({
-          cadence_minutes: 1440,
-          email_notifications_enabled: true,
-          enabled: true,
-          next_run_at: null,
-          notification_email: "stale@example.edu",
-          project_id: "project-3",
-          review_email_available: false,
-          run_at_local_time: "18:00",
-          settings_id: "settings-3",
-          timezone_name: "America/New_York",
-        }),
-      },
-      {
-        match: "/projects/project-3/graph-draft-batch-settings",
-        method: "PATCH",
-        response: (request) => {
-          settingsBody = JSON.parse(request.init.body);
-          return apiResponse({
-            ...settingsBody,
-            next_run_at: null,
-            project_id: "project-3",
-            review_email_available: false,
-            settings_id: "settings-3",
-          });
-        },
-      },
-    ]);
+    const schedule = personalSchedule({
+      cadence_minutes: 1440,
+      email_notifications_enabled: true,
+      enabled: true,
+      next_run_at: null,
+      notification_email: "stale@example.edu",
+      project_id: "project-3",
+      review_email_available: false,
+      run_at_local_time: "18:00",
+      settings_id: "settings-3",
+      timezone_name: "America/New_York",
+    }, { next_run_at: null });
+    installFetchMock(schedule.routes);
 
     render(
       <DailyReviewScheduleForm
@@ -263,7 +208,7 @@ describe("DailyReviewScheduleForm", () => {
     fireEvent.click(screen.getByRole("button", { name: "Save cadence" }));
 
     await waitFor(() => {
-      expect(settingsBody).toEqual({
+      expect(schedule.saved).toMatchObject({
         cadence_minutes: 1440,
         email_notifications_enabled: false,
         enabled: true,
@@ -298,7 +243,7 @@ describe("DailyReviewScheduleForm", () => {
           pending[projectId] = resolve;
         });
     }
-    let patchBody = null;
+    let savedSchedule = null;
     installFetchMock([
       {
         match: "/projects/project-a/graph-draft-batch-settings",
@@ -312,8 +257,11 @@ describe("DailyReviewScheduleForm", () => {
         match: "/projects/project-b/graph-draft-batch-settings",
         method: "PATCH",
         response: (request) => {
-          patchBody = JSON.parse(request.init.body);
-          return settingsFor("project-b", patchBody);
+          savedSchedule = {
+            cadence_minutes: 720, timezone_name: "UTC", run_at_local_time: "18:00",
+            ...JSON.parse(request.init.body),
+          };
+          return settingsFor("project-b", savedSchedule);
         },
       },
     ]);
@@ -338,23 +286,21 @@ describe("DailyReviewScheduleForm", () => {
     expect(screen.getByLabelText("Cadence")).toBeEnabled();
 
     // Project A's slower response lands last; it must not overwrite B's form.
-    pending["project-a"](
+    await act(async () => pending["project-a"](
       settingsFor("project-a", {
         cadence_minutes: 10080,
         run_at_local_time: "07:30",
         timezone_name: "Asia/Tokyo",
       })
-    );
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    await new Promise((resolve) => setTimeout(resolve, 0));
+    ));
 
     expect(screen.getByLabelText("Cadence")).toHaveValue("720");
     expect(screen.getByLabelText("Time zone")).toHaveValue("UTC");
     expect(screen.getByLabelText("Local run time")).toHaveValue("18:00");
 
     fireEvent.click(screen.getByRole("button", { name: "Save cadence" }));
-    await waitFor(() => expect(patchBody).not.toBeNull());
-    expect(patchBody).toMatchObject({
+    await waitFor(() => expect(savedSchedule).not.toBeNull());
+    expect(savedSchedule).toMatchObject({
       cadence_minutes: 720,
       run_at_local_time: "18:00",
       timezone_name: "UTC",
@@ -386,9 +332,9 @@ describe("DailyReviewScheduleForm", () => {
     rerender(<DailyReviewScheduleForm {...props} projectId="project-b" />);
     await waitFor(() => expect(pending["project-b"]).toBeTypeOf("function"));
 
-    pending["project-a"](apiResponse({ cadence_minutes: 10080, project_id: "project-a" }));
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    await new Promise((resolve) => setTimeout(resolve, 0));
+    await act(async () => pending["project-a"](apiResponse({
+      cadence_minutes: 10080, project_id: "project-a",
+    })));
 
     // B is still loading, so the form must stay disabled.
     expect(screen.getByLabelText("Cadence")).toBeDisabled();
@@ -577,6 +523,11 @@ describe("DailyReviewScheduleForm", () => {
           const body = JSON.parse(request.init.body);
           bodies.push(body);
           return apiResponse({
+            cadence_minutes: 1440,
+            enabled: false,
+            timezone_name: "America/New_York",
+            run_at_local_time: "18:00",
+            external_context_policy: bodies[0].external_context_policy,
             ...body,
             external_provider_acknowledged_at: body.external_provider_acknowledged
               ? "2026-07-24T10:00:00Z"
@@ -605,7 +556,10 @@ describe("DailyReviewScheduleForm", () => {
     expect(policy).toHaveDisplayValue("Only my notes");
     fireEvent.change(policy, { target: { value: "project_notes" } });
     fireEvent.click(screen.getByRole("button", { name: "Save cadence" }));
-    await waitFor(() => expect(bodies).toHaveLength(1));
+    await waitFor(() => {
+      expect(bodies).toHaveLength(1);
+      expect(screen.getByLabelText(/I consent to send/)).toBeEnabled();
+    });
     expect(bodies[0].external_context_policy).toBe("project_notes");
     expect(bodies[0]).not.toHaveProperty("external_provider_acknowledged");
 
@@ -615,7 +569,7 @@ describe("DailyReviewScheduleForm", () => {
     expect(screen.queryByLabelText(/I consent to send my staged captures/)).not.toBeInTheDocument();
     expect(bodies).toHaveLength(2);
     expect(bodies[1].external_provider_acknowledged).toBe(true);
-    expect(bodies[1].external_context_policy).toBe("project_notes");
+    expect(policy).toHaveValue("project_notes");
   });
 
   it("hides the consent box once the settings row is acknowledged", async () => {
@@ -659,38 +613,20 @@ describe("DailyReviewScheduleForm", () => {
   });
 
   it("shows and preserves a stored cadence that is not one of the presets", async () => {
-    let settingsBody = null;
-    installFetchMock([
-      {
-        match: "/projects/project-1/graph-draft-batch-settings",
-        response: apiResponse({
-          cadence_minutes: 180,
-          email_notifications_enabled: false,
-          enabled: true,
-          next_run_at: null,
-          notification_email: null,
-          project_id: "project-1",
-          review_email_available: false,
-          run_at_local_time: "18:00",
-          settings_id: "settings-1",
-          timezone_name: "UTC",
-          user_id: "user-1",
-        }),
-      },
-      {
-        match: "/projects/project-1/graph-draft-batch-settings",
-        method: "PATCH",
-        response: (request) => {
-          settingsBody = JSON.parse(request.init.body);
-          return apiResponse({
-            ...settingsBody,
-            project_id: "project-1",
-            settings_id: "settings-1",
-            user_id: "user-1",
-          });
-        },
-      },
-    ]);
+    const schedule = personalSchedule({
+      cadence_minutes: 180,
+      email_notifications_enabled: false,
+      enabled: true,
+      next_run_at: null,
+      notification_email: null,
+      project_id: "project-1",
+      review_email_available: false,
+      run_at_local_time: "18:00",
+      settings_id: "settings-1",
+      timezone_name: "UTC",
+      user_id: "user-1",
+    });
+    installFetchMock(schedule.routes);
 
     render(
       <DailyReviewScheduleForm
@@ -719,11 +655,11 @@ describe("DailyReviewScheduleForm", () => {
     fireEvent.change(cadence, { target: { value: "180" } });
     expect(cadence).toHaveValue("180");
 
+    fireEvent.change(screen.getByLabelText("Time zone"), { target: { value: "Europe/London" } });
     fireEvent.click(screen.getByRole("button", { name: "Save cadence" }));
-    await waitFor(() => {
-      expect(settingsBody).toEqual(
-        expect.objectContaining({ cadence_minutes: 180 })
-      );
-    });
+    await waitFor(() => expect(schedule.saved).toMatchObject({
+      cadence_minutes: 180, timezone_name: "Europe/London",
+    }));
+    expect(cadence).toHaveDisplayValue("Every 3 hours (custom)");
   });
 });

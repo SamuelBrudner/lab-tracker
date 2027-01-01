@@ -104,6 +104,95 @@ def test_notebook_image_reference_keeps_the_paragraph_below_it(tmp_path, deliver
     assert png not in body
 
 
+@pytest.mark.parametrize(
+    ("field", "hidden", "visible"),
+    [
+        (
+            "[run](https://[::1]/runs?record=private#fragment)",
+            "record=private",
+            "[run](https://[::1]/runs)",
+        ),
+        (
+            "[image](https://example.invalid/run(2)?key=sample#private)",
+            "key=sample",
+            "[image](https://example.invalid/run(2))",
+        ),
+        ("Authorization: Bearer demo-credential", "demo-credential", "Authorization"),
+        ('api_key="private result"', "private result", "api_key"),
+        ("![plot](data:image/png;name=plot.png;base64,cHJpdmF0ZQ==)", "cHJpdmF0ZQ==", "![plot]"),
+        ("![plot](DATA:IMAGE/SVG+XML,%3Csvg%3Eprivate%3C/svg%3E)", "%3Csvg%3E", "![plot]"),
+        ("![](data:image/PNG;BASE64,cGl4ZWxz)", "cGl4ZWxz", "![]"),
+    ],
+    ids=["ipv6", "parentheses", "header", "key", "named-image", "svg", "uppercase"],
+)
+def test_notebook_page_keeps_explanations_without_embedded_files_or_credentials(
+    tmp_path, delivery, field, hidden, visible
+):
+    project, download = delivery
+    path = tmp_path / "report.ipynb"
+    text = f"Ran experiment 2.\n\n{field}\n\nFound 12 rows."
+    path.write_text(json.dumps({"cells": [{"cell_type": "markdown", "source": text}]}))
+    saved = notebook_capture.record_notebook_save(
+        path, project_id=project, now=datetime(2025, 1, 12, tzinfo=timezone.utc)
+    )
+    page = Path(saved["event_path"])
+    queued = page.read_text()
+    [(metadata, body)] = download(page.parent)
+    assert "Ran experiment 2." in body and "Found 12 rows." in body
+    assert metadata["notebook_sha256"] == hashlib.sha256(path.read_bytes()).hexdigest()
+    assert visible in body
+    assert "#fragment" not in body and "#private" not in body
+    assert hidden not in body
+    assert hidden not in queued
+
+
+@pytest.mark.parametrize("when", ["at-save", "after-save"])
+def test_notebook_delivery_checks_known_credentials_even_after_an_offline_save(
+    tmp_path, delivery, monkeypatch, when
+):
+    project, download = delivery
+    path = tmp_path / "report.ipynb"
+    secret = "temporary-demo-value"
+    contents = {
+        "metadata": {"kernelspec": {"name": secret, "display_name": secret, "language": secret}},
+        "cells": [{"cell_type": "markdown", "source": f"Totals: 18\nCopy {secret}"}],
+    }
+    path.write_text(json.dumps(contents))
+    if when == "at-save":
+        monkeypatch.setenv("LAB_TRACKER_TOKEN", secret)
+    saved = notebook_capture.record_notebook_save(
+        path, project_id=project, now=datetime(2025, 1, 12, tzinfo=timezone.utc)
+    )
+    page = Path(saved["event_path"])
+    if when == "after-save":
+        monkeypatch.setenv("LAB_TRACKER_TOKEN", secret)
+    else:
+        assert secret not in page.read_text()
+        monkeypatch.delenv("LAB_TRACKER_TOKEN")
+    [(metadata, body)] = download(page.parent)
+    assert "Totals: 18" in body
+    assert secret not in body
+    assert secret not in json.dumps(metadata)
+    assert secret not in page.read_text()
+
+
+def test_notebook_credential_is_removed_before_the_markdown_limit(tmp_path, delivery, monkeypatch):
+    project, download = delivery
+    path = tmp_path / "report.ipynb"
+    secret = "unpublished-value-that-crosses-the-limit"
+    monkeypatch.setenv("LAB_TRACKER_TOKEN", secret)
+    text = "A" * (notebook_capture.NOTEBOOK_MARKDOWN_MAX_CHARS - 20) + " " + secret
+    path.write_text(json.dumps({"cells": [{"cell_type": "markdown", "source": text}]}))
+    saved = notebook_capture.record_notebook_save(
+        path, project_id=project, now=datetime(2025, 1, 12, tzinfo=timezone.utc)
+    )
+    page = Path(saved["event_path"])
+    [(_, body)] = download(page.parent)
+    assert "AAAA" in body
+    assert "unpublished-value" not in body
+    assert "unpublished-value" not in page.read_text()
+
+
 def test_kedro_remote_output_keeps_the_location_without_the_query(tmp_path, delivery):
     project, download = delivery
     hook = LabTrackerHooks(project=project, drain=False)

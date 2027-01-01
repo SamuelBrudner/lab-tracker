@@ -50,6 +50,7 @@ from lab_tracker_client.capture_project import (
 from lab_tracker_client.client import LTValidationError
 from lab_tracker_client.figure_autotrack import autotrack_env_enabled
 from lab_tracker_client.gitinfo import sanitize_remote_url
+from lab_tracker_client.redaction import redact_capture_text
 from lab_tracker_client.session_context import read_active_session
 
 NOTEBOOK_CAPTURE_KIND = "notebook"
@@ -80,8 +81,15 @@ _CHECKOUT_REMEDY = (
 _LOOSE_FOLDER_REMEDY = "Set LAB_TRACKER_PROJECT_ID for the Jupyter server."
 _IMPORT_PATTERN = re.compile(r"^\s*(?:from\s+([A-Za-z_][\w.]*)\s+import|import\s+([\w., ]+))")
 _DEFINE_PATTERN = re.compile(r"^\s*(?:async\s+def|def|class)\s+([A-Za-z_]\w*)")
-_URL_PATTERN = re.compile(r"\b[A-Za-z][A-Za-z0-9+.-]*://[^\s<>()\[\]\"'`]+")
-_DATA_URI_PATTERN = re.compile(r"data:[\w.+-]+/[\w.+-]+;base64,[A-Za-z0-9+/=]+")
+# Bracketed hosts and parenthesized paths are part of the URL. Leave the
+# Markdown link's closing delimiter and the following explanation alone.
+_URL_PATTERN = re.compile(
+    r"""\b[A-Za-z][A-Za-z0-9+.-]*://(?:[^\s<>()\[\]"'`]+|\([^\s()]*\)|\[[^\s\[\]]+\])+"""
+)
+_DATA_URI_PATTERN = re.compile(
+    r"""\bdata:(?:image/[\w.+-]+(?:;[^\s,]*)?|[\w.+-]+/[\w.+-]+;base64),[^\s<>()"'`]+""",
+    re.IGNORECASE,
+)
 _PY_HOOK_PATTERN = re.compile(r"^\s*c\.\w+\.post_save_hook\s*=\s*(.+?)\s*$", re.MULTILINE)
 _WARNED: set[str] = set()
 
@@ -270,9 +278,11 @@ def summarize_notebook(notebook: Mapping[str, Any]) -> NotebookSummary:
     metadata = _mapping(notebook.get("metadata"))
     kernelspec = _mapping(metadata.get("kernelspec"))
     language_info = _mapping(metadata.get("language_info"))
-    summary.kernel_name = str(kernelspec.get("name") or "")
-    summary.kernel_display_name = str(kernelspec.get("display_name") or "")
-    summary.language = str(language_info.get("name") or kernelspec.get("language") or "")
+    summary.kernel_name = clean_notebook_text(str(kernelspec.get("name") or ""))
+    summary.kernel_display_name = clean_notebook_text(str(kernelspec.get("display_name") or ""))
+    summary.language = clean_notebook_text(
+        str(language_info.get("name") or kernelspec.get("language") or "")
+    )
     cells = notebook.get("cells")
     cells = cells if isinstance(cells, list) else []
     markdown_parts: list[str] = []
@@ -284,7 +294,7 @@ def summarize_notebook(notebook: Mapping[str, Any]) -> NotebookSummary:
         source = _cell_source(cell)
         if cell_type == "markdown":
             summary.markdown_cell_count += 1
-            text = _clean_markdown(source)
+            text = clean_notebook_text(source).strip()
             if text:
                 markdown_parts.append(text)
         elif cell_type == "code":
@@ -396,7 +406,7 @@ def _summarize_code_cell(
     outputs = _summarize_outputs(cell.get("outputs"), summary)
     if outputs:
         parts.append("outputs " + outputs)
-    line = " · ".join(parts)
+    line = redact_capture_text(" · ".join(parts))
     if len(line) > NOTEBOOK_CODE_LINE_MAX_CHARS:
         line = line[: NOTEBOOK_CODE_LINE_MAX_CHARS - 1].rstrip() + "…"
     return line
@@ -416,7 +426,7 @@ def _summarize_outputs(outputs: Any, summary: NotebookSummary) -> str:
             streams += 1
         elif kind == "error":
             # The exception class only; its message could carry paths or secrets.
-            errors.append(str(output.get("ename") or "error")[:60])
+            errors.append(redact_capture_text(str(output.get("ename") or "error"))[:60])
         elif any(str(mime).startswith("image/") for mime in data):
             images += 1
         elif kind in {"execute_result", "display_data"}:
@@ -446,11 +456,12 @@ def _cell_source(cell: Mapping[str, Any]) -> str:
     return str(source or "")
 
 
-def _clean_markdown(text: str) -> str:
-    """Markdown text without embedded images or URL-carried credentials."""
+def clean_notebook_text(text: str) -> str:
+    """Remove credentials and embedded images before limiting or sending a page."""
 
     text = _DATA_URI_PATTERN.sub("data:(embedded image omitted)", text)
-    return _URL_PATTERN.sub(lambda match: sanitize_remote_url(match.group(0)), text).strip()
+    text = _URL_PATTERN.sub(lambda match: sanitize_remote_url(match.group(0)), text)
+    return redact_capture_text(text)
 
 
 def _summarize(raw: bytes | None) -> tuple[NotebookSummary | None, str]:

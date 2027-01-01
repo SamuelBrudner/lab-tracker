@@ -894,7 +894,20 @@ def read_event(path: str | Path) -> JsonObject:
         raise LTValidationError(f"Watch event is not valid JSON: {resolved}") from exc
     if not isinstance(payload, dict):
         raise LTValidationError(f"Watch event must be a JSON object: {resolved}")
-    return validate_event(payload)
+    event = validate_event(payload)
+    if event["source"].get("notebook_path"):
+        # Older pages and offline saves can predate the current credentials.
+        from lab_tracker_client.notebook_capture import clean_notebook_text
+
+        page = event["payload"]
+        if isinstance(page.get("body"), str):
+            page["body"] = clean_notebook_text(page["body"])
+        metadata = page.get("metadata")
+        if isinstance(metadata, dict):
+            for key in ("notebook_kernel", "notebook_language"):
+                if isinstance(metadata.get(key), str):
+                    metadata[key] = clean_notebook_text(metadata[key])
+    return event
 
 
 def _event_identity(event: Mapping[str, Any]) -> tuple[object, ...]:

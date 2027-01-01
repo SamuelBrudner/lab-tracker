@@ -57,6 +57,16 @@ function detectedTimeZone() {
   }
 }
 
+// Send only edits made here. In particular a timing change must not undo a
+// pause, opt-out or narrower sharing policy saved on another device.
+function schedulePatch(settings, values) {
+  const patch = {};
+  for (const [key, value] of Object.entries(values)) {
+    if (value !== settings[key]) patch[key] = value;
+  }
+  return patch;
+}
+
 function DailyReviewScheduleForm({
   token,
   projectId,
@@ -68,6 +78,7 @@ function DailyReviewScheduleForm({
 }) {
   const [settings, setSettings] = useState(null);
   const [loading, setLoading] = useState(false);
+  const [saving, setSaving] = useState(false);
   const [enabled, setEnabled] = useState(true);
   const [cadenceMinutes, setCadenceMinutes] = useState("1440");
   const [runAtLocalTime, setRunAtLocalTime] = useState("18:00");
@@ -96,12 +107,34 @@ function DailyReviewScheduleForm({
     };
   }, [projectId]);
 
+  function showSettings(nextSettings) {
+    setSettings(nextSettings);
+    setEnabled(Boolean(nextSettings.enabled));
+    setCadenceMinutes(String(nextSettings.cadence_minutes || 1440));
+    setRunAtLocalTime(nextSettings.run_at_local_time || "18:00");
+    setTimezoneName(nextSettings.timezone_name || detectedTimeZone());
+    const reviewEmailAvailable =
+      nextSettings.review_email_available === true;
+    setEmailNotificationsEnabled(
+      reviewEmailAvailable &&
+        Boolean(nextSettings.email_notifications_enabled)
+    );
+    setNotificationEmail(
+      reviewEmailAvailable ? nextSettings.notification_email || "" : ""
+    );
+    setExternalContextPolicy(
+      nextSettings.external_context_policy || DEFAULT_EXTERNAL_CONTEXT_POLICY
+    );
+    setProviderConsent(false);
+  }
+
   const loadSettings = useCallback(async () => {
     const generation = ++loadGenerationRef.current;
     const isCurrent = () => generation === loadGenerationRef.current;
     // Until this project's settings load, the form must neither show nor be
     // able to save values loaded (or edited) for a previous project.
     setSettings(null);
+    setSaving(false);
     setEnabled(true);
     setCadenceMinutes("1440");
     setRunAtLocalTime("18:00");
@@ -123,23 +156,7 @@ function DailyReviewScheduleForm({
       if (!isCurrent()) {
         return;
       }
-      setSettings(nextSettings);
-      setEnabled(Boolean(nextSettings.enabled));
-      setCadenceMinutes(String(nextSettings.cadence_minutes || 1440));
-      setRunAtLocalTime(nextSettings.run_at_local_time || "18:00");
-      setTimezoneName(nextSettings.timezone_name || detectedTimeZone());
-      const reviewEmailAvailable =
-        nextSettings.review_email_available === true;
-      setEmailNotificationsEnabled(
-        reviewEmailAvailable &&
-          Boolean(nextSettings.email_notifications_enabled)
-      );
-      setNotificationEmail(
-        reviewEmailAvailable ? nextSettings.notification_email || "" : ""
-      );
-      setExternalContextPolicy(
-        nextSettings.external_context_policy || DEFAULT_EXTERNAL_CONTEXT_POLICY
-      );
+      showSettings(nextSettings);
     } catch (err) {
       if (!isCurrent()) {
         return;
@@ -162,47 +179,44 @@ function DailyReviewScheduleForm({
 
   async function saveSettings(event) {
     event.preventDefault();
-    if (!projectId || !canManage || !settings) {
+    if (!projectId || !canManage || !settings || saving) {
       return;
     }
     const savedProjectId = projectId;
+    const generation = loadGenerationRef.current;
     // The form moved to another project (or unmounted) while this save was in
     // flight: its result belongs to the project that was being edited, so it
     // must neither populate nor be reported as the current project's. The
     // messages avoid saying "previous" because an unmount is not a switch.
     const projectChanged = () => currentProjectIdRef.current !== savedProjectId;
+    setSaving(true);
     setBusy(true);
     setFlash("", "");
     try {
-      const reviewEmailAvailable =
-        settings?.review_email_available === true;
+      const body = schedulePatch(settings, {
+        cadence_minutes: Number(cadenceMinutes),
+        enabled,
+        external_context_policy: externalContextPolicy,
+        run_at_local_time: runAtLocalTime,
+        timezone_name: timezoneName,
+      });
+      if (emailNotificationsEnabled !== Boolean(settings.email_notifications_enabled)) {
+        body.email_notifications_enabled = emailNotificationsEnabled;
+        body.notification_email = emailNotificationsEnabled ? notificationEmail.trim() : null;
+      } else if (emailNotificationsEnabled && notificationEmail.trim() !== settings.notification_email) {
+        body.notification_email = notificationEmail.trim();
+      }
+      if (providerConsent) body.external_provider_acknowledged = true;
       const nextSettings = await apiRequest(
         `/projects/${projectId}/graph-draft-batch-settings`,
-        {
-          body: {
-            cadence_minutes: Number(cadenceMinutes),
-            email_notifications_enabled:
-              reviewEmailAvailable && emailNotificationsEnabled,
-            enabled,
-            external_context_policy: externalContextPolicy,
-            notification_email:
-              reviewEmailAvailable && emailNotificationsEnabled
-                ? notificationEmail.trim() || null
-                : null,
-            run_at_local_time: runAtLocalTime,
-            timezone_name: timezoneName,
-            ...(providerConsent ? { external_provider_acknowledged: true } : {}),
-          },
-          method: "PATCH",
-          token,
-        }
+        { method: "PATCH", token, body }
       );
       if (projectChanged()) {
         setFlash("Daily review schedule saved for the project you were editing.");
         return;
       }
-      setSettings(nextSettings);
-      setProviderConsent(false);
+      if (generation !== loadGenerationRef.current) return;
+      showSettings(nextSettings);
       onSaved(nextSettings);
       setFlash("Daily review schedule updated.");
     } catch (err) {
@@ -215,13 +229,16 @@ function DailyReviewScheduleForm({
         );
         return;
       }
-      setFlash("", err.message || "Failed to update daily review timing.");
+      if (generation === loadGenerationRef.current) {
+        setFlash("", err.message || "Failed to update daily review timing.");
+      }
     } finally {
+      if (generation === loadGenerationRef.current) setSaving(false);
       setBusy(false);
     }
   }
 
-  const runNowDisabled = !canManage || !projectId || loading;
+  const runNowDisabled = !canManage || !projectId || loading || saving;
   // Editing and saving are only possible once the current project's settings
   // have loaded, so a failed load can never PATCH values it did not return.
   const disabled = runNowDisabled || !settings;

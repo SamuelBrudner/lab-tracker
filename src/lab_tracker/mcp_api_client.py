@@ -951,10 +951,10 @@ class LabTrackerAPIClient:
         child_question_ids_to_reparent: list[str] | None = None,
         note_ids_to_retarget: list[str] | None = None,
     ) -> JsonObject:
-        return self._request(
+        response = self._transport.request(
             "POST",
             _api_path("questions", _uuid_path_id(question_id, "question_id"), "refactor"),
-            json_payload={
+            json={
                 "replacement": {
                     "text": replacement_text,
                     "question_type": replacement_question_type,
@@ -967,6 +967,16 @@ class LabTrackerAPIClient:
                 "note_ids_to_retarget": note_ids_to_retarget or [],
             },
         )
+        if response.status_code >= 400:
+            raise _api_error_from_response(response)
+        if response.status_code != 201:
+            raise LabTrackerAPIError(
+                "Did not receive a confirmed replacement.", code="invalid_response"
+            )
+        try:
+            return _response_json(response)
+        except LabTrackerAPIError as exc:
+            raise LabTrackerAPIError(str(exc), code="invalid_response") from exc
 
     def list_question_refactors(
         self,
