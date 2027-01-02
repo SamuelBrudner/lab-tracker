@@ -31,7 +31,11 @@ function installNotesRoute({ created, offline = { value: false }, reject = null 
         }
         const body = JSON.parse(request.init.body);
         created.push(body);
-        return apiResponse({ note_id: `note-${created.length}` }, 201);
+        return apiResponse({
+          note_id: `note-${created.length}`,
+          project_id: body.project_id,
+          client_capture_id: body.client_capture_id,
+        }, 201);
       },
     },
   ]);
@@ -343,16 +347,19 @@ describe("KioskCaptureCard", () => {
     );
   });
 
-  it("keeps a scan queued through a login page and syncs it on the next real response", async () => {
+  it.each([
+    ["a login page", () => new Response("<html>Sign in</html>", { headers: { "Content-Type": "text/html" } })],
+    ["another scan's receipt", () => apiResponse({
+      note_id: "other-note", project_id: PROJECT.project_id, client_capture_id: "other-scan",
+    }, 201)],
+  ])("keeps a scan queued through %s and syncs it on the next real response", async (_, badReply) => {
     const created = [];
     const offline = { value: true };
     installNotesRoute({ created, offline });
-    let login = true;
+    let confirmed = false;
     const queue = createUploadQueue({
       storage: createMemoryStorage(),
-      fetch: (...args) => login
-        ? new Response("<html>Sign in</html>", { headers: { "Content-Type": "text/html" } })
-        : globalThis.fetch(...args),
+      fetch: (...args) => confirmed ? globalThis.fetch(...args) : badReply(),
     });
     renderKiosk({ queue });
     scan("OFFLINE-1");
@@ -364,7 +371,7 @@ describe("KioskCaptureCard", () => {
     expect(screen.getByText(/OFFLINE-1 · Queued offline/)).toBeInTheDocument();
     expect(created).toHaveLength(0);
 
-    login = false;
+    confirmed = true;
     await act(async () => { await queue.drain(session); });
     expect(screen.getByText(/OFFLINE-1 · Synced/)).toBeInTheDocument();
     expect(created.map((note) => note.raw_content)).toEqual(["Bench scan: OFFLINE-1"]);

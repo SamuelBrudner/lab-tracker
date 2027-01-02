@@ -203,7 +203,11 @@ describe("Signed-in and local sessions", () => {
           method: "POST",
           response: (request) => {
             uploads.push(request);
-            return apiResponse({ note_id: "note-drained" }, 201);
+            return apiResponse({
+              note_id: "note-drained",
+              project_id: "project-1",
+              client_capture_id: "capture-offline",
+            }, 201);
           },
         },
         { match: projectsPath, response: apiResponse([]) },

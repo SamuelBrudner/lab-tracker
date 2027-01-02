@@ -50,6 +50,8 @@ class _RecordingTransport(httpx.BaseTransport):
 
     def handle_request(self, request: httpx.Request) -> httpx.Response:
         self.requests.append(request)
+        if request.method == "POST" and request.url.path.endswith(("/goals", "/links")):
+            return httpx.Response(201, json={"data": {"ok": True}})
         data = [] if request.url.path.endswith("/goals") else {"ok": True}
         return httpx.Response(200, json={"data": data, "meta": {}})
 

@@ -503,11 +503,17 @@ lab-tracker backup --to /path/to/off-machine-or-synced-backups
 ```
 
 Each database path has its own backup history, even when two checkouts use
-the same database name. `--keep` counts new snapshots for that path. Older
+the same database name. `--keep` counts new snapshots for that path.
+Overlapping backups may leave extra copies until the next backup. Older
 snapshots without a source identifier stay on disk until you remove them.
 You can still restore them. Restore rejects empty files and databases without
 tables, even with `--force`. You can restore a finished, standalone backup
 from read-only storage. Keep the destination writable.
+
+On macOS and Linux, new snapshots and restored databases start with
+owner-only access. This also applies when you replace an existing database.
+If another process holds an exclusive lock, the backup stops after a short
+wait and keeps earlier snapshots. Close the writer and retry the backup.
 
 Stop Lab Tracker and close other tools that have the destination database
 open before restoring. If a restore reports a remaining SQLite journal or

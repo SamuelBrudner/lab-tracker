@@ -136,12 +136,12 @@ def create_sqlite_backup(
     # The default backup directory is shared by all checkouts on this machine.
     source_key = hashlib.sha256(os.fsencode(os.path.normcase(source_path))).hexdigest()[:20]
     prefix = f"{source_path.stem}.backup-{source_key}-"
-    timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
-    backup_path = destination_dir / f"{prefix}{timestamp}.sqlite3"
     temp_path = destination_dir / f".backup-{uuid4().hex}.tmp"
     try:
         _copy_sqlite_database(source_path, temp_path)
         _assert_sqlite_integrity(temp_path)
+        timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+        backup_path = destination_dir / f"{prefix}{timestamp}.sqlite3"
         temp_path.replace(backup_path)
     except _EmptyDatabase as exc:
         if not skip_missing:
@@ -213,12 +213,24 @@ def _copy_sqlite_database(
     source_path: Path, destination_path: Path, *, snapshot: bool = False
 ) -> None:
     source_uri = _sqlite_ro_uri(source_path, snapshot=snapshot)
+    # The temporary file becomes the published snapshot or restored database.
+    # Restrict access before SQLite writes the first page.
+    destination_path.touch(mode=0o600, exist_ok=False)
     with (
         closing(sqlite3.connect(source_uri, uri=True)) as source,
         closing(sqlite3.connect(destination_path)) as destination,
         source,
         destination,
     ):
+        # backup() retries a busy source indefinitely. Take the read lock
+        # with SQLite's normal connection timeout and keep it through the copy.
+        source.execute("BEGIN")
+        try:
+            source.execute("PRAGMA schema_version").fetchone()
+        except sqlite3.OperationalError as exc:
+            raise BackupError(
+                f"Could not read {source_path}: {exc}. Close other writers and retry."
+            ) from exc
         source.backup(destination)
 
 
@@ -242,11 +254,13 @@ def _assert_sqlite_integrity(path: Path) -> None:
 def _prune_snapshots(current: Path, prefix: str, *, keep: int) -> list[Path]:
     # Legacy stem-only names cannot safely be assigned to a source. Leave them alone.
     pattern = re.compile(re.escape(prefix) + r"[0-9]{8}T[0-9]{12}Z\.sqlite3")
+    # Overlapping backups must never prune each other. Only retire older
+    # snapshots. The next run can collect any that finish out of order.
     snapshots = sorted(
         (
             path
             for path in current.parent.iterdir()
-            if path != current and pattern.fullmatch(path.name) and path.is_file()
+            if path.name < current.name and pattern.fullmatch(path.name) and path.is_file()
         ),
         reverse=True,
     )

@@ -212,15 +212,13 @@ def test_project_deletion_guard_uses_the_shared_project_scope() -> None:
     assert session.expire_count == 1
 
 
-def test_sqlite_dataset_file_locks_are_no_ops() -> None:
+def test_sqlite_file_and_project_guards_do_not_start_transactions() -> None:
     engine = create_engine("sqlite+pysqlite:///:memory:", future=True)
     try:
         with Session(engine) as session:
             repository = SQLAlchemyLabTrackerRepository(session)
 
             repository.lock_dataset_file_mutation(UUID(int=1), UUID(int=2))
-            repository.lock_dataset_deletion(UUID(int=1), UUID(int=2))
-            repository.lock_dataset_updates(UUID(int=1), [UUID(int=3), UUID(int=2)])
             repository.lock_project_deletion_guard(UUID(int=1))
             repository.lock_project_deletion(UUID(int=1))
 

@@ -105,7 +105,8 @@ class ExperimentService(BaseService):
             # Question deletion takes this same project-scoped lock. Re-read
             # afterward so the Experiment FK and the friendly delete guard
             # agree even when create and delete race.
-            repository.lock_project_question_dag(project_id)
+            repository.lock_project_references(project_id)
+            self.authorization.require_contributor(project_id, actor=actor)
             question = self.questions.get_question(primary_question_id)
             if question.project_id != project_id:
                 raise ValidationError("Primary question must belong to the same project.")

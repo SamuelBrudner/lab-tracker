@@ -47,25 +47,94 @@ def delivery(client, admin_auth_headers):
 @pytest.mark.parametrize(
     ("fields", "visible"),
     [
-        ({"label": "Analysis token=demo-secret"}, "Analysis"),
-        ({"error_text": "Authorization: Bearer demo-secret\nRetry at noon"}, "Retry at noon"),
-        ({"summary": "Source data\nX-Api-Key: demo-secret"}, "Source data"),
-        ({"summary": "Input https://host.example/qc?sig=demo-secret"}, "https://host.example/qc"),
-        ({"tags": ["control-group", "password=demo-secret"]}, "control-group"),
-        ({"metadata": {"db_password": "demo-secret", "model": "linear-fit"}}, "linear-fit"),
-        (
+        pytest.param({"label": "Analysis token=demo-secret"}, "Analysis", id="label"),
+        pytest.param(
+            {"error_text": "Authorization: Bearer demo-secret\nRetry at noon"},
+            "Retry at noon",
+            id="log-header",
+        ),
+        pytest.param(
+            {"summary": "Source data\nX-Api-Key: demo-secret"}, "Source data", id="summary-header"
+        ),
+        pytest.param(
+            {"summary": "Input https://host.example/qc?sig=demo-secret"},
+            "https://host.example/qc",
+            id="summary",
+        ),
+        pytest.param(
+            {"error_text": 'X-Api-Key: "demo-secret"\nFailed at stage 4'},
+            "Failed at stage 4",
+            id="quoted-header",
+        ),
+        pytest.param(
+            {"summary": 'Cookie: session="demo-secret"\nRetry complete'},
+            "Retry complete",
+            id="quoted-cookie",
+        ),
+        pytest.param(
+            {"summary": 'curl --token=demo-prefix"demo-secret" --silent'},
+            "--silent",
+            id="joined-flag",
+        ),
+        pytest.param(
+            {"summary": r"tool --api-key=demo-prefix\ demo-secret --score"},
+            "--score",
+            id="escaped-flag",
+        ),
+        pytest.param(
+            {"summary": r"DB_PASSWORD=demo-prefix\ demo-secret run.py"},
+            "run.py",
+            id="escaped-assignment",
+        ),
+        pytest.param(
+            {"summary": json.dumps({"password": 'demo-prefix" demo-secret', "fold": 4})},
+            '"fold": 4',
+            id="json-password",
+        ),
+        pytest.param(
+            {"summary": "config=api_key=demo-secret fold=4"}, "fold=4", id="nested-assignment"
+        ),
+        pytest.param(
+            {"summary": "https://example.org/?api%5Fkey=demo-secret&page=2"},
+            "page=2",
+            id="encoded-key",
+        ),
+        pytest.param(
+            {"summary": "https://example.org/?%73ig=demo-secret&page=3"},
+            "page=3",
+            id="encoded-signature",
+        ),
+        pytest.param(
+            {"summary": r'curl -H "Cookie: id=\"demo-secret\"" https://host.org'},
+            "host.org",
+            id="escaped-cookie",
+        ),
+        pytest.param(
+            {"summary": r"config={'password': 'demo-prefix\' demo-secret', 'fold': 4}"},
+            "'fold': 4",
+            id="escaped-single-quote",
+        ),
+        pytest.param(
+            {"summary": 'sh -c "train --token demo-secret --epochs=12"'},
+            "--epochs=12",
+            id="nested-flag",
+        ),
+        pytest.param(
+            {"summary": "curl -uuser:demo-secret https://host.org"}, "host.org", id="attached-user"
+        ),
+        pytest.param(
+            {"tags": ["control-group", "password=demo-secret"]}, "control-group", id="tags"
+        ),
+        pytest.param(
+            {"metadata": {"db_password": "demo-secret", "model": "linear-fit"}},
+            "linear-fit",
+            id="engine-fields",
+        ),
+        pytest.param(
             {"inputs": [{"uri": "https://host.example/raw", "title": "counts?token=demo-secret"}]},
             "counts",
+            id="pointer-title",
         ),
-    ],
-    ids=[
-        "label",
-        "log-header",
-        "summary-header",
-        "summary",
-        "tags",
-        "engine-fields",
-        "pointer-title",
     ],
 )
 def test_reviewer_context_does_not_publish_credentials(delivery, fields, visible):
@@ -77,8 +146,10 @@ def test_reviewer_context_does_not_publish_credentials(delivery, fields, visible
     assert "qc-7" in body
     rendered = body + json.dumps(note["metadata"])
     assert visible in rendered
-    assert "demo-secret" not in rendered
-    assert "demo-secret" not in Path(result["event_path"]).read_text(encoding="utf-8")
+    queued = Path(result["event_path"]).read_text(encoding="utf-8")
+    for text in (rendered, queued):
+        assert "demo-secret" not in text
+        assert "demo-prefix" not in text
 
 
 def test_repeat_report_during_outage_does_not_claim_a_saved_note_is_pending(delivery, capsys):

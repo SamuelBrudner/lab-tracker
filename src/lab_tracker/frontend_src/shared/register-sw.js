@@ -223,10 +223,13 @@ export function installOfflineRetry({
   if (!queue || typeof window === "undefined") {
     return () => {};
   }
+  let active = true;
   const drain = () => {
     queue
       .drain(readSession(getSession))
-      .then((result) => surfaceDroppedUploads(result, onDropped))
+      .then((result) => {
+        if (active) surfaceDroppedUploads(result, onDropped);
+      })
       .catch((error) => {
         // Queued captures stay queued for the next retry; make the failure
         // visible rather than silently holding them.
@@ -237,5 +240,8 @@ export function installOfflineRetry({
   window.addEventListener("online", drain);
   // Drain at boot too, in case the app was relaunched after going offline.
   drain();
-  return () => window.removeEventListener("online", drain);
+  return () => {
+    active = false;
+    window.removeEventListener("online", drain);
+  };
 }

@@ -20,6 +20,7 @@ from lab_tracker.mcp_api_client import (
     lab_tracker_unavailable,
 )
 from lab_tracker.mcp_evidence_bundle import record_evidence_bundle
+from lab_tracker.mcp_tools.goals import checked_goal, checked_link, goal_recovery
 from lab_tracker.mcp_tools.hints import next_action, with_next_action
 from lab_tracker_client.connection_diagnostics import connection_error_metadata
 
@@ -394,9 +395,10 @@ def lab_tracker_create_goal(
     Only when the user asks; this commits a canonical record immediately. Pass
     origin="ai_executed" when you authored the record.
     """
-    return _write_tool(
+    result = _write_tool(
         "lab_tracker_create_goal",
-        lambda client: client.create_goal(
+        lambda client: checked_goal(
+            client.create_goal,
             project_id=project_id,
             goal_type=goal_type,
             title=title,
@@ -412,6 +414,7 @@ def lab_tracker_create_goal(
             "Link existing questions or evidence nodes that advance this goal.",
         ),
     )
+    return goal_recovery(result, project_id=project_id)
 
 
 def lab_tracker_update_goal(
@@ -432,9 +435,10 @@ def lab_tracker_update_goal(
     user explicitly asks; confirm before overwriting. Set a clear flag to remove the
     corresponding nullable value; omitted values are left unchanged.
     """
-    return _write_tool(
+    result = _write_tool(
         "lab_tracker_update_goal",
-        lambda client: client.update_goal(
+        lambda client: checked_goal(
+            client.update_goal,
             goal_id=goal_id,
             goal_type=goal_type,
             title=title,
@@ -451,6 +455,7 @@ def lab_tracker_update_goal(
             "After changing goal state, re-rank open questions on active goals.",
         ),
     )
+    return goal_recovery(result, goal_id=goal_id)
 
 
 def lab_tracker_link_node_to_goal(
@@ -465,9 +470,10 @@ def lab_tracker_link_node_to_goal(
 
     Omit link_status to keep any prior decision. New links start as candidates.
     """
-    return _write_tool(
+    result = _write_tool(
         "lab_tracker_link_node_to_goal",
-        lambda client: client.link_node_to_goal(
+        lambda client: checked_link(
+            client.link_node_to_goal,
             goal_id=goal_id,
             entity_type=entity_type,
             entity_id=entity_id,
@@ -480,6 +486,7 @@ def lab_tracker_link_node_to_goal(
             "Use goal links to rank the next open questions.",
         ),
     )
+    return goal_recovery(result, goal_id=goal_id)
 
 
 def lab_tracker_upload_visualization_file(

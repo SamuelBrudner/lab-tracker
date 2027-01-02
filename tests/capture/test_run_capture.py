@@ -273,6 +273,42 @@ def test_the_cli_requires_a_command(capfd: pytest.CaptureFixture[str]) -> None:
     assert "a command is required" in capfd.readouterr().err
 
 
+@pytest.mark.parametrize(
+    "argument",
+    [
+        "--api-key=demo-prefix demo-secret",
+        'DB_PASSWORD=demo-prefix"demo-secret',
+        "trainer.token=demo-prefix demo-secret",
+    ],
+    ids=["flag", "environment", "setting"],
+)
+def test_cli_preserves_the_child_argument_but_removes_the_entire_credential_from_the_note(
+    tmp_path, monkeypatch, client, admin_auth_headers, argument
+):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("LAB_TRACKER_CONFIG_DIR", str(tmp_path / "config"))
+    (tmp_path / "fit.py").write_text(
+        "import sys\nfrom pathlib import Path\nPath('received').write_text(sys.argv[1])"
+    )
+    with cli_tracker(client, admin_auth_headers, monkeypatch) as tracker:
+        project = tracker.get_or_create_project(name="Private run").id
+        args = ["run", "--project", project, "--no-drain", "--", sys.executable, "fit.py"]
+        with pytest.raises(SystemExit) as exited:
+            lt_cli.main([*args, argument, "--epochs=12"])
+        assert exited.value.code == 0
+        assert (tmp_path / "received").read_text() == argument
+        [event] = (tmp_path / ".lab-tracker" / "outbox" / "watch").glob("*.json")
+        queued = event.read_text()
+        lt_cli.main(["outbox", "sync"])
+        [note] = tracker.list_notes(project_id=project)
+
+    body = download_note(client, admin_auth_headers, note).decode()
+    for content in (queued, body, json.dumps(note["metadata"])):
+        assert "demo-secret" not in content
+        assert "demo-prefix" not in content
+        assert "--epochs=12" in content
+
+
 def test_cli_run_reports_the_generated_file_after_sync(
     tmp_path, monkeypatch, client, admin_auth_headers
 ):

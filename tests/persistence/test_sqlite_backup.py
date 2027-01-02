@@ -3,8 +3,12 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
+import subprocess
+import sys
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from pathlib import Path
+from threading import Barrier
 
 import pytest
 
@@ -125,6 +129,36 @@ def test_retention_keeps_each_sources_latest_snapshot(tmp_path: Path, other_name
     assert _read_values(legacy) == ["legacy"]
 
 
+@pytest.mark.parametrize("keep", [1, 2])
+def test_overlapping_backups_leave_recoverable_snapshots(tmp_path, keep):
+    source = tmp_path / "lab.db"
+    folder = tmp_path / "backups"
+    _write_example_database(source, "saved row")
+    url = _sqlite_url(source)
+    start = Barrier(4, timeout=10)
+
+    def save():
+        start.wait()
+        return create_sqlite_backup(url, backup_dir=folder, keep=keep).backup_path
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        requests = [pool.submit(save) for _ in range(4)]
+        saved = {request.result() for request in requests}
+
+    remaining = set(folder.iterdir())
+    assert len(remaining) >= keep
+    assert remaining <= saved
+    for snapshot in remaining:
+        target = tmp_path / "recovered.db"
+        restore_sqlite_backup(snapshot, _sqlite_url(target), force=True)
+        assert _read_values(target) == ["saved row"]
+
+    # A later backup with no competing writers returns to the requested count.
+    latest = create_sqlite_backup(url, backup_dir=folder, keep=keep).backup_path
+    assert latest in set(folder.iterdir())
+    assert len(list(folder.iterdir())) == keep
+
+
 def test_backup_cli_keeps_the_two_most_recent_snapshots(tmp_path, capsys):
     source = tmp_path / "live.db"
     destination = tmp_path / "backups"
@@ -147,6 +181,72 @@ def test_backup_cli_keeps_the_two_most_recent_snapshots(tmp_path, capsys):
         assert _read_values(snapshot) == [value]
 
     assert sorted(_read_values(path) for path in destination.iterdir()) == [["second"], ["third"]]
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX file permissions")
+@pytest.mark.parametrize("operation", ["backup", "restore", "overwrite"])
+def test_private_database_stays_private_in_a_shared_folder(tmp_path, operation):
+    source = tmp_path / "private.db"
+    _write_example_database(source, "private row")
+    source.chmod(0o600)
+    target = tmp_path / "restored.db"
+    if operation == "overwrite":
+        _write_example_database(target, "old row")
+        target.chmod(0o600)
+
+    previous = os.umask(0o022)
+    try:
+        if operation == "backup":
+            saved = create_sqlite_backup(_sqlite_url(source), backup_dir=tmp_path).backup_path
+        else:
+            saved = restore_sqlite_backup(
+                source, _sqlite_url(target), force=operation == "overwrite"
+            ).restored_path
+    finally:
+        os.umask(previous)
+
+    assert saved is not None
+    assert _read_values(saved) == ["private row"]
+    assert saved.stat().st_mode & 0o077 == 0
+    assert source.stat().st_mode & 0o077 == 0
+
+
+@pytest.mark.slow
+def test_busy_backup_exits_and_keeps_the_previous_snapshot_until_retry(tmp_path):
+    source = tmp_path / "live.db"
+    folder = tmp_path / "snapshots"
+    _write_example_database(source, "first")
+    url = _sqlite_url(source)
+    previous = create_sqlite_backup(url, backup_dir=folder, keep=1).backup_path
+    assert previous is not None
+    command = [
+        sys.executable,
+        "-m",
+        "lab_tracker",
+        "backup",
+        "--database-url",
+        url,
+        "--to",
+        str(folder),
+        "--keep",
+        "1",
+    ]
+
+    with closing(sqlite3.connect(source)) as writer:
+        writer.execute("BEGIN EXCLUSIVE")
+        writer.execute("UPDATE example SET value = 'second'")
+        failed = subprocess.run(command, capture_output=True, text=True, timeout=20)
+        assert failed.returncode == 1
+        assert "locked" in failed.stderr.lower() and "retry" in failed.stderr.lower()
+        assert "Traceback" not in failed.stderr
+        assert list(folder.iterdir()) == [previous]
+        assert _read_values(previous) == ["first"]
+        writer.commit()
+
+    retried = subprocess.run(command, capture_output=True, text=True, timeout=20, check=True)
+    current = Path(json.loads(retried.stdout)["backup_path"])
+    assert list(folder.iterdir()) == [current]
+    assert _read_values(current) == ["second"]
 
 
 def test_empty_source_cannot_displace_a_good_backup(tmp_path: Path) -> None:

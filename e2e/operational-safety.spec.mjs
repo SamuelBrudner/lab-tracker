@@ -1,7 +1,7 @@
 import { expect, test } from "@playwright/test";
 
 import { authEnabledBaseURL } from "../playwright.config.mjs";
-import { OWNER as OWNER_A, registerOrLogin, responseData, responsePath, signIn } from "./auth.mjs";
+import { OWNER as OWNER_A, registerOrLogin, responseData, responsePath, signIn, waitForPost } from "./auth.mjs";
 
 const DRAFT_A_ID = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
 const DRAFT_B_ID = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
@@ -133,6 +133,74 @@ function expectQueuedCaptureWithoutCredentials(records, { accessToken, ownerId }
   expect(JSON.stringify(records)).not.toContain(accessToken);
 }
 
+async function queuePhoto(page, projectId) {
+  await page.getByRole("region", { name: "Upload details" })
+    .getByRole("combobox", { name: "Project", exact: true })
+    .selectOption(projectId);
+  const capture = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=", "base64");
+  await page.getByLabel("Photo file").setInputFiles({
+    buffer: capture,
+    mimeType: "image/png",
+    name: "owned-capture.png",
+  });
+  await page.getByRole("button", { name: "Save capture" }).click();
+
+  await expect(
+    page.getByText("Capture queued — will upload when you're back online.", {
+      exact: true,
+    })
+  ).toBeVisible();
+  await expect(
+    page.getByText("1 capture queued offline", { exact: true })
+  ).toBeVisible();
+  return capture;
+}
+
+test("an offline photo survives a mismatched confirmation and replays once after reload", async ({
+  page, request,
+}) => {
+  const owner = await registerOrLogin(request, OWNER_A);
+  const project = await createOwnerProject(request, owner);
+  await page.goto(`${authEnabledBaseURL}/app/capture`);
+  await signIn(page, OWNER_A);
+
+  const endpoint = "/notes/upload-file";
+  await page.route("**" + endpoint, route => route.abort("internetdisconnected"), { times: 1 });
+  const photo = await queuePhoto(page, project.project_id);
+  let saved;
+  await page.route("**" + endpoint, async route => {
+    const response = await route.fetch();
+    saved = await responseData(response);
+    await route.fulfill({
+      response,
+      json: { data: { ...saved, client_capture_id: "another-capture" } },
+    });
+  }, { times: 1 });
+  const first = waitForPost(page, endpoint);
+  await page.evaluate(() => window.dispatchEvent(new Event("online")));
+  const receipt = await first;
+  expect(receipt.status()).toBe(201);
+  expect((await responseData(receipt)).client_capture_id).toBe("another-capture");
+
+  // The server already has the original. Reloading must find the same
+  // note and retire the queued photo only after its identity is confirmed.
+  const replay = waitForPost(page, endpoint);
+  await page.reload();
+  const response = await replay;
+  expect(response.status()).toBe(200);
+  expect(await responseData(response)).toMatchObject({
+    note_id: saved.note_id,
+    project_id: project.project_id,
+    client_capture_id: saved.client_capture_id,
+  });
+  await expect(page.getByText("1 capture queued offline", { exact: true })).toHaveCount(0);
+  const raw = await request.get(`${authEnabledBaseURL}/notes/${saved.note_id}/raw`, {
+    headers: { Authorization: `Bearer ${owner.access_token}` },
+  });
+  expect(raw.status()).toBe(200);
+  expect(await raw.body()).toEqual(photo);
+});
+
 test("an offline capture can only drain under its owner's live session", async ({
   page,
   request: apiRequest,
@@ -152,26 +220,7 @@ test("an offline capture can only drain under its owner's live session", async (
 
   await page.goto(`${authEnabledBaseURL}/app/capture`);
   const browserOwnerA = await signIn(page, OWNER_A);
-  await page
-    .locator(".capture-context-fields select")
-    .first()
-    .selectOption(project.project_id);
-  const capture = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=", "base64");
-  await page.getByLabel("Photo file").setInputFiles({
-    buffer: capture,
-    mimeType: "image/png",
-    name: "owned-capture.png",
-  });
-  await page.getByRole("button", { name: "Save capture" }).click();
-
-  await expect(
-    page.getByText("Capture queued — will upload when you're back online.", {
-      exact: true,
-    })
-  ).toBeVisible();
-  await expect(
-    page.getByText("1 capture queued offline", { exact: true })
-  ).toBeVisible();
+  const capture = await queuePhoto(page, project.project_id);
   const initiallyQueuedRecords = await pendingUploads(page);
   expectQueuedCaptureWithoutCredentials(initiallyQueuedRecords, {
     accessToken: browserOwnerA.access_token,

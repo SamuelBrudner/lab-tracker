@@ -46,7 +46,7 @@ import re
 from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
-from urllib.parse import quote, quote_plus
+from urllib.parse import quote, quote_plus, unquote
 
 from lab_tracker.provider_error_redaction import REDACTED
 
@@ -151,6 +151,7 @@ def looks_secret_name(name: str) -> bool:
 
 
 def _looks_secret_query_key(name: str) -> bool:
+    name = unquote(name)
     return looks_secret_name(name) or name.lower() in _SECRET_QUERY_KEYS
 
 
@@ -164,38 +165,38 @@ _PRIVATE_KEY = re.compile(
 _URL = re.compile(r"\b(?P<scheme>[A-Za-z][A-Za-z0-9+.-]*)://(?P<rest>[^\s'\"<>`]+)")
 _SSH_SCHEMES = frozenset({"ssh", "git+ssh", "ssh+git"})
 # ``?key=value`` / ``&key=value`` anywhere (inside or outside a URL).
-_QUERY_PAIR = re.compile(r"(?P<sep>[?&;])(?P<key>[A-Za-z0-9_.\-]+)=(?P<value>[^&#\s\"'<>;]*)")
+_QUERY_KEY = r"(?:[A-Za-z0-9_.\-]|%[0-9a-fA-F]{2})+"
+_QUERY_PAIR = re.compile(rf"(?P<sep>[?&;])(?P<key>{_QUERY_KEY})=(?P<value>[^&#\s\"'<>;]*)")
 _ENCODED_QUERY_PAIR = re.compile(
-    r"(?P<sep>%3[fF]|%26)(?P<key>[A-Za-z0-9_.\-]+)(?P<eq>=|%3[dD])(?P<value>.*?)(?=%26|[\s\"'<>&]|$)"
+    rf"(?P<sep>%3[fF]|%26)(?P<key>{_QUERY_KEY}?)(?P<eq>=|%3[dD])(?P<value>.*?)(?=%26|[\s\"'<>&]|$)"
 )
-# Credential headers: the whole value to the end of the line (or a quote).
+_QUOTED = r"""(?:"(?:\\[^\n]|[^"\\\n])*"|'(?:\\[^\n]|[^'\\\n])*')"""
+# Headers may have quoted values within them. Stop at a surrounding shell
+# quote so the URL or other options after the header remain visible.
 _HEADER = re.compile(
-    r"(?<![\w-])(?P<name>proxy-authorization|authorization|set-cookie|cookie|x-goog-api-key"
+    r"(?<![\w-])(?P<outer>['\"])?"
+    r"(?P<name>proxy-authorization|authorization|set-cookie|cookie|x-goog-api-key"
     r"|x-api-key|api-key|private-token|x-vault-token|x-auth-token|x-amz-security-token)"
-    r"(?P<sep>[ \t]*:[ \t]*)(?P<value>[^\r\n'\"]+)",
+    rf"(?P<sep>[ \t]*:[ \t]*)(?P<value>(?:\\[^\r\n]|[^\r\n'\"\\]|(?!(?P=outer)){_QUOTED})+)",
     re.IGNORECASE,
 )
 _BEARER = re.compile(rf"\b(?P<scheme>Bearer)\s+{_NOT_REDACTED}[A-Za-z0-9._~+/=-]{{8,}}", re.I)
 # Shell arguments can include quotes around all or part of a password.
 # Stay on one line so a malformed command cannot hide the following log.
-_SHELL_WORD = r"""(?:"(?:\\[^\n]|[^"\\\n])*"|'[^'\n]*'|\\[^\n]|[^\s"'\\])+"""
+_SHELL_WORD = rf"""(?:{_QUOTED}|\\[^\n]|[^\s"'\\])+"""
 _USER_PASSWORD = re.compile(
-    r"(?<![\w-])(?P<flag>-u|--user)(?P<sep>[ \t]+|=)"
+    r"(?<![\w-])(?P<flag>(?:-u|--user)(?:[ \t]+|=)|-u(?=[\w.@+-]+:(?!//)))"
     rf"(?P<value>{_SHELL_WORD})"
 )
-_QUOTED_OR_BARE = r"(?:\"[^\"\n]*\"|'[^'\n]*'|[^\s\"']+)"
 # ``--name=value`` or ``--name value`` (a value never starts with ``-``).
-_FLAG = re.compile(
-    r"(?<![\w-])(?P<flag>--?(?P<name>[A-Za-z][A-Za-z0-9_.-]*))"
-    rf"(?:(?P<eq>=){_NOT_REDACTED}(?P<value_eq>{_QUOTED_OR_BARE})"
-    rf"|(?P<ws>[ \t]+)(?!-){_NOT_REDACTED}(?P<value_ws>{_QUOTED_OR_BARE}))"
-)
+_FLAG = re.compile(r"(?<![\w-])--?(?P<name>[A-Za-z][A-Za-z0-9_.-]*)(?:=|[ \t]+(?!-))")
+_FLAG_VALUE = re.compile(_NOT_REDACTED + _SHELL_WORD)
 # ``name=value``, ``name: value``, ``"name": "value"``.
 _ASSIGNMENT = re.compile(
-    r"(?<![\w.\-/])(?P<q1>[\"']?)(?P<name>[A-Za-z_][A-Za-z0-9_.-]*)(?P<q2>[\"']?)"
-    rf"(?P<sep>[ \t]*[=:][ \t]*){_NOT_REDACTED}"
-    r"(?P<value>\"[^\"\n]*\"|'[^'\n]*'|[^\s,;\"'}\])]+)"
+    r"(?<![\w.\-/])[\"']?(?P<name>[A-Za-z_][A-Za-z0-9_.-]*)[\"']?[ \t]*[=:][ \t]*"
 )
+_ASSIGNMENT_VALUE = re.compile(rf"""{_NOT_REDACTED}(?:{_QUOTED}|\\[^\n]|[^\s,;"'\\}}\])])+""")
+_INLINE_ARGUMENT = re.compile(r"(?:--?|\+{1,2})?(?P<name>[A-Za-z_][A-Za-z0-9_.-]*)=")
 # Password flags that are only unambiguous for these commands.
 _MYSQL_ATTACHED = re.compile(
     r"(?P<head>\b(?:mysql|mysqladmin|mysqldump|mariadb)\b[^\n;|&]*?[ \t]-p)"
@@ -233,16 +234,24 @@ def redact_capture_text(text: str, *, secrets: tuple[str, ...] = ()) -> str:
     cleaned = _replace_literals(text, _known_secrets(secrets))
     cleaned = _PRIVATE_KEY.sub(REDACTED, cleaned)
     cleaned = _URL.sub(_redact_url, cleaned)
-    cleaned = _HEADER.sub(lambda m: f"{m['name']}{m['sep']}{REDACTED}", cleaned)
+    cleaned = _HEADER.sub(_redact_header, cleaned)
     cleaned = _BEARER.sub(lambda m: f"{m['scheme']} {REDACTED}", cleaned)
     cleaned = _USER_PASSWORD.sub(_redact_user_password, cleaned)
     for pattern in (_MYSQL_ATTACHED, _SSHPASS, _DOCKER_LOGIN):
         cleaned = pattern.sub(lambda m: f"{m['head']}{REDACTED}", cleaned)
     # Query pairs before assignments, so ``?api_key=x&page=2`` keeps ``&page=2``.
     cleaned = _redact_query(cleaned)
-    cleaned = _FLAG.sub(_redact_flag, cleaned)
-    cleaned = _ASSIGNMENT.sub(_redact_assignment, cleaned)
+    cleaned = _redact_fields(cleaned, _FLAG, _FLAG_VALUE)
+    cleaned = _redact_fields(cleaned, _ASSIGNMENT, _ASSIGNMENT_VALUE)
     return _TOKEN_SHAPES.sub(REDACTED, cleaned)
+
+
+def _redact_header(match: re.Match[str]) -> str:
+    # The outbox adds a space before punctuation when checking a masked
+    # value again. Keep that spacing so a clean report can still sync.
+    if match["value"].rstrip() == REDACTED:
+        return match[0]
+    return f"{match['outer'] or ''}{match['name']}{match['sep']}{REDACTED}"
 
 
 def _redact_user_password(match: re.Match[str]) -> str:
@@ -250,7 +259,7 @@ def _redact_user_password(match: re.Match[str]) -> str:
     if not colon:
         return match.group(0)
     login = login.strip("'\"")
-    return f"{match['flag']}{match['sep']}{login}:{REDACTED}"
+    return f"{match['flag']}{login}:{REDACTED}"
 
 
 def _known_secrets(extra: Iterable[str]) -> list[str]:
@@ -304,18 +313,20 @@ def _redact_query(text: str) -> str:
     )
 
 
-def _redact_flag(match: re.Match[str]) -> str:
-    if not looks_secret_name(match["name"]):
-        return match.group(0)
-    if match["eq"]:
-        return f"{match['flag']}={REDACTED}"
-    return f"{match['flag']}{match['ws']}{REDACTED}"
-
-
-def _redact_assignment(match: re.Match[str]) -> str:
-    if not looks_secret_name(match["name"]):
-        return match.group(0)
-    return f"{match['q1']}{match['name']}{match['q2']}{match['sep']}{REDACTED}"
+def _redact_fields(text: str, names: re.Pattern[str], values: re.Pattern[str]) -> str:
+    # Consume values only for secret names. Otherwise a wrapper such as
+    # config=api_key=... or sh -c "train --token ..." can hide a credential.
+    parts: list[str] = []
+    end = 0
+    for field in names.finditer(text):
+        if field.start() < end or not looks_secret_name(field["name"]):
+            continue
+        value = values.match(text, field.end())
+        if value:
+            parts.extend((text[end : field.end()], REDACTED))
+            end = value.end()
+    parts.append(text[end:])
+    return "".join(parts)
 
 
 def redact_artifact(value: Mapping[str, Any]) -> dict[str, Any]:
@@ -385,7 +396,7 @@ def redact_argv(argv: Sequence[str]) -> list[str]:
                 continue
         if index > 0 and text in _USER_FLAGS:
             pending = "user"
-        elif index > 0 and text.startswith(("--user=", "-u=")) and ":" in text:
+        elif index > 0 and ":" in text and _USER_PASSWORD.match(text):
             # The shell has already removed quotes. The password may contain spaces.
             text = f"{text.partition(':')[0]}:{REDACTED}"
         elif password_program and index > 0 and text.startswith("-p") and text[2:3] != "-":
@@ -394,8 +405,13 @@ def redact_argv(argv: Sequence[str]) -> list[str]:
             elif short_password:
                 pending = "value"
         else:
+            # The shell already removed quoting. Spaces and delimiters inside
+            # this argument still belong to the password.
+            inline = _INLINE_ARGUMENT.match(text)
             option = _option_name(text)
-            if option is not None and not option[1] and looks_secret_name(option[0]):
+            if inline and looks_secret_name(inline["name"]):
+                text = inline[0] + REDACTED
+            elif option is not None and not option[1] and looks_secret_name(option[0]):
                 pending = "value"
         redacted.append(redact_capture_text(text))
     return redacted

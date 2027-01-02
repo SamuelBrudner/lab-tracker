@@ -362,6 +362,30 @@ describe("installOfflineRetry", () => {
     cleanup();
   });
 
+  it("leaves the next account free of late upload failure notices", async () => {
+    const first = Promise.withResolvers();
+    const notices = [];
+    const onDropped = dropped => notices.push(droppedUploadsMessage(dropped));
+    const signOut = installOfflineRetry({
+      getSession: () => ({ token: "one", ownerId: "first-user" }),
+      queue: { drain: () => first.promise },
+      onDropped,
+    });
+    signOut();
+    const cleanup = installOfflineRetry({
+      getSession: () => ({ token: "two", ownerId: "next-user" }),
+      queue: { drain: async () => ({ dropped: [] }) },
+      onDropped,
+    });
+    try {
+      first.resolve({ dropped: [{ rejectedStatus: 422 }] });
+      await first.promise;
+      expect(notices).toEqual([]);
+    } finally {
+      cleanup();
+    }
+  });
+
   it("logs a failed drain instead of swallowing it", async () => {
     const failure = new TypeError("drain exploded");
     const queue = { drain: vi.fn(async () => Promise.reject(failure)) };

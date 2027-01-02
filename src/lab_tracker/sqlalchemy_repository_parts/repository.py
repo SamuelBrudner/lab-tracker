@@ -399,6 +399,18 @@ class SQLAlchemyLabTrackerRepository:
             )
         self._session.expire_all()
 
+    def _reserve_sqlite_writer(self) -> None:
+        """Read lifecycle and membership state only after competing saves finish.
+
+        With legacy pysqlite transaction control, a SELECT alone does not
+        reserve the writer slot. Even an UPDATE matching no rows reserves it
+        until commit. Reload any objects read while checking access earlier.
+        """
+
+        self._session.flush()
+        self._session.execute(text("UPDATE projects SET project_id = project_id WHERE 0"))
+        self._session.expire_all()
+
     def lock_session_acquisition_state(self, session_id: UUID) -> None:
         """Hold one Session's acquisition-state lock until transaction completion.
 
@@ -407,12 +419,13 @@ class SQLAlchemyLabTrackerRepository:
         future multi-Session commands must acquire these locks in sorted UUID
         order before Experiment or Dataset/file locks.
 
-        SQLite remains a supported single-process development backend, where
-        this deliberately has no effect. PostgreSQL may wait for a competing
-        transaction, so expire the identity map before callers re-read state.
+        Both backends refresh loaded state after waiting for another writer.
         """
 
-        if self._session.get_bind().dialect.name != "postgresql":
+        dialect = self._session.get_bind().dialect.name
+        if dialect == "sqlite":
+            self._reserve_sqlite_writer()
+        if dialect != "postgresql":
             return
         self._session.execute(
             text("SELECT pg_advisory_xact_lock(:lock_key)"),
@@ -429,10 +442,12 @@ class SQLAlchemyLabTrackerRepository:
         """
 
         ordered_experiment_ids = sorted(set(experiment_ids), key=str)
-        if (
-            not ordered_experiment_ids
-            or self._session.get_bind().dialect.name != "postgresql"
-        ):
+        if not ordered_experiment_ids:
+            return
+        dialect = self._session.get_bind().dialect.name
+        if dialect == "sqlite":
+            self._reserve_sqlite_writer()
+        if dialect != "postgresql":
             return
         for experiment_id in ordered_experiment_ids:
             self._session.execute(
@@ -498,6 +513,9 @@ class SQLAlchemyLabTrackerRepository:
 
         ordered_dataset_ids = sorted(set(dataset_ids), key=str)
         if not ordered_dataset_ids:
+            return
+        if self._session.get_bind().dialect.name == "sqlite":
+            self._reserve_sqlite_writer()
             return
         self._lock_dataset_file_scopes(
             (

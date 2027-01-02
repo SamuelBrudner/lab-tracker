@@ -21,6 +21,12 @@ function makeFile(name = "snap.jpg", content = "image-bytes", type = "image/jpeg
   return new File([content], name, { type });
 }
 
+function savedCapture(_path, { body }) {
+  const { project_id, client_capture_id } =
+    typeof body === "string" ? JSON.parse(body) : Object.fromEntries(body);
+  return apiResponse({ note_id: "saved", project_id, client_capture_id }, 201);
+}
+
 // Enqueue an owned job (jobs never carry a token; identity is the owner id).
 function enqueueOwned(queue, { fields = { project_id: "proj-a" }, ...rest } = {}) {
   return queue.enqueue({
@@ -121,7 +127,7 @@ describe("createUploadQueue", () => {
 
   it("queues a JSON text capture and replays it as a JSON POST under the live token", async () => {
     const storage = createMemoryStorage();
-    const fetchImpl = vi.fn(async () => apiResponse({ note_id: "saved" }, 201));
+    const fetchImpl = vi.fn(savedCapture);
     const queue = createUploadQueue({
       storage,
       fetch: fetchImpl,
@@ -188,7 +194,7 @@ describe("createUploadQueue", () => {
 
   it("uploads queued items on drain and forwards all fields", async () => {
     const storage = createMemoryStorage();
-    const fetchImpl = vi.fn(async () => apiResponse({ note_id: "saved" }, 201));
+    const fetchImpl = vi.fn(savedCapture);
     const queue = createUploadQueue({
       storage,
       fetch: fetchImpl,
@@ -230,7 +236,7 @@ describe("createUploadQueue", () => {
     const composedAt = "2023-11-14T22:13:20.000Z";
     const drainedAt = Date.parse("2023-11-15T09:00:00.000Z");
     const storage = createMemoryStorage();
-    const fetchImpl = vi.fn(async () => apiResponse({ note_id: "saved" }, 201));
+    const fetchImpl = vi.fn(savedCapture);
     const queue = createUploadQueue({ storage, fetch: fetchImpl, now: () => drainedAt });
 
     await enqueueOwned(queue, {
@@ -252,7 +258,7 @@ describe("createUploadQueue", () => {
 
   it("uses only the live drain token, never a value stored with the job", async () => {
     const storage = createMemoryStorage();
-    const fetchImpl = vi.fn(async () => apiResponse({ note_id: "saved" }, 201));
+    const fetchImpl = vi.fn(savedCapture);
     const queue = createUploadQueue({ storage, fetch: fetchImpl });
 
     await enqueueOwned(queue);
@@ -266,7 +272,7 @@ describe("createUploadQueue", () => {
     const fetchImpl = vi
       .fn()
       .mockRejectedValueOnce(new Error("offline"))
-      .mockResolvedValueOnce(apiResponse({ note_id: "saved" }, 201));
+      .mockImplementationOnce(savedCapture);
     const queue = createUploadQueue({
       storage,
       fetch: fetchImpl,
@@ -304,7 +310,7 @@ describe("createUploadQueue", () => {
         storage: createMemoryStorage(),
         fetch: async (_path, { body }) => {
           received.push(body.get("client_capture_id"));
-          return apiResponse(confirmed ? { note_id: "saved" } : {}, 200);
+          return confirmed ? savedCapture(_path, { body }) : apiResponse({}, 200);
         },
       });
       await enqueueOwned(queue, { endpoint });
@@ -319,9 +325,110 @@ describe("createUploadQueue", () => {
     }
   );
 
+  it.each([
+    ["a different project", { project_id: "proj-b" }],
+    ["a different owner", { created_by_user_id: "someone-else" }],
+    ["a different capture", { client_capture_id: "other" }],
+    ["a missing capture ID", { client_capture_id: null }],
+    ["a missing project", { project_id: null }],
+    ["a pending response", {}, 202],
+    ["a partial response", {}, 206],
+  ])("keeps the original photo through %s and accepts its later replay", async (_, patch, status = 201) => {
+    const received = [];
+    const queue = createUploadQueue({
+      storage: createMemoryStorage(),
+      fetch: async (_path, { body }) => {
+        const file = body.get("file");
+        received.push({
+          client_capture_id: body.get("client_capture_id"),
+          project_id: body.get("project_id"),
+          bytes: await readFileBytes(file),
+        });
+        const saved = { note_id: "saved", project_id: "proj-a", client_capture_id: "photo-1" };
+        return received.length === 1
+          ? apiResponse({ ...saved, ...patch }, status)
+          : apiResponse(saved, 200);
+      },
+    });
+    const file = makeFile();
+    await enqueueOwned(queue, {
+      file, fields: { project_id: "proj-a", client_capture_id: "photo-1" },
+    });
+    expect((await drainAsOwner(queue)).uploaded).toHaveLength(0);
+    expect(await queue.pendingCount()).toBe(1);
+    expect((await drainAsOwner(queue)).uploaded).toHaveLength(1);
+    expect(await queue.pendingCount()).toBe(0);
+    const original = {
+      bytes: await readFileBytes(file), client_capture_id: "photo-1", project_id: "proj-a",
+    };
+    expect(received).toEqual([original, original]);
+  });
+
+  it("stops starting uploads for the old account and resumes the new owner's queue", async () => {
+    const pending = Promise.withResolvers();
+    const started = Promise.withResolvers();
+    const delivered = [];
+    const queue = createUploadQueue({
+      storage: createMemoryStorage(),
+      fetch: async (_path, { body, headers }) => {
+        const note = JSON.parse(body);
+        delivered.push([headers.Authorization, note.raw_content]);
+        if (delivered.length === 1) {
+          started.resolve();
+          await pending.promise;
+        }
+        return apiResponse({ ...note, note_id: "note-" + delivered.length }, 201);
+      },
+    });
+    for (const [ownerId, text] of [[OWNER, "First"], [OWNER, "Second"], ["jo", "Jo's note"]]) {
+      await queue.enqueue({
+        ownerId, endpoint: TEXT_NOTE_PATH, json: { project_id: "proj-a", raw_content: text },
+      });
+    }
+    const first = drainAsOwner(queue, "first");
+    await started.promise;
+    const second = queue.drain({ token: "new", ownerId: "jo" });
+    pending.resolve();
+    await first;
+    expect((await second).uploaded.map(item => item.json.raw_content)).toEqual(["Jo's note"]);
+    expect(delivered).toEqual([["Bearer first", "First"], ["Bearer new", "Jo's note"]]);
+    expect(await queue.pendingCount()).toBe(1);
+    await drainAsOwner(queue, "returning");
+    expect(delivered.at(-1)).toEqual(["Bearer returning", "Second"]);
+    expect(await queue.pendingCount()).toBe(0);
+  });
+
+  it("delivers a capture queued during an earlier upload when asked to retry", async () => {
+    const started = Promise.withResolvers();
+    const pending = Promise.withResolvers();
+    const delivered = [];
+    const queue = createUploadQueue({
+      storage: createMemoryStorage(),
+      fetch: async (_path, { body }) => {
+        const note = JSON.parse(body);
+        delivered.push(note.raw_content);
+        started.resolve();
+        await pending.promise;
+        return apiResponse({ ...note, note_id: "note-" + delivered.length }, 201);
+      },
+    });
+    const add = raw_content => queue.enqueue({
+      ownerId: OWNER, endpoint: TEXT_NOTE_PATH, json: { project_id: "proj-a", raw_content },
+    });
+    await add("First");
+    const first = drainAsOwner(queue);
+    await started.promise;
+    await add("Later");
+    const second = drainAsOwner(queue);
+    pending.resolve();
+    await Promise.all([first, second]);
+    expect(delivered).toEqual(["First", "Later"]);
+    expect(await queue.pendingCount()).toBe(0);
+  });
+
   it("routes each item to its own endpoint", async () => {
     const storage = createMemoryStorage();
-    const fetchImpl = vi.fn(async () => apiResponse({ note_id: "saved" }, 201));
+    const fetchImpl = vi.fn(savedCapture);
     const queue = createUploadQueue({ storage, fetch: fetchImpl });
 
     await enqueueOwned(queue, { endpoint: UPLOAD_FILE_PATH, file: makeFile("full.jpg") });
@@ -440,7 +547,7 @@ describe("createUploadQueue", () => {
 
   it("does not drain any job without an active session (post-logout path)", async () => {
     const storage = createMemoryStorage();
-    const fetchImpl = vi.fn(async () => apiResponse({ note_id: "saved" }, 201));
+    const fetchImpl = vi.fn(savedCapture);
     const queue = createUploadQueue({ storage, fetch: fetchImpl });
 
     await enqueueOwned(queue);
@@ -455,7 +562,7 @@ describe("createUploadQueue", () => {
 
   it("drains owned jobs with no Authorization header when the server reports auth disabled", async () => {
     const storage = createMemoryStorage();
-    const fetchImpl = vi.fn(async () => apiResponse({ note_id: "saved" }, 201));
+    const fetchImpl = vi.fn(savedCapture);
     const queue = createUploadQueue({ storage, fetch: fetchImpl });
 
     await enqueueOwned(queue);
@@ -472,7 +579,7 @@ describe("createUploadQueue", () => {
 
   it("never sends a token when auth is disabled, even if one is supplied", async () => {
     const storage = createMemoryStorage();
-    const fetchImpl = vi.fn(async () => apiResponse({ note_id: "saved" }, 201));
+    const fetchImpl = vi.fn(savedCapture);
     const queue = createUploadQueue({ storage, fetch: fetchImpl });
 
     await enqueueOwned(queue);
@@ -483,7 +590,7 @@ describe("createUploadQueue", () => {
 
   it("keeps owner gating when auth is disabled", async () => {
     const storage = createMemoryStorage();
-    const fetchImpl = vi.fn(async () => apiResponse({ note_id: "saved" }, 201));
+    const fetchImpl = vi.fn(savedCapture);
     const queue = createUploadQueue({ storage, fetch: fetchImpl });
 
     await enqueueOwned(queue);
@@ -498,7 +605,7 @@ describe("createUploadQueue", () => {
 
   it("still requires a live token when auth is enabled", async () => {
     const storage = createMemoryStorage();
-    const fetchImpl = vi.fn(async () => apiResponse({ note_id: "saved" }, 201));
+    const fetchImpl = vi.fn(savedCapture);
     const queue = createUploadQueue({ storage, fetch: fetchImpl });
 
     await enqueueOwned(queue);
@@ -520,7 +627,7 @@ describe("createUploadQueue", () => {
 
   it("skips a job whose owner does not match the active session (account switch)", async () => {
     const storage = createMemoryStorage();
-    const fetchImpl = vi.fn(async () => apiResponse({ note_id: "saved" }, 201));
+    const fetchImpl = vi.fn(savedCapture);
     const queue = createUploadQueue({ storage, fetch: fetchImpl });
 
     await enqueueOwned(queue); // owned by OWNER
@@ -541,7 +648,7 @@ describe("createUploadQueue", () => {
 
   it("quarantines a legacy token-bearing job and strips its token, never sending it", async () => {
     const storage = createMemoryStorage();
-    const fetchImpl = vi.fn(async () => apiResponse({ note_id: "saved" }, 201));
+    const fetchImpl = vi.fn(savedCapture);
     const queue = createUploadQueue({ storage, fetch: fetchImpl });
     // A record from before owner binding: has a token, no ownerId.
     await storage.add({
@@ -567,7 +674,7 @@ describe("createUploadQueue", () => {
 
   it("notifies subscribers on enqueue and drain", async () => {
     const storage = createMemoryStorage();
-    const fetchImpl = vi.fn(async () => apiResponse({ note_id: "saved" }, 201));
+    const fetchImpl = vi.fn(savedCapture);
     const queue = createUploadQueue({ storage, fetch: fetchImpl });
 
     const listener = vi.fn();
@@ -608,7 +715,7 @@ describe("createUploadQueue", () => {
     }
     expect(fetchImpl).toHaveBeenCalledTimes(1);
 
-    resolveFetch(apiResponse({ note_id: "saved" }, 201));
+    resolveFetch(savedCapture(...fetchImpl.mock.calls[0]));
     const [firstResult, secondResult] = await Promise.all([firstDrain, secondDrain]);
 
     expect(firstResult.uploaded).toHaveLength(1);
