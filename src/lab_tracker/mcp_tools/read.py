@@ -26,6 +26,7 @@ from lab_tracker.mcp_api_client import (
     lab_tracker_unavailable,
     suppress_unverified_artifact_content,
 )
+from lab_tracker.mcp_tools.goals import checked_goal
 from lab_tracker.mcp_tools.hints import (
     check_project_scope,
     empty_decision_context_project_id,
@@ -649,7 +650,7 @@ def lab_tracker_get_goal(goal_id: str) -> JsonObject:
     """Get one goal with node links before advancing or updating it."""
     return _read_tool(
         "lab_tracker_get_goal",
-        lambda client: client.get_goal(goal_id),
+        lambda client: checked_goal(client.get_goal, goal_id=goal_id),
         hint=next_action(
             "lab_tracker_next_questions",
             "Use goal links to rank open questions before choosing follow-up work.",

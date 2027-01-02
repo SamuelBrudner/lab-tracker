@@ -142,15 +142,24 @@ function createMemoryStorage() {
 
 // A login page or a proxy error can arrive with HTTP 200. Retry under the
 // same capture ID until the note API confirms a save (including a replay).
-async function confirmedUpload(endpoint, response) {
+async function confirmedUpload(endpoint, response, item) {
   if (![TEXT_NOTE_PATH, UPLOAD_FILE_PATH, QUICK_CAPTURE_PATH].includes(endpoint)) {
     return true;
   }
   if (!response.headers.get("content-type")?.includes("application/json")) {
     return false;
   }
-  parseSavedNote(await response.json());
-  return true;
+  if (response.redirected || ![200, 201].includes(response.status)) {
+    return false;
+  }
+  // An unrelated receipt must never erase this device's only copy.
+  const envelope = await response.json();
+  const note = parseSavedNote(envelope);
+  const submitted = item.json || item.fields;
+  return envelope.error == null &&
+    note.project_id === submitted.project_id &&
+    note.client_capture_id === submitted.client_capture_id &&
+    (note.created_by_user_id == null || note.created_by_user_id === item.ownerId);
 }
 
 function isPermanentClientRejection(status) {
@@ -190,6 +199,7 @@ function createUploadQueue({
   const adapter = storage || createIndexedDbStorage();
   const listeners = new Set();
   let activeDrain = null;
+  let revision = 0;
 
   // Listeners get the drain's results after a drain (so a page can tell an
   // uploaded job from a dropped one) and nothing after an enqueue.
@@ -255,6 +265,7 @@ function createUploadQueue({
           enqueuedAt: now(),
         };
     const id = await adapter.add(record);
+    revision += 1;
     notify();
     return id;
   }
@@ -284,12 +295,8 @@ function createUploadQueue({
     return { ...item, token: "", quarantined: true };
   }
 
-  async function drainOnce({ token = "", ownerId = "", authEnabled = true } = {}) {
-    if (typeof authEnabled !== "boolean") {
-      throw new TypeError(
-        `drain requires a boolean authEnabled flag; received ${typeof authEnabled}.`
-      );
-    }
+  async function drainOnce(run) {
+    const { token, ownerId, authEnabled } = run;
     const items = await adapter.list();
     const results = {
       dropped: [],
@@ -299,6 +306,7 @@ function createUploadQueue({
       skipped: [],
     };
     for (const item of items) {
+      if (run !== activeDrain) break;
       let queuedItem = item;
       // Legacy / ownerless records cannot be attributed to a provable identity:
       // never send them, strip any persisted token, and surface for re-capture.
@@ -365,6 +373,8 @@ function createUploadQueue({
           payload.append(key, value);
         }
       }
+      // Filling a legacy capture ID may have yielded to another sign-in.
+      if (run !== activeDrain) break;
       const endpoint = queuedItem.endpoint || QUICK_CAPTURE_PATH;
       let response;
       try {
@@ -373,7 +383,7 @@ function createUploadQueue({
           headers,
           body: payload,
         });
-        if (response?.ok && !(await confirmedUpload(endpoint, response))) {
+        if (response?.ok && !(await confirmedUpload(endpoint, response, queuedItem))) {
           results.stillQueued.push(queuedItem);
           continue;
         }
@@ -421,14 +431,27 @@ function createUploadQueue({
     return results;
   }
 
-  async function drain(options = {}) {
-    if (activeDrain) {
-      return activeDrain;
+  async function drain({ token = "", ownerId = "", authEnabled = true } = {}) {
+    if (typeof authEnabled !== "boolean") {
+      throw new TypeError(
+        `drain requires a boolean authEnabled flag; received ${typeof authEnabled}.`
+      );
     }
-    activeDrain = drainOnce(options).finally(() => {
-      activeDrain = null;
+    // A second request can share the first only for the same live session
+    // and queue snapshot. Otherwise let the in-flight upload finish, then
+    // read storage again under the latest session.
+    const previous = activeDrain;
+    if (previous && previous.token === token && previous.ownerId === ownerId &&
+        previous.authEnabled === authEnabled && previous.revision === revision) {
+      return previous.promise;
+    }
+    const run = { token, ownerId, authEnabled, revision };
+    activeDrain = run;
+    const start = () => drainOnce(run);
+    run.promise = (previous ? previous.promise.then(start, start) : start()).finally(() => {
+      if (activeDrain === run) activeDrain = null;
     });
-    return activeDrain;
+    return run.promise;
   }
 
   function subscribe(listener) {

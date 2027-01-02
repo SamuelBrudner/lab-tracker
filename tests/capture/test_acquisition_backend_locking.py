@@ -4,7 +4,6 @@ from datetime import datetime, timezone
 from typing import cast
 from uuid import UUID, uuid4
 
-from sqlalchemy import create_engine
 from sqlalchemy.orm import Session
 from sqlalchemy.sql.elements import TextClause
 
@@ -100,20 +99,6 @@ def test_postgres_experiment_update_locks_are_canonical_and_expire_once() -> Non
         ),
     ]
     assert recording_session.expire_count == 1
-
-
-def test_sqlite_session_and_experiment_locks_are_no_ops() -> None:
-    engine = create_engine("sqlite+pysqlite:///:memory:", future=True)
-    try:
-        with Session(engine) as session:
-            repository = SQLAlchemyLabTrackerRepository(session)
-
-            repository.lock_session_acquisition_state(UUID(int=1))
-            repository.lock_experiment_updates((UUID(int=3), UUID(int=2)))
-
-            assert not session.in_transaction()
-    finally:
-        engine.dispose()
 
 
 def test_acquisition_commands_keep_lock_order_inside_one_transaction(

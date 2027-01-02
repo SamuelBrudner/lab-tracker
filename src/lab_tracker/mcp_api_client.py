@@ -1188,6 +1188,26 @@ class LabTrackerAPIClient:
             json_payload=payload,
         )
 
+    def _save_goal(
+        self,
+        method: str,
+        path: str,
+        *,
+        json_payload: JsonObject,
+        preserve_json_nulls: bool = False,
+    ) -> JsonObject:
+        response = self._transport.request(
+            method, path, json=json_payload, preserve_json_nulls=preserve_json_nulls
+        )
+        if response.status_code >= 400:
+            raise _api_error_from_response(response)
+        if response.status_code != (201 if method == "POST" else 200):
+            raise LabTrackerAPIError("Goal save is unconfirmed.", code="invalid_response")
+        try:
+            return _response_json(response)
+        except LabTrackerAPIError as exc:
+            raise LabTrackerAPIError(str(exc), code="invalid_response") from exc
+
     def create_goal(
         self,
         *,
@@ -1201,7 +1221,7 @@ class LabTrackerAPIClient:
         attributes: JsonObject | None = None,
         origin: str | None = None,
     ) -> JsonObject:
-        return self._request(
+        return self._save_goal(
             "POST",
             _api_path("projects", _uuid_path_id(project_id, "project_id"), "goals"),
             json_payload={
@@ -1361,7 +1381,7 @@ class LabTrackerAPIClient:
             payload["target_date"] = None
         if clear_external_ref:
             payload["external_ref"] = None
-        return self._request(
+        return self._save_goal(
             "PATCH",
             _api_path("goals", _uuid_path_id(goal_id, "goal_id")),
             json_payload=payload,
@@ -1378,7 +1398,7 @@ class LabTrackerAPIClient:
         link_status: str | None = None,
         slot: str | None = None,
     ) -> JsonObject:
-        return self._request(
+        return self._save_goal(
             "POST",
             _api_path("goals", _uuid_path_id(goal_id, "goal_id"), "links"),
             json_payload={
